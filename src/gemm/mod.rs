@@ -49,6 +49,8 @@ pub fn kernel() -> Kernel {
         Isa::Avx2Fma => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 144, nc: 4096, ukr: ukr_avx2_6x16, ukr_ind: ukr_avx2_6x16_ind, ukr_inda: ukr_avx2_6x16_inda, id: 1 },
         #[cfg(target_arch = "x86_64")]
         Isa::Avx => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 96, nc: 4096, ukr: ukr_avx_6x16, ukr_ind: ukr_avx_6x16_ind, ukr_inda: ukr_avx_6x16_inda, id: 2 },
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        Isa::Amx => Kernel { mr: amx::MR, nr: amx::NR, kc: 1024, mc: 128, nc: 4096, ukr: amx::ukr_amx_32x32, ukr_ind: amx::ukr_amx_32x32_ind, ukr_inda: amx::ukr_amx_32x32_inda, id: 4 },
         #[cfg(target_arch = "aarch64")]
         Isa::Neon => Kernel { mr: NEON_MR, nr: NEON_NR, kc: 512, mc: 128, nc: 4092, ukr: ukr_neon_8x12, ukr_ind: ukr_neon_8x12_ind, ukr_inda: ukr_neon_8x12_inda, id: 3 },
         _ => Kernel { mr: SCALAR_MR, nr: SCALAR_NR, kc: 256, mc: 128, nc: 4096, ukr: ukr_scalar, ukr_ind: ukr_scalar_ind, ukr_inda: ukr_scalar_inda, id: 0 },
@@ -605,6 +607,42 @@ unsafe fn pack_b_im2col_t(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize,
 #[repr(C, align(64))]
 struct Tile([f32; MAX_MR * MAX_NR]);
 
+/// Write `rows x cols` of a scratch tile (row stride `tld`, starting at column `jt`) to C at
+/// (i0, j0), adding when `acc`, then apply the epilogue if `last`. Runs that are contiguous
+/// in C are copied as slices.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn store_tile(c: &Mat, cptr: *mut f32, tile: &[f32], tld: usize, jt: usize, i0: usize, j0: usize, rows: usize, cols: usize, acc: bool, last: bool, epi: &Epilogue) {
+    if c.cs == 1 && (c.cg == usize::MAX || (j0 % c.cg) + cols <= c.cg) {
+        let off0 = c.off(i0, j0);
+        for i in 0..rows {
+            let d = std::slice::from_raw_parts_mut(cptr.add(off0 + i * c.rs), cols);
+            let s = &tile[i * tld + jt..i * tld + jt + cols];
+            if acc {
+                for (d, s) in d.iter_mut().zip(s) {
+                    *d += *s;
+                }
+            } else {
+                d.copy_from_slice(s);
+            }
+        }
+        if last && !epi.is_noop() {
+            epilogue_rows(cptr.add(off0), off0, c.rs, i0, j0, rows, cols, epi);
+        }
+        return;
+    }
+    for i in 0..rows {
+        for j in 0..cols {
+            let p = cptr.add(c.off(i0 + i, j0 + j));
+            let v = tile[i * tld + jt + j];
+            *p = if acc { *p + v } else { v };
+        }
+    }
+    if last && !epi.is_noop() {
+        epilogue_block(c, cptr, i0, j0, rows, cols, epi);
+    }
+}
+
 /// One packed B panel kept in L1 (fused pack-and-compute mode).
 const PANEL_CAP: usize = 8192;
 #[repr(C, align(64))]
@@ -634,16 +672,7 @@ unsafe fn compute_panel(
             }
         } else {
             (kern.ukr)(kcur, ap, bp, tile.0.as_mut_ptr(), nr, false);
-            for i in 0..rows {
-                for j in 0..cols {
-                    let p = cptr.add(c.off(i0 + i, j0 + j));
-                    let v = tile.0[i * nr + j];
-                    *p = if acc { *p + v } else { v };
-                }
-            }
-            if last && !epi.is_noop() {
-                epilogue_block(c, cptr, i0, j0, rows, cols, epi);
-            }
+            store_tile(c, cptr, &tile.0, nr, 0, i0, j0, rows, cols, acc, last, epi);
         }
         i0 += mr;
     }
@@ -906,12 +935,21 @@ fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c:
     }
 }
 
-/// Fraction of computed columns that are useful when output rows of width `ow` are
-/// covered by `nr`-wide tiles (direct convolution wastes the rest).
-pub fn direct_conv_efficiency(ow: usize) -> f64 {
-    // (the input layout makes every stride look like stride 1, so only the width matters)
-    let nr = kernel().nr;
-    ow as f64 / (ow.div_ceil(nr) * nr) as f64
+/// Useful fraction of the columns computed by direct convolution, per tiling mode:
+/// `(row, flat)`. Row mode tiles each output row separately (wastes the last tile's tail);
+/// flat mode runs tiles across rows of the padded-width layout (wastes the padding columns).
+fn direct_efficiencies(g: &ConvGeom, nr: usize) -> (f64, f64) {
+    let pg = PhaseGeom::new(g);
+    let row = g.ow as f64 / (g.ow.div_ceil(nr) * nr) as f64;
+    let span = ((g.od - 1) * pg.hq + (g.oh - 1)) * pg.wq + g.ow;
+    let flat = (g.od * g.oh * g.ow) as f64 / (span.div_ceil(nr) * nr) as f64;
+    (row, flat)
+}
+
+/// Fraction of computed columns that are useful in direct convolution (best tiling mode).
+pub fn direct_conv_efficiency(g: &ConvGeom) -> f64 {
+    let (row, flat) = direct_efficiencies(g, kernel().nr);
+    row.max(flat)
 }
 
 /// Layout of a convolution input prepared for [`conv_direct`]: zero padded, then split into
@@ -982,13 +1020,69 @@ pub fn conv_direct(m: usize, a: ASrc, inp: *const f32, g: &ConvGeom, cin: usize,
     let opix = od * oh * ow;
     let rows_total = nimg * od * oh;
     let tiles = ow.div_ceil(nr);
-    // Task = a run of output rows. Aim for a few tasks per thread, but keep each task big
-    // enough (>= ~64 kFLOP) that claiming it is negligible.
-    let row_flops = 2 * m * ow * k;
     let threads = num_threads();
+    let cptr = SyncPtr(c.ptr as *mut f32);
+    let (eff_row, eff_flat) = direct_efficiencies(g, nr);
+    if eff_flat > eff_row + 0.02 {
+        // Flat mode: tile the image's "virtual pixels" v = (oz*hq + oy)*wq + ox, where ox runs
+        // over the padded width wq. Input for v is at v + offs[k], so tiles may straddle
+        // rows; columns with ox >= ow (or oy >= oh) are computed and dropped.
+        let (hq, wq) = (pg.hq, pg.wq);
+        let span = ((od - 1) * hq + (oh - 1)) * wq + ow;
+        let tiles_img = span.div_ceil(nr);
+        let total = nimg * tiles_img;
+        let tile_flops = 2 * m * nr * k;
+        let per = total.div_ceil(threads * 4).max((65536 / tile_flops.max(1)).max(1)).min(total.max(1));
+        let ntasks = total.div_ceil(per);
+        let inp = SyncConstPtr(inp);
+        let offs = SyncConstPtr(offs.as_ptr());
+        parallel_for(ntasks, |t| {
+            let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
+            for ti in t * per..((t + 1) * per).min(total) {
+                let b = ti / tiles_img;
+                let v0 = (ti % tiles_img) * nr;
+                let cols = nr.min(span - v0);
+                for pc in (0..k).step_by(kcb) {
+                    let kcur = kcb.min(k - pc);
+                    let acc = pc > 0;
+                    let last = pc + kcur >= k;
+                    let ablk = pa.block(pc);
+                    let mut i0 = 0;
+                    while i0 < m {
+                        let rows = mr.min(m - i0);
+                        // SAFETY: reads stay inside the input plus nr slack; each task writes
+                        // only the output pixels of its own tiles.
+                        unsafe {
+                            let ap = ablk.add((i0 / mr) * mr * kcur);
+                            let bb = inp.get().add(b * bstride + v0);
+                            (kern.ukr_ind)(kcur, ap, bb, offs.get().add(pc), tile.0.as_mut_ptr(), nr, false);
+                            let mut j = 0;
+                            while j < cols {
+                                let v = v0 + j;
+                                let ox = v % wq;
+                                let rem = v / wq;
+                                let (oy, oz) = (rem % hq, rem / hq);
+                                let run = (wq - ox).min(cols - j);
+                                if ox < ow && oy < oh {
+                                    let len = (ow - ox).min(run);
+                                    let jcol = b * opix + (oz * oh + oy) * ow + ox;
+                                    store_tile(&c, cptr.get(), &tile.0, nr, j, i0, jcol, rows, len, acc, last, &epi);
+                                }
+                                j += run;
+                            }
+                        }
+                        i0 += mr;
+                    }
+                }
+            }
+        });
+        return;
+    }
+    // Row mode. Task = a run of output rows. Aim for a few tasks per thread, but keep each
+    // task big enough (>= ~64 kFLOP) that claiming it is negligible.
+    let row_flops = 2 * m * ow * k;
     let per = rows_total.div_ceil(threads * 4).max((65536 / row_flops.max(1)).max(1)).min(rows_total.max(1));
     let ntasks = rows_total.div_ceil(per);
-    let cptr = SyncPtr(c.ptr as *mut f32);
     let inp = SyncConstPtr(inp);
     let offs = SyncConstPtr(offs.as_ptr());
     parallel_for(ntasks, |t| {
@@ -1026,16 +1120,7 @@ pub fn conv_direct(m: usize, a: ASrc, inp: *const f32, g: &ConvGeom, cin: usize,
                                 }
                             } else {
                                 (kern.ukr_ind)(kcur, ap, bb, op_, tile.0.as_mut_ptr(), nr, false);
-                                for i in 0..rows {
-                                    for j in 0..cols {
-                                        let p = cptr.get().add(c.off(i0 + i, j0 + j));
-                                        let v = tile.0[i * nr + j];
-                                        *p = if acc { *p + v } else { v };
-                                    }
-                                }
-                                if last && !epi.is_noop() {
-                                    epilogue_block(&c, cptr.get(), i0, j0, rows, cols, &epi);
-                                }
+                                store_tile(&c, cptr.get(), &tile.0, nr, 0, i0, j0, rows, cols, acc, last, &epi);
                             }
                         }
                     }

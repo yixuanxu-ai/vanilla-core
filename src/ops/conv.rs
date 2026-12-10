@@ -256,7 +256,7 @@ fn use_direct(cs: &ConvShape) -> bool {
         _ => {
             let k = cs.cin_g * cs.g.kvol();
             let strided_ok = cs.g.s == [1, 1, 1] || k <= 256;
-            cs.cout_g <= 64 && strided_ok && crate::gemm::direct_conv_efficiency(cs.g.ow) >= 0.85
+            cs.cout_g <= 64 && strided_ok && crate::gemm::direct_conv_efficiency(&cs.g) >= 0.75
         }
     }
 }
@@ -568,7 +568,9 @@ pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_d
             Ok("direct") => true,
             Ok("gemm") => false,
             // Small outputs: per-thread partials are cheap and im2col packing would dominate.
-            _ => k * cs.cout_g <= 128 * 1024,
+            // Not on AMX: its A operand must be a contiguous column, so the direct kernel has
+            // to gather it, which measured ~2x slower than packing (M2).
+            _ => k * cs.cout_g <= 128 * 1024 && crate::simd::isa() != crate::simd::Isa::Amx,
         };
         for gi in 0..cs.groups {
             let a = Mat::grouped(unsafe { dy.as_ptr().add(gi * cs.cout_g * op) }, op, op, cs.cout * op);

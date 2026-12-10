@@ -21,8 +21,14 @@ pub type UkrIndFn = unsafe fn(kc: usize, a: *const f32, b: *const f32, offs: *co
 pub type UkrIndAFn = unsafe fn(nrows: usize, len: usize, a: *const f32, row_offs: *const isize, aoffs: *const isize, astride: usize, b: *const f32, c: *mut f32, ldc: usize, acc: bool);
 
 /// Largest MR/NR over all kernels (for stack scratch tiles).
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub const MAX_MR: usize = 8;
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 pub const MAX_NR: usize = 16;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub const MAX_MR: usize = 32;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub const MAX_NR: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Portable kernel (4 x 8). LLVM vectorises it with the baseline SIMD.
@@ -611,5 +617,179 @@ pub unsafe fn ukr_neon_8x12_inda(nrows: usize, len: usize, a: *const f32, row_of
             let v = if acc { vaddq_f32(vld1q_f32(pc.add(4 * q)), r[i][q]) } else { r[i][q] };
             vst1q_f32(pc.add(4 * q), v);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple AMX (M1-M3): 32 x 32 kernels, written against the instruction encoding directly
+// (no Accelerate). AMX has 8 X and 8 Y registers of 64 bytes and a 64 x 64-byte Z grid.
+// In f32 matrix mode one `fma32` does a 16 x 16 outer product: Z[4j + zo][i] += Y[j] * X[i].
+// Four of them (zo = 2*yr + xr) cover a 32 x 32 tile with A columns in Y and B rows in X.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod amx {
+    use std::arch::asm;
+
+    pub const MR: usize = 32;
+    pub const NR: usize = 32;
+
+    macro_rules! op {
+        ($op:literal, $v:expr) => {
+            asm!(concat!(".word 0x201000 + (", stringify!($op), " << 5)"), in("x0") $v, options(nostack))
+        };
+    }
+    #[inline(always)]
+    unsafe fn set() {
+        asm!("nop", "nop", "nop", ".word 0x201220", options(nostack));
+    }
+    #[inline(always)]
+    unsafe fn clr() {
+        asm!("nop", "nop", "nop", ".word 0x201221", options(nostack));
+    }
+    #[inline(always)]
+    unsafe fn ldx(p: *const f32, reg: u64) {
+        op!(0, (p as u64) | (reg << 56));
+    }
+    #[inline(always)]
+    unsafe fn ldy(p: *const f32, reg: u64) {
+        op!(1, (p as u64) | (reg << 56));
+    }
+    #[inline(always)]
+    unsafe fn ldz(p: *const f32, row: u64) {
+        op!(4, (p as u64) | (row << 56));
+    }
+    #[inline(always)]
+    unsafe fn stz(p: *mut f32, row: u64) {
+        op!(5, (p as u64) | (row << 56));
+    }
+    /// Z[zo] (+)= Y[yr] (x) X[xr]; `skip_z` overwrites instead of accumulating.
+    #[inline(always)]
+    unsafe fn fma32(xr: u64, yr: u64, zo: u64, skip_z: bool) {
+        op!(12, ((xr * 64) << 10) | (yr * 64) | (zo << 20) | ((skip_z as u64) << 27));
+    }
+
+    /// The four outer products of one k step (X0/X1 hold a B row, Y0/Y1 an A column).
+    #[inline(always)]
+    unsafe fn step(first: bool) {
+        fma32(0, 0, 0, first);
+        fma32(1, 0, 1, first);
+        fma32(0, 1, 2, first);
+        fma32(1, 1, 3, first);
+    }
+
+    /// Load C into Z (accumulate) before the k loop.
+    #[inline(always)]
+    unsafe fn load_c(c: *const f32, ldc: usize) {
+        for r in 0..16 {
+            for zo in 0..4u64 {
+                let (yr, xr) = ((zo >> 1) as usize, (zo & 1) as usize);
+                ldz(c.add((yr * 16 + r) * ldc + xr * 16), 4 * r as u64 + zo);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_c(c: *mut f32, ldc: usize) {
+        for r in 0..16 {
+            for zo in 0..4u64 {
+                let (yr, xr) = ((zo >> 1) as usize, (zo & 1) as usize);
+                stz(c.add((yr * 16 + r) * ldc + xr * 16), 4 * r as u64 + zo);
+            }
+        }
+    }
+
+    /// Zero a 32 x 32 tile of C (empty contraction).
+    unsafe fn zero_c(c: *mut f32, ldc: usize) {
+        for r in 0..MR {
+            std::ptr::write_bytes(c.add(r * ldc), 0, NR);
+        }
+    }
+
+    pub unsafe fn ukr_amx_32x32(kc: usize, a: *const f32, b: *const f32, c: *mut f32, ldc: usize, acc: bool) {
+        if kc == 0 {
+            if !acc {
+                zero_c(c, ldc);
+            }
+            return;
+        }
+        set();
+        if acc {
+            load_c(c, ldc);
+        }
+        for k in 0..kc {
+            ldx(b.add(k * NR), 0);
+            ldx(b.add(k * NR + 16), 1);
+            ldy(a.add(k * MR), 0);
+            ldy(a.add(k * MR + 16), 1);
+            step(k == 0 && !acc);
+        }
+        store_c(c, ldc);
+        clr();
+    }
+
+    pub unsafe fn ukr_amx_32x32_ind(kc: usize, a: *const f32, b: *const f32, offs: *const isize, c: *mut f32, ldc: usize, acc: bool) {
+        if kc == 0 {
+            if !acc {
+                zero_c(c, ldc);
+            }
+            return;
+        }
+        set();
+        if acc {
+            load_c(c, ldc);
+        }
+        for k in 0..kc {
+            let bp = b.offset(*offs.add(k));
+            ldx(bp, 0);
+            ldx(bp.add(16), 1);
+            ldy(a.add(k * MR), 0);
+            ldy(a.add(k * MR + 16), 1);
+            step(k == 0 && !acc);
+        }
+        store_c(c, ldc);
+        clr();
+    }
+
+    #[repr(C, align(64))]
+    struct Col([f32; MR]);
+
+    pub unsafe fn ukr_amx_32x32_inda(nrows: usize, len: usize, a: *const f32, row_offs: *const isize, aoffs: *const isize, astride: usize, b: *const f32, c: *mut f32, ldc: usize, acc: bool) {
+        if nrows == 0 || len == 0 {
+            if !acc {
+                zero_c(c, ldc);
+            }
+            return;
+        }
+        set();
+        if acc {
+            load_c(c, ldc);
+        }
+        let mut col = Col([0.0; MR]);
+        let mut o = [0isize; MR];
+        for i in 0..MR {
+            o[i] = *aoffs.add(i);
+        }
+        let mut bp = b;
+        let mut first = !acc;
+        for r in 0..nrows {
+            let base = a.offset(*row_offs.add(r));
+            for t in 0..len {
+                // Gather A's column for this step (32 taps), then one Y load pair.
+                let at = base.add(t * astride);
+                for i in 0..MR {
+                    col.0[i] = *at.offset(o[i]);
+                }
+                ldx(bp, 0);
+                ldx(bp.add(16), 1);
+                ldy(col.0.as_ptr(), 0);
+                ldy(col.0.as_ptr().add(16), 1);
+                step(first);
+                first = false;
+                bp = bp.add(NR);
+            }
+        }
+        store_c(c, ldc);
+        clr();
     }
 }
