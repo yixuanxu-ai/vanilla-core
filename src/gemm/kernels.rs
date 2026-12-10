@@ -59,6 +59,7 @@ pub const X86_NR: usize = 16;
 macro_rules! x86_kernel {
     ($name:ident, $feat:literal, $fma:ident) => {
         #[target_feature(enable = $feat)]
+        #[allow(unused_assignments)]
         pub unsafe fn $name(kc: usize, a: *const f32, b: *const f32, c: *mut f32, ldc: usize, acc: bool) {
             use std::arch::x86_64::*;
             let mut c00 = _mm256_setzero_ps();
@@ -163,6 +164,7 @@ pub const NEON_NR: usize = 12;
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
+#[allow(unused_assignments)]
 pub unsafe fn ukr_neon_8x12(kc: usize, a: *const f32, b: *const f32, c: *mut f32, ldc: usize, acc: bool) {
     use std::arch::aarch64::*;
     let z = vdupq_n_f32(0.0);
