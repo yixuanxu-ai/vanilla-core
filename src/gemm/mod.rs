@@ -909,30 +909,59 @@ fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c:
 /// Fraction of computed columns that are useful when output rows of width `ow` are
 /// covered by `nr`-wide tiles (direct convolution wastes the rest).
 pub fn direct_conv_efficiency(ow: usize) -> f64 {
+    // (the input layout makes every stride look like stride 1, so only the width matters)
     let nr = kernel().nr;
     ow as f64 / (ow.div_ceil(nr) * nr) as f64
 }
 
-/// Direct convolution: `C[m, pixels] = A[m, cin*kvol] * im2col(inp)` without packing B.
+/// Layout of a convolution input prepared for [`conv_direct`]: zero padded, then split into
+/// `s0*s1*s2` stride phases per channel (space-to-depth), so that for every kernel tap the
+/// inputs of consecutive output pixels along x are consecutive in memory.
 ///
-/// Requirements: `g` describes an input with no padding (pre-padded) and x-stride 1, and the
-/// buffer behind `inp` is readable for `kernel().nr` floats past its end: tiles that overhang
-/// an output row read (and then discard) a few neighbouring floats.
+/// Channel `c`, phase `(a, b, e)`, element `(zq, yq, xq)` holds padded input
+/// `(zq*s0 + a, yq*s1 + b, xq*s2 + e)` at `c*chan + ((a*s1 + b)*s2 + e)*qplane + (zq*hq + yq)*wq + xq`.
+/// With stride 1 this is just the padded input.
+#[derive(Clone, Copy, Debug)]
+pub struct PhaseGeom {
+    pub s: [usize; 3],
+    pub dq: usize,
+    pub hq: usize,
+    pub wq: usize,
+    pub qplane: usize,
+    pub chan: usize,
+}
+
+impl PhaseGeom {
+    /// For a conv whose geometry `g` still carries its padding.
+    pub fn new(g: &ConvGeom) -> PhaseGeom {
+        let pd = [g.d + 2 * g.p[0], g.h + 2 * g.p[1], g.w + 2 * g.p[2]];
+        let (dq, hq, wq) = (pd[0].div_ceil(g.s[0]), pd[1].div_ceil(g.s[1]), pd[2].div_ceil(g.s[2]));
+        let qplane = dq * hq * wq;
+        PhaseGeom { s: g.s, dq, hq, wq, qplane, chan: g.s[0] * g.s[1] * g.s[2] * qplane }
+    }
+}
+
+/// Direct convolution: `C[m, pixels] = A[m, cin*kvol] * im2col(x)` without packing B.
+///
+/// `inp` holds `x` (from its first channel of interest; images `bstride` floats apart) in
+/// the [`PhaseGeom`] layout of `g`, and must be readable for `kernel().nr` floats past its
+/// end: tiles that overhang an output row read (and then discard) a few neighbouring floats.
 #[allow(clippy::too_many_arguments)]
-pub fn conv_direct(m: usize, a: ASrc, inp: *const f32, g: &ConvGeom, cin: usize, nimg: usize, c: Mat, epi: Epilogue) {
-    assert!(g.p == [0, 0, 0] && g.s[2] == 1, "conv_direct needs pre-padded input and x-stride 1");
+pub fn conv_direct(m: usize, a: ASrc, inp: *const f32, g: &ConvGeom, cin: usize, bstride: usize, nimg: usize, c: Mat, epi: Epilogue) {
+    let pg = PhaseGeom::new(g);
     let kern = kernel();
     let (mr, nr) = (kern.mr, kern.nr);
     let kvol = g.kvol();
     let k = cin * kvol;
-    let (hw, w) = ((g.h * g.w) as isize, g.w as isize);
-    let plane = g.plane() as isize;
     let mut offs = Vec::with_capacity(k);
-    for ci in 0..cin as isize {
+    for ci in 0..cin {
         for z in 0..g.k[0] {
             for y in 0..g.k[1] {
                 for x in 0..g.k[2] {
-                    offs.push(ci * plane + (z * g.dl[0]) as isize * hw + (y * g.dl[1]) as isize * w + (x * g.dl[2]) as isize);
+                    let (tz, ty, tx) = (z * g.dl[0], y * g.dl[1], x * g.dl[2]);
+                    let phase = ((tz % g.s[0]) * g.s[1] + ty % g.s[1]) * g.s[2] + tx % g.s[2];
+                    let o = ci * pg.chan + phase * pg.qplane + ((tz / g.s[0]) * pg.hq + ty / g.s[1]) * pg.wq + tx / g.s[2];
+                    offs.push(o as isize);
                 }
             }
         }
@@ -962,14 +991,13 @@ pub fn conv_direct(m: usize, a: ASrc, inp: *const f32, g: &ConvGeom, cin: usize,
     let cptr = SyncPtr(c.ptr as *mut f32);
     let inp = SyncConstPtr(inp);
     let offs = SyncConstPtr(offs.as_ptr());
-    let (s0, s1) = (g.s[0], g.s[1]);
     parallel_for(ntasks, |t| {
         let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
         for r in t * per..((t + 1) * per).min(rows_total) {
             let b = r / (od * oh);
             let rr = r % (od * oh);
             let (oz, oy) = (rr / oh, rr % oh);
-            let in_base = b * g.batch_stride + oz * s0 * hw as usize + oy * s1 * g.w;
+            let in_base = b * bstride + (oz * pg.hq + oy) * pg.wq;
             let j_row = b * opix + rr * ow;
             for pc in (0..k).step_by(kcb) {
                 let kcur = kcb.min(k - pc);

@@ -142,6 +142,10 @@ macro_rules! x86_kernel {
             let mut c41 = _mm256_setzero_ps();
             let mut c50 = _mm256_setzero_ps();
             let mut c51 = _mm256_setzero_ps();
+            for r in 0..6 {
+                _mm_prefetch(c.add(r * ldc) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(r * ldc + 15) as *const i8, _MM_HINT_T0);
+            }
             let mut ap = a;
             let mut bp = b;
             macro_rules! step {
@@ -224,6 +228,10 @@ macro_rules! x86_kernel_ind {
             let mut c41 = _mm256_setzero_ps();
             let mut c50 = _mm256_setzero_ps();
             let mut c51 = _mm256_setzero_ps();
+            for r in 0..6 {
+                _mm_prefetch(c.add(r * ldc) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(r * ldc + 15) as *const i8, _MM_HINT_T0);
+            }
             let mut ap = a;
             let mut op = offs;
             macro_rules! step {
@@ -318,6 +326,10 @@ macro_rules! x86_kernel_inda {
             let (mut c00, mut c01, mut c10, mut c11, mut c20, mut c21) = (z, z, z, z, z, z);
             let (mut c30, mut c31, mut c40, mut c41, mut c50, mut c51) = (z, z, z, z, z, z);
             let o = [*aoffs, *aoffs.add(1), *aoffs.add(2), *aoffs.add(3), *aoffs.add(4), *aoffs.add(5)];
+            for r in 0..6 {
+                _mm_prefetch(c.add(r * ldc) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(r * ldc + 15) as *const i8, _MM_HINT_T0);
+            }
             let mut bp = b;
             for r in 0..nrows {
                 let base = a.offset(*row_offs.add(r));

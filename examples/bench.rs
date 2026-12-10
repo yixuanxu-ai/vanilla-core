@@ -145,6 +145,6 @@ fn main() {
             }
             _ => panic!("unknown kind {kind}"),
         };
-        println!(r#"{{"framework": "vanilla", "workload": "{full}", "threads": {threads}, "median_ms": {med:.4}, "min_ms": {min:.4}, "iters": {n}, "isa": "{isa}"}}"#);
+        println!(r#"{{"framework": "vanilla-core", "workload": "{full}", "threads": {threads}, "median_ms": {med:.4}, "min_ms": {min:.4}, "iters": {n}, "isa": "{isa}", "version": "{}"}}"#, env!("CARGO_PKG_VERSION"));
     }
 }

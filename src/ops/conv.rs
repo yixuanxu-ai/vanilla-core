@@ -16,7 +16,7 @@
 //!   transposed kernel (so it reuses the fast forward path); otherwise `W^T * dY`
 //!   followed by a parallel col2im, chunked to bound memory.
 
-use crate::gemm::{gemm, Act, ASrc, BSrc, ConvGeom, Epilogue, Mat, PackedA};
+use crate::gemm::{gemm, Act, ASrc, BSrc, ConvGeom, Epilogue, Mat, PackedA, PhaseGeom};
 use crate::memory::Workspace;
 use crate::parallel::{parallel_for, SyncConstPtr, SyncPtr};
 use crate::tensor::Tensor;
@@ -195,9 +195,55 @@ fn padded_copy(x: &Tensor, cs: &ConvShape, slack: usize) -> (Tensor, ConvGeom) {
     (out, pg)
 }
 
+/// Copy `x` into the [`PhaseGeom`] layout used by direct convolution, plus `slack` zeros.
+fn phase_split(x: &Tensor, cs: &ConvShape, slack: usize) -> (Tensor, PhaseGeom) {
+    let g = cs.g;
+    let pg = PhaseGeom::new(&g);
+    if g.s == [1, 1, 1] {
+        return (padded_copy(x, cs, slack).0, pg);
+    }
+    let total = cs.n * cs.cin * pg.chan;
+    let mut out = Tensor::empty([total + slack]);
+    out.data_mut()[total..].fill(0.0);
+    let op = SyncPtr(out.data_mut().as_mut_ptr());
+    let xd = x.data();
+    let ip = cs.in_plane();
+    let (s0, s1, s2) = (g.s[0], g.s[1], g.s[2]);
+    parallel_for(cs.n * cs.cin, |t| {
+        // SAFETY: each task owns one channel's phase planes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(op.get().add(t * pg.chan), pg.chan) };
+        let src = &xd[t * ip..(t + 1) * ip];
+        let mut i = 0;
+        for a in 0..s0 {
+            for b in 0..s1 {
+                for e in 0..s2 {
+                    for zq in 0..pg.dq {
+                        let z = (zq * s0 + a) as isize - g.p[0] as isize;
+                        for yq in 0..pg.hq {
+                            let y = (yq * s1 + b) as isize - g.p[1] as isize;
+                            let row = &mut dst[i..i + pg.wq];
+                            i += pg.wq;
+                            if z < 0 || z >= g.d as isize || y < 0 || y >= g.h as isize {
+                                row.fill(0.0);
+                                continue;
+                            }
+                            let srow = &src[(z as usize * g.h + y as usize) * g.w..][..g.w];
+                            for (xq, v) in row.iter_mut().enumerate() {
+                                let xx = (xq * s2 + e) as isize - g.p[2] as isize;
+                                *v = if xx >= 0 && (xx as usize) < g.w { srow[xx as usize] } else { 0.0 };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (out, pg)
+}
+
 /// Whether to run this conv as a direct (packing-free) convolution.
 fn use_direct(cs: &ConvShape) -> bool {
-    if cs.is_pointwise() || cs.g.s[2] != 1 {
+    if cs.is_pointwise() {
         return false;
     }
     match std::env::var("VANILLA_CONV_ALGO").as_deref() {
@@ -205,7 +251,13 @@ fn use_direct(cs: &ConvShape) -> bool {
         Ok("im2col") => false,
         // Measured on Zen 2: direct wins for small M (packing dominates im2col there) and loses
         // from M = 128 on, where the packed panel's reuse across row tiles pays for itself.
-        _ => cs.cout_g <= 64 && crate::gemm::direct_conv_efficiency(cs.g.ow) >= 0.85,
+        // Strided convs go direct only for short K (e.g. a 7x7 stem on RGB: K = 147); with
+        // K = 576 (3x3s2, 64 channels) im2col was ~25% faster.
+        _ => {
+            let k = cs.cin_g * cs.g.kvol();
+            let strided_ok = cs.g.s == [1, 1, 1] || k <= 256;
+            cs.cout_g <= 64 && strided_ok && crate::gemm::direct_conv_efficiency(cs.g.ow) >= 0.85
+        }
     }
 }
 
@@ -230,8 +282,7 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
     let k = cs.cin_g * cs.g.kvol();
     let yp = y.data_mut().as_mut_ptr();
     if use_direct(&cs) {
-        let (xp, pg) = padded_copy(x, &cs, crate::gemm::kernels::MAX_NR);
-        let sip = pg.d * pg.h * pg.w;
+        let (xp, pg) = phase_split(x, &cs, crate::gemm::kernels::MAX_NR);
         for gi in 0..cs.groups {
             let c = Mat::grouped(unsafe { yp.add(gi * cs.cout_g * op) }, op, op, cs.cout * op);
             let bias_slice = bias.map(|b| &b.data()[gi * cs.cout_g..(gi + 1) * cs.cout_g]);
@@ -241,7 +292,8 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
                 Some(pw) => ASrc::Packed(&pw.packs[gi]),
                 None => ASrc::Mat(Mat::rowmajor(unsafe { w.as_ptr().add(gi * cs.cout_g * k) }, k)),
             };
-            crate::gemm::conv_direct(cs.cout_g, a, unsafe { xp.as_ptr().add(gi * cs.cin_g * sip) }, &pg, cs.cin_g, cs.n, c, epi);
+            let xg = unsafe { xp.as_ptr().add(gi * cs.cin_g * pg.chan) };
+            crate::gemm::conv_direct(cs.cout_g, a, xg, &cs.g, cs.cin_g, cs.cin * pg.chan, cs.n, c, epi);
         }
         return y;
     }
@@ -741,6 +793,7 @@ mod tests {
         check(&[1, 4, 5, 5], &[4, 4, 3, 3], ConvParams::conv2d(1, 0), 10); // valid
         check(&[1, 2, 6, 6], &[3, 2, 2, 2], ConvParams::conv2d(2, 0), 11);
         check(&[2, 16, 5, 6], &[32, 16, 3, 3], ConvParams::conv2d(1, 1), 12);
+        check(&[1, 3, 17, 16], &[5, 3, 4, 4], ConvParams::conv2d(3, 2), 13); // stride 3, even kernel
     }
 
     #[test]
