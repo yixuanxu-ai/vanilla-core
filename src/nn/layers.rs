@@ -57,11 +57,36 @@ impl FusedConv {
                 (wf, bf)
             }
         };
+        FusedConv::from_parts(weight, bias, conv.params, act)
+    }
+
+    /// From already-folded weights `[cout, cin/groups, k..]` and bias `[cout]`.
+    pub fn from_parts(weight: Tensor, bias: Tensor, params: ConvParams, act: Act) -> FusedConv {
         // Depthwise convs run a direct kernel and never use packed weights.
-        let depthwise = conv.params.groups > 1 && weight.dim(1) == 1 && (weight.ndim() < 5 || weight.dim(2) == 1);
-        let packed = (!depthwise).then(|| PackedConvWeights::new(&weight, conv.params.groups));
-        let blocked = if blocked::enabled() { BlockedConv::new(&weight, &bias, &conv.params, act) } else { None };
-        FusedConv { weight, bias, params: conv.params, act, packed, blocked, gpu: std::sync::OnceLock::new() }
+        let depthwise = params.groups > 1 && weight.dim(1) == 1 && (weight.ndim() < 5 || weight.dim(2) == 1);
+        let packed = (!depthwise).then(|| PackedConvWeights::new(&weight, params.groups));
+        let blocked = if blocked::enabled() { BlockedConv::new(&weight, &bias, &params, act) } else { None };
+        FusedConv { weight, bias, params, act, packed, blocked, gpu: std::sync::OnceLock::new() }
+    }
+
+    /// Like [`FusedConv::run_feat`], borrowing its operands (they may have other users).
+    pub fn run_feat_ref(&self, x: &Feat, residual: Option<&Feat>) -> Feat {
+        if let Some(bc) = &self.blocked {
+            if x.is_blocked() || bc.cin >= blocked::CB {
+                let xb = match x {
+                    Feat::Blocked(b) => std::borrow::Cow::Borrowed(b),
+                    Feat::Plain(t) => std::borrow::Cow::Owned(blocked::to_blocked(t)),
+                };
+                let rb = residual.map(|r| match r {
+                    Feat::Blocked(b) => std::borrow::Cow::Borrowed(b),
+                    Feat::Plain(t) => std::borrow::Cow::Owned(blocked::to_blocked(t)),
+                });
+                return Feat::Blocked(bc.run(&xb, rb.as_deref()));
+            }
+        }
+        let xp = x.to_plain();
+        let rp = residual.map(Feat::to_plain);
+        Feat::Plain(self.run(&xp, rp.as_ref()))
     }
 
     /// Run on either layout. Blocked input stays blocked; plain input switches to the blocked

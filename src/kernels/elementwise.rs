@@ -194,6 +194,18 @@ pub fn add_into(mut a: Tensor, b: &Tensor) -> Tensor {
     }
 }
 
+/// Apply `f` element-wise in place (copies first only if the buffer is shared).
+pub fn map_(mut x: Tensor, f: impl Fn(f32) -> f32 + Sync) -> Tensor {
+    let n = x.numel();
+    let p = SyncPtr(x.data_mut().as_mut_ptr());
+    parallel_chunks(n, EW_GRAIN, |r| unsafe {
+        for v in std::slice::from_raw_parts_mut(p.get().add(r.start), r.len()) {
+            *v = f(*v);
+        }
+    });
+    x
+}
+
 /// Apply `f` element-wise (parallel).
 pub fn map(x: &Tensor, f: impl Fn(f32) -> f32 + Sync) -> Tensor {
     let mut out = Tensor::empty(x.shape());

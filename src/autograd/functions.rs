@@ -38,7 +38,7 @@ pub fn mul(a: &Var, b: &Var) -> Var {
     let (av, bv) = (a.value(), b.value());
     let out = kernels::mul(&av, &bv);
     let rg = Var::any_requires_grad(&[a, b]);
-    let saved = rg.then(|| (av, bv));
+    let saved = rg.then_some((av, bv));
     Var::from_op(out, vec![a.clone(), b.clone()], FnBackward("mul", move |g: &Tensor, n: &[bool]| {
         let (av, bv) = saved.as_ref().unwrap();
         vec![n[0].then(|| reduce_to(&kernels::mul(g, bv), &av.shape())), n[1].then(|| reduce_to(&kernels::mul(g, av), &bv.shape()))]

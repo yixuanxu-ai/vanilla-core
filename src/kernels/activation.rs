@@ -169,12 +169,21 @@ crate::multiversion! {
     }
 }
 
+/// Forward over a slice, using the bit-exact SIMD transcendentals where they exist.
+fn fwd_slice(a: Activation, x: &[f32], y: &mut [f32]) {
+    match a {
+        Activation::Sigmoid => super::vmath::apply(super::vmath::VFn::Sigmoid, x, y),
+        Activation::Silu => super::vmath::apply(super::vmath::VFn::Silu, x, y),
+        _ => act_fwd_slice(a, x, y),
+    }
+}
+
 pub fn activation(x: &Tensor, a: Activation) -> Tensor {
     let mut y = Tensor::empty(x.shape());
     let xp = SyncConstPtr(x.as_ptr());
     let yp = SyncPtr(y.data_mut().as_mut_ptr());
     parallel_chunks(x.numel(), EW_GRAIN, |r| unsafe {
-        act_fwd_slice(a, std::slice::from_raw_parts(xp.get().add(r.start), r.len()), std::slice::from_raw_parts_mut(yp.get().add(r.start), r.len()));
+        fwd_slice(a, std::slice::from_raw_parts(xp.get().add(r.start), r.len()), std::slice::from_raw_parts_mut(yp.get().add(r.start), r.len()));
     });
     y
 }
@@ -193,7 +202,7 @@ pub fn activation_(mut x: Tensor, a: Activation) -> Tensor {
         for chunk in s.chunks_mut(512) {
             let b = &mut buf[..chunk.len()];
             b.copy_from_slice(chunk);
-            act_fwd_slice(a, b, chunk);
+            fwd_slice(a, b, chunk);
         }
     });
     x

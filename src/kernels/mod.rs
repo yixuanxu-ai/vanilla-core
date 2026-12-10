@@ -11,6 +11,7 @@ pub mod loss;
 pub mod norm;
 pub mod pool;
 pub mod reduce;
+pub mod vmath;
 
 pub use activation::{activation, log_softmax, relu, softmax, Activation};
 pub use conv::{conv_backward, conv_forward, conv_forward_fused, ConvParams, PackedConvWeights};

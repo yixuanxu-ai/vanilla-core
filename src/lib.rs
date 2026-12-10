@@ -7,6 +7,7 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::excessive_precision, clippy::missing_safety_doc)]
 
 pub mod autograd;
+pub mod graph;
 pub mod kernels;
 pub mod nn;
 pub mod runtime;

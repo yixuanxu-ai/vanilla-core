@@ -1,6 +1,7 @@
 //! Matrix products: `matmul` (2-d and batched) and fused `linear`.
 
 use crate::kernels::gemm::{gemm, Act, ASrc, BSrc, Epilogue, Mat};
+use crate::runtime::parallel::{parallel_for, SyncPtr};
 use crate::tensor::Tensor;
 
 /// `a[.., m, k] @ b[.., k, n]` (batched over leading dims of `a`; `b` may be 2-d and shared).
@@ -34,6 +35,56 @@ pub fn matmul_t(a: &Tensor, b: &Tensor, ta: bool, tb: bool) -> Tensor {
     out
 }
 
+/// Rows up to which [`linear`] runs as matrix-vector products instead of a packed GEMM.
+pub const GEMV_MAX_ROWS: usize = 4;
+
+crate::multiversion! {
+    /// `dot(a, b)` with 32 independent partial sums (vectorises to 4 accumulators of 8 lanes,
+    /// enough to hide add latency without FMA), summed pairwise.
+    fn dot32(a: &[f32], b: &[f32]) -> f32 {
+        let k = a.len().min(b.len());
+        let mut acc = [0.0f32; 32];
+        let (ac, bc) = (a[..k].chunks_exact(32), b[..k].chunks_exact(32));
+        let (ar, br) = (ac.remainder(), bc.remainder());
+        for (x, y) in ac.zip(bc) {
+            for i in 0..32 {
+                acc[i] += x[i] * y[i];
+            }
+        }
+        for (i, (x, y)) in ar.iter().zip(br).enumerate() {
+            acc[i] += x * y;
+        }
+        let mut w = 16;
+        while w > 0 {
+            for i in 0..w {
+                acc[i] += acc[i + w];
+            }
+            w /= 2;
+        }
+        acc[0]
+    }
+}
+
+/// `y[r][o] = act(dot(x[r], w[o]) + b[o])` for a few rows: weight-bandwidth bound, so each
+/// weight row is read once (and reused from cache for every input row).
+fn gemv_rows(x: &[f32], rows: usize, k: usize, w: &[f32], b: Option<&[f32]>, act: Act, y: &mut [f32], n: usize) {
+    let yp = SyncPtr(y.as_mut_ptr());
+    // ~64 KiB of weights per task
+    let per = (16384 / k.max(1)).clamp(1, 256);
+    parallel_for(n.div_ceil(per), |t| {
+        let (o0, o1) = (t * per, ((t + 1) * per).min(n));
+        for o in o0..o1 {
+            let wr = &w[o * k..(o + 1) * k];
+            let bias = b.map_or(0.0, |b| b[o]);
+            for r in 0..rows {
+                let v = act.apply(dot32(&x[r * k..(r + 1) * k], wr) + bias);
+                // SAFETY: each task writes its own columns o0..o1.
+                unsafe { *yp.get().add(r * n + o) = v };
+            }
+        }
+    });
+}
+
 /// `y = act(x @ w^T + b)` with `x: [N, in]`, `w: [out, in]` (PyTorch layout).
 pub fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>, act: Act) -> Tensor {
     let inf = w.dim(1);
@@ -43,6 +94,10 @@ pub fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>, act: Act) -> Tensor {
     let mut od = x.dims().to_vec();
     *od.last_mut().unwrap() = outf;
     let mut y = Tensor::empty(od);
+    if n <= GEMV_MAX_ROWS {
+        gemv_rows(x.data(), n, inf, w.data(), b.map(|b| b.data()), act, y.data_mut(), outf);
+        return y;
+    }
     let epi = Epilogue { bias: b.map(|b| b.data()), bias_per_row: false, residual: None, act };
     gemm(n, outf, inf, ASrc::Mat(Mat::rowmajor(x.as_ptr(), inf)), BSrc::Mat(Mat::new(w.as_ptr(), 1, inf)), Mat::rowmajor(y.data_mut().as_mut_ptr(), outf), false, epi);
     y
@@ -70,6 +125,25 @@ pub fn linear_backward(x: &Tensor, w: &Tensor, dy: &Tensor, need_dx: bool, need_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gemv_rows_match_gemm() {
+        use crate::tensor::{rng::Rng, Tensor};
+        let mut r = Rng::new(4);
+        for (rows, inf, outf) in [(1, 9216, 37), (3, 31, 70), (4, 1, 5), (2, 100, 1)] {
+            let x = Tensor::randn([rows, inf], &mut r);
+            let w = Tensor::randn([outf, inf], &mut r);
+            let b = Tensor::randn([outf], &mut r);
+            let got = super::linear(&x, &w, Some(&b), super::Act::Relu);
+            // reference in f64
+            for i in 0..rows {
+                for o in 0..outf {
+                    let s: f64 = (0..inf).map(|k| x.data()[i * inf + k] as f64 * w.data()[o * inf + k] as f64).sum::<f64>() + b.data()[o] as f64;
+                    let g = got.data()[i * outf + o] as f64;
+                    assert!((g - s.max(0.0)).abs() <= 1e-4 * (1.0 + s.abs()), "{rows}x{inf}x{outf}: {g} vs {s}");
+                }
+            }
+        }
+    }
     use super::*;
     use crate::tensor::rng::Rng;
     #[test]

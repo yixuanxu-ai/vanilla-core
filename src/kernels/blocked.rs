@@ -73,6 +73,20 @@ pub enum Feat {
 }
 
 impl Feat {
+    /// The plain NCHW tensor (shares storage when already plain).
+    pub fn to_plain(&self) -> Tensor {
+        match self {
+            Feat::Plain(t) => t.clone(),
+            Feat::Blocked(b) => from_blocked(b),
+        }
+    }
+    /// Logical dims.
+    pub fn dims(&self) -> Vec<usize> {
+        match self {
+            Feat::Plain(t) => t.dims().to_vec(),
+            Feat::Blocked(b) => b.dims().to_vec(),
+        }
+    }
     pub fn into_plain(self) -> Tensor {
         match self {
             Feat::Plain(t) => t,
@@ -375,6 +389,8 @@ pub struct BlockedConv {
     p: [usize; 2],
     d: [usize; 2],
     depthwise: bool,
+    /// Dense groups (each a multiple of 8 channels in and out); 1 for ordinary convs.
+    groups: usize,
     pub act: Act,
 }
 
@@ -392,7 +408,8 @@ struct Geo {
 }
 
 impl BlockedConv {
-    /// `None` if the conv is not 2-d or is grouped but not depthwise.
+    /// `None` if the conv is not 2-d, or is grouped with groups that are neither depthwise
+    /// nor whole channel blocks.
     pub fn new(weight: &Tensor, bias: &Tensor, p: &ConvParams, act: Act) -> Option<BlockedConv> {
         let wd = weight.dims();
         if wd.len() != 4 {
@@ -400,11 +417,14 @@ impl BlockedConv {
         }
         let (cout, cin_g, kh, kw) = (wd[0], wd[1], wd[2], wd[3]);
         let depthwise = p.groups > 1 && cin_g == 1 && p.groups == cout;
-        if p.groups != 1 && !depthwise {
+        let block_groups = p.groups > 1 && !depthwise && cin_g % CB == 0 && (cout / p.groups) % CB == 0;
+        if p.groups != 1 && !depthwise && !block_groups {
             return None;
         }
+        let groups = if depthwise { 1 } else { p.groups };
         let cin = cin_g * p.groups;
-        let (coutb, cinb) = (cout.div_ceil(CB), cin.div_ceil(CB));
+        // per group: input blocks each output block reads
+        let (coutb, cinb) = (cout.div_ceil(CB), cin_g.div_ceil(CB) * if depthwise { p.groups } else { 1 });
         let src = weight.data();
         let w = if depthwise {
             let mut w = vec![0.0f32; coutb * kh * kw * CB];
@@ -415,12 +435,13 @@ impl BlockedConv {
             }
             w
         } else {
+            // [coutb][cinb of its group][kh][kw][8 ic][8 oc]; `i` indexes within the group
             let mut w = vec![0.0f32; coutb * cinb * kh * kw * CB * CB];
             for o in 0..cout {
-                for i in 0..cin {
+                for i in 0..cin_g {
                     for t in 0..kh * kw {
                         let dst = ((((o / CB) * cinb + i / CB) * kh * kw + t) * CB + i % CB) * CB + o % CB;
-                        w[dst] = src[(o * cin + i) * kh * kw + t];
+                        w[dst] = src[(o * cin_g + i) * kh * kw + t];
                     }
                 }
             }
@@ -428,7 +449,7 @@ impl BlockedConv {
         };
         let mut b = vec![0.0f32; coutb * CB];
         b[..cout].copy_from_slice(&bias.data()[..cout]);
-        Some(BlockedConv { w, bias: b, cin, cout, k: [kh, kw], s: [p.stride[1], p.stride[2]], p: [p.padding[1], p.padding[2]], d: [p.dilation[1], p.dilation[2]], depthwise, act })
+        Some(BlockedConv { w, bias: b, cin, cout, k: [kh, kw], s: [p.stride[1], p.stride[2]], p: [p.padding[1], p.padding[2]], d: [p.dilation[1], p.dilation[2]], depthwise, groups, act })
     }
 
     /// Output spatial size for an `h x w` input.
@@ -451,7 +472,8 @@ impl BlockedConv {
             assert_eq!(r.dims(), [n, self.cout, oh, ow], "blocked conv: residual shape");
         }
         let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
-        let g = Geo { cinb: x.cb(), h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
+        let cinb_g = if self.depthwise { x.cb() } else { x.cb() / self.groups };
+        let g = Geo { cinb: cinb_g, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
         let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
         let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
         let op = SyncPtr(out.data_mut().as_mut_ptr());
@@ -472,20 +494,49 @@ impl BlockedConv {
         }
         // Filter sets of 2 blocks (16 output channels; the last may have 1). Wider sets would
         // need more than 16 vector registers for the 6-pixel tile and spill.
-        let nsets = coutb.div_ceil(2);
-        let sets: Vec<(usize, usize)> = (0..nsets).map(|s| (s * coutb / nsets, (s + 1) * coutb / nsets)).collect();
+        // sets never straddle a group: (first block, end block, first input block)
+        let coutb_g = coutb / self.groups;
+        let per_group = coutb_g.div_ceil(2);
+        let sets: Vec<(usize, usize, usize)> = (0..self.groups)
+            .flat_map(|grp| (0..per_group).map(move |s| (grp * coutb_g + s * coutb_g / per_group, grp * coutb_g + (s + 1) * coutb_g / per_group, grp * cinb_g)))
+            .collect();
+        let nsets = sets.len();
+        let ws_f = g.cinb * g.k[0] * g.k[1] * CB * CB;
+        // 1x1 stride-1 convs whose input is far bigger than L2: block the pixels so every
+        // filter set reuses an L2-resident slice of the input (otherwise each set streams the
+        // whole input from L3/DRAM again).
+        let in_bytes = h * w * g.cinb * CB * 4;
+        if g.k == [1, 1] && g.p == [0, 0] && g.s == [1, 1] && self.groups == 1 && in_bytes > 512 * 1024 {
+            let hw = h * w;
+            let chunk = ((96 * 1024) / (g.cinb * CB * 4) / 6 * 6).max(24);
+            let chunks = hw.div_ceil(chunk);
+            parallel_for(n * chunks, |t| {
+                let (img, ch) = (t / chunks, t % chunks);
+                let (p0, p1) = (ch * chunk, ((ch + 1) * chunk).min(hw));
+                let plane = hw * CB;
+                for &(b0, b1, _) in &sets {
+                    // SAFETY: each task writes pixels p0..p1 of every output block of one image.
+                    unsafe {
+                        let x_n = xp.get().add((img * g.cinb) * plane + p0 * CB);
+                        let o = op.get().add((img * coutb + b0) * plane + p0 * CB);
+                        let r = offset_or_null(rp.get(), (img * coutb + b0) * plane + p0 * CB);
+                        pw_entry(isa, &g, b1 - b0, x_n, wp.get().add(b0 * ws_f), ws_f, bp.get().add(b0 * CB), r, o, p1 - p0, act);
+                    }
+                }
+            });
+            return Blocked { t: out, c: self.cout };
+        }
         let rpt = rows_per_task(n * nsets * oh, oh);
         let chunks = oh.div_ceil(rpt);
-        let ws_f = g.cinb * g.k[0] * g.k[1] * CB * CB;
         parallel_for(n * nsets * chunks, |t| {
             let ch = t % chunks;
             let (img, si) = (t / chunks / nsets, t / chunks % nsets);
-            let (b0, b1) = sets[si];
+            let (b0, b1, ib0) = sets[si];
             let (r0, r1) = (ch * rpt, ((ch + 1) * rpt).min(oh));
             let plane = oh * ow * CB;
             // SAFETY: each task writes rows r0..r1 of output blocks b0..b1 of one image.
             unsafe {
-                let x_n = xp.get().add(img * g.cinb * h * w * CB);
+                let x_n = xp.get().add((img * cinb_g * self.groups + ib0) * h * w * CB);
                 let o = op.get().add((img * coutb + b0) * plane);
                 let r = offset_or_null(rp.get(), (img * coutb + b0) * plane);
                 let (w0, bias0) = (wp.get().add(b0 * ws_f), bp.get().add(b0 * CB));
@@ -500,11 +551,28 @@ impl BlockedConv {
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn conv_set<V: V8>(g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
+    if g.k == [1, 1] && g.p == [0, 0] {
+        return match fsz {
+            2 => pw_rows::<V, 2>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+            _ => pw_rows::<V, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+        };
+    }
     match fsz {
         2 => conv_rows::<V, 2>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
         _ => conv_rows::<V, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
     }
 }
+/// `count` pixels of a stride-1 1x1 conv (pointers already at the first pixel).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pw_pixels<V: V8>(g: &Geo, fsz: usize, x: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, count: usize, act: Act) {
+    let a = PwArgs { cinb: g.cinb, xs_icb: g.h * g.w * CB, w0, ws_f, os_f: g.oh * g.ow * CB, bias, res, out, act };
+    match fsz {
+        2 => pw_span::<V, 2, 8>(&a, x, 0, count, CB as isize),
+        _ => pw_span::<V, 1, 8>(&a, x, 0, count, CB as isize),
+    }
+}
+isa_entry!(pw_entry, pw_pixels, (g: &Geo, fsz: usize, x: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, count: usize, act: Act));
 isa_entry!(conv_entry, conv_set, (g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act));
 isa_entry!(dw_entry, dw_rows, (g: &Geo, x: *const f32, w: *const f32, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act));
 isa_entry!(pool_entry, pool_rows, (src: *const f32, dst: *mut f32, h: usize, w: usize, ow: usize, k: [usize; 2], s: [usize; 2], pd: [usize; 2], r0: usize, r1: usize));
@@ -589,20 +657,39 @@ struct Taps {
 #[allow(clippy::too_many_arguments)]
 unsafe fn conv_span<V: V8, const F: usize>(t: &Taps, x0: *const f32, xs_px: isize, o0: usize, os_px: usize, count: usize, kh_n: usize, kw_lo: usize, kw_hi: usize, w_row: *const f32) {
     let mut i = 0;
-    while i + 6 <= count {
-        let o = o0 + i * os_px;
-        conv_tile::<V, F, 6>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
-        i += 6;
+    // Full tiles get a compile-time pixel stride for the common strides 1 and 2: the six
+    // broadcast addresses become immediate offsets of one register (~20% faster on AVX).
+    macro_rules! tile {
+        ($p:literal, $xs:expr) => {{
+            let o = o0 + i * os_px;
+            conv_tile::<V, F, $p, { $xs }, { if $p >= 6 { 1 } else if $p >= 3 { 2 } else { 4 } }>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
+            i += $p;
+        }};
+    }
+    const S1: isize = CB as isize;
+    const S2: isize = 2 * CB as isize;
+    match xs_px {
+        S1 => {
+            while i + 6 <= count {
+                tile!(6, S1);
+            }
+        }
+        S2 => {
+            while i + 6 <= count {
+                tile!(6, S2);
+            }
+        }
+        _ => {
+            while i + 6 <= count {
+                tile!(6, 0);
+            }
+        }
     }
     if i + 3 <= count {
-        let o = o0 + i * os_px;
-        conv_tile::<V, F, 3>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
-        i += 3;
+        tile!(3, 0);
     }
     while i < count {
-        let o = o0 + i * os_px;
-        conv_tile::<V, F, 1>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
-        i += 1;
+        tile!(1, 0);
     }
 }
 
@@ -611,7 +698,7 @@ unsafe fn conv_span<V: V8, const F: usize>(t: &Taps, x0: *const f32, xs_px: isiz
 /// buffer; only taps in `kw_lo..kw_hi` are read).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn conv_tile<V: V8, const F: usize, const P: usize>(
+unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, const S: usize>(
     x: *const f32,
     xs_px: isize,
     xs_kh: isize,
@@ -631,8 +718,12 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize>(
     last: bool,
     act: Act,
 ) {
-    let mut acc = [[V::zero(); F]; P];
-    for (p, a) in acc.iter_mut().enumerate() {
+    // pixel stride: compile-time when XS != 0
+    let xs_px = if XS != 0 { XS } else { xs_px };
+    // Small tiles have too few accumulators to hide the add latency, so the channel sum is
+    // split over S independent chains (channels c, c+S, ...) and combined once at the end.
+    let mut acc = [[[V::zero(); F]; P]; S];
+    for (p, a) in acc[0].iter_mut().enumerate() {
         for (f, v) in a.iter_mut().enumerate() {
             *v = if first { V::ld(bias.add(f * CB)) } else { V::ld(out.add(f * os_f + p * os_px)) };
         }
@@ -643,23 +734,29 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize>(
             let wp = w.add((i * kw + j) * CB * CB);
             // Weights in registers, inputs streamed: P*F accumulators + F weights + 1
             // broadcast (15 of 16 registers for 6 x 2).
-            for c in 0..CB {
-                let mut wv = [V::zero(); F];
-                for (f, v) in wv.iter_mut().enumerate() {
-                    *v = V::ld(wp.add(f * ws_f + c * CB));
-                }
-                for (p, a) in acc.iter_mut().enumerate() {
-                    let b = V::splat(xp.wrapping_offset(p as isize * xs_px + c as isize));
-                    for (f, v) in a.iter_mut().enumerate() {
-                        *v = V::fma(b, wv[f], *v);
+            for c0 in (0..CB).step_by(S) {
+                for (sidx, acs) in acc.iter_mut().enumerate() {
+                    let c = c0 + sidx;
+                    let mut wv = [V::zero(); F];
+                    for (f, v) in wv.iter_mut().enumerate() {
+                        *v = V::ld(wp.add(f * ws_f + c * CB));
+                    }
+                    for (p, a) in acs.iter_mut().enumerate() {
+                        let b = V::splat(xp.wrapping_offset(p as isize * xs_px + c as isize));
+                        for (f, v) in a.iter_mut().enumerate() {
+                            *v = V::fma(b, wv[f], *v);
+                        }
                     }
                 }
             }
         }
     }
-    for (p, a) in acc.iter().enumerate() {
-        for (f, v) in a.iter().enumerate() {
-            let mut v = *v;
+    for p in 0..P {
+        for f in 0..F {
+            let mut v = acc[0][p][f];
+            for sidx in 1..S {
+                v = V::add(v, acc[sidx][p][f]);
+            }
             let o = out.add(f * os_f + p * os_px);
             if last {
                 if !res.is_null() {
@@ -668,6 +765,108 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize>(
                 v = v.act(act);
             }
             v.st(o);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pointwise (1x1, no padding) conv: GEMM-like, every input block summed in registers
+// ---------------------------------------------------------------------------
+
+/// Rows `r0..r1` of `F` output blocks of a 1x1 conv. Stride 1 runs the rows as one long span
+/// of pixels; other strides go row by row.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pw_rows<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
+    let (xs_icb, os_f) = (g.h * g.w * CB, g.oh * g.ow * CB);
+    let pw = PwArgs { cinb: g.cinb, xs_icb, w0, ws_f, os_f, bias, res, out, act };
+    if g.s == [1, 1] {
+        // output pixel i reads input pixel i
+        pw_span::<V, F, 8>(&pw, x_n.add(r0 * g.w * CB), r0 * g.ow * CB, (r1 - r0) * g.ow, CB as isize);
+    } else {
+        for r in r0..r1 {
+            let x_row = x_n.add(r * g.s[0] * g.w * CB);
+            let xs = (g.s[1] * CB) as isize;
+            if xs == 2 * CB as isize {
+                pw_span::<V, F, 16>(&pw, x_row, r * g.ow * CB, g.ow, xs);
+            } else {
+                pw_span::<V, F, 0>(&pw, x_row, r * g.ow * CB, g.ow, xs);
+            }
+        }
+    }
+}
+
+struct PwArgs {
+    cinb: usize,
+    xs_icb: usize,
+    w0: *const f32,
+    ws_f: usize,
+    os_f: usize,
+    bias: *const f32,
+    res: *const f32,
+    out: *mut f32,
+    act: Act,
+}
+
+#[inline(always)]
+unsafe fn pw_span<V: V8, const F: usize, const XS: isize>(a: &PwArgs, x0: *const f32, o0: usize, count: usize, xs_px: isize) {
+    let mut i = 0;
+    while i + 6 <= count {
+        pw_tile::<V, F, 6, XS, 1>(a, x0.offset(i as isize * xs_px), xs_px, o0 + i * CB);
+        i += 6;
+    }
+    if i + 3 <= count {
+        pw_tile::<V, F, 3, XS, 2>(a, x0.offset(i as isize * xs_px), xs_px, o0 + i * CB);
+        i += 3;
+    }
+    while i < count {
+        pw_tile::<V, F, 1, XS, 4>(a, x0.offset(i as isize * xs_px), xs_px, o0 + i * CB);
+        i += 1;
+    }
+}
+
+/// `P` pixels x `F` output blocks of a 1x1 conv, summed over every input block in registers
+/// (`S` independent chains for small tiles), then bias + residual + activation, stored once.
+#[inline(always)]
+unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const S: usize>(a: &PwArgs, x: *const f32, xs_px: isize, o: usize) {
+    let xs_px = if XS != 0 { XS } else { xs_px };
+    let mut acc = [[[V::zero(); F]; P]; S];
+    for (f, v) in acc[0][0].iter_mut().enumerate() {
+        *v = V::ld(a.bias.add(f * CB));
+    }
+    for p in 1..P {
+        acc[0][p] = acc[0][0];
+    }
+    for icb in 0..a.cinb {
+        let xp = x.add(icb * a.xs_icb);
+        let wp = a.w0.add(icb * CB * CB);
+        for c0 in (0..CB).step_by(S) {
+            for (sidx, acs) in acc.iter_mut().enumerate() {
+                let c = c0 + sidx;
+                let mut wv = [V::zero(); F];
+                for (f, v) in wv.iter_mut().enumerate() {
+                    *v = V::ld(wp.add(f * a.ws_f + c * CB));
+                }
+                for (p, ac) in acs.iter_mut().enumerate() {
+                    let b = V::splat(xp.offset(p as isize * xs_px + c as isize));
+                    for (f, v) in ac.iter_mut().enumerate() {
+                        *v = V::fma(b, wv[f], *v);
+                    }
+                }
+            }
+        }
+    }
+    for p in 0..P {
+        for f in 0..F {
+            let mut v = acc[0][p][f];
+            for sidx in 1..S {
+                v = V::add(v, acc[sidx][p][f]);
+            }
+            let off = o + f * a.os_f + p * CB;
+            if !a.res.is_null() {
+                v = V::add(v, V::ld(a.res.add(off)));
+            }
+            v.act(a.act).st(a.out.add(off));
         }
     }
 }
@@ -732,6 +931,38 @@ unsafe fn dw_tile<V: V8>(g: &Geo, x: *const f32, w: *const f32, bv: V, res: *con
 // ---------------------------------------------------------------------------
 // Pooling
 // ---------------------------------------------------------------------------
+
+crate::multiversion! {
+    fn scale8(x: &mut [f32], s: &[f32]) {
+        let s: [f32; 8] = s.try_into().unwrap();
+        for px in x.chunks_exact_mut(8) {
+            for l in 0..8 {
+                px[l] *= s[l];
+            }
+        }
+    }
+}
+
+/// `x[n][c][..] *= s[n or 0][c]` (squeeze-and-excitation gating) without leaving the blocked
+/// layout. `s` holds `c` values (shared by every image) or `n * c`. In place when `x` is
+/// the only owner of its buffer.
+pub fn channel_scale(mut x: Blocked, s: &[f32]) -> Blocked {
+    let (n, cb, c) = (x.n(), x.cb(), x.c);
+    assert!(s.len() == c || s.len() == n * c, "channel_scale: {} scales for {n}x{c}", s.len());
+    let plane = x.h() * x.w() * CB;
+    let per_image = s.len() == n * c;
+    let p = crate::runtime::parallel::SyncPtr(x.t.data_mut().as_mut_ptr());
+    crate::runtime::parallel::parallel_for(n * cb, |i| {
+        let (img, b) = (i / cb, i % cb);
+        let mut s8 = [0.0f32; 8];
+        for l in 0..CB.min(c - b * CB) {
+            s8[l] = s[if per_image { img * c } else { 0 } + b * CB + l];
+        }
+        // SAFETY: each task owns one (image, channel block) plane.
+        scale8(unsafe { std::slice::from_raw_parts_mut(p.get().add(i * plane), plane) }, &s8);
+    });
+    x
+}
 
 /// Can [`max_pool`] run these parameters? (2-d, floor mode.)
 pub fn pool_supported(p: &PoolParams) -> bool {
@@ -854,6 +1085,15 @@ mod tests {
             ([2, 24, 13, 13], [24, 1, 3, 3], 1, 1, 1, 24, true, Act::Relu),
             ([1, 20, 16, 16], [20, 1, 3, 3], 2, 1, 1, 20, false, Act::Relu6),
             ([1, 8, 9, 9], [8, 1, 5, 5], 1, 4, 2, 8, false, Act::None),
+            // pointwise: long flattened spans, odd counts, strides, many input blocks, residual
+            ([2, 40, 7, 9], [24, 40, 1, 1], 1, 0, 1, 1, true, Act::Relu),
+            ([1, 64, 5, 3], [72, 64, 1, 1], 1, 0, 1, 1, false, Act::None),
+            ([1, 16, 11, 13], [8, 16, 1, 1], 2, 0, 1, 1, true, Act::Relu6),
+            ([1, 13, 10, 10], [11, 13, 1, 1], 3, 0, 1, 1, false, Act::LeakyRelu(0.2)),
+            // grouped with whole channel blocks (RegNet / ResNeXt style)
+            ([2, 48, 9, 9], [48, 8, 3, 3], 1, 1, 1, 6, true, Act::Relu),
+            ([1, 32, 12, 12], [64, 16, 3, 3], 2, 1, 1, 2, false, Act::None),
+            ([1, 64, 7, 7], [32, 16, 1, 1], 1, 0, 1, 4, false, Act::Relu),
         ];
         for (xd, wd, s, p, d, gr, use_res, act) in cases {
             let prm = ConvParams::uniform(2, s, p, d, gr);
