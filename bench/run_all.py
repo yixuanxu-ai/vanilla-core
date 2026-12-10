@@ -6,6 +6,7 @@ Each round runs vanilla-core, PyTorch, ONNX Runtime and TensorFlow once over all
 (rotating which goes first), so slow drift in machine state (turbo, thermals, battery)
 hits every framework alike. The reported time per workload is the median over rounds of
 each round's median. Raw JSON lines go to <out>.jsonl, the table to <out>.md.
+TensorFlow runs with and without oneDNN and keeps the faster result per workload.
 
 Build the Rust runner first: cargo build --release --example bench
 """
@@ -27,6 +28,21 @@ GPU = {"pytorch-mps (GPU)"}
 
 
 def run(fw, threads, args):
+    if fw == "tf":
+        # TensorFlow's oneDNN path has a pathological batch-1 conv on some builds (TF 2.22 on
+        # Windows: ~1.9 s vs ~1.8 ms without it), while helping elsewhere. Give TF its best:
+        # run both configurations and keep the faster one per workload.
+        best = {}
+        for onednn in ("1", "0"):
+            for row in run_one(fw, threads, args, {"TF_ENABLE_ONEDNN_OPTS": onednn}):
+                row["tf_onednn"] = onednn
+                if row["workload"] not in best or row["median_ms"] < best[row["workload"]]["median_ms"]:
+                    best[row["workload"]] = row
+        return list(best.values())
+    return run_one(fw, threads, args, {})
+
+
+def run_one(fw, threads, args, extra_env):
     if fw == "vanilla":
         cmd = [EXE, "--threads", str(threads), "--min-time", str(args.min_time)]
     else:
@@ -34,6 +50,7 @@ def run(fw, threads, args):
     if args.filter:
         cmd += ["--filter", args.filter]
     env = dict(os.environ)
+    env.update(extra_env)
     if fw == "vanilla":
         env["VANILLA_NUM_THREADS"] = str(threads)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=ROOT)
