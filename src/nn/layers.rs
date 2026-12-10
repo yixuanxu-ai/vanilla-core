@@ -23,6 +23,8 @@ pub struct FusedConv {
     packed: Option<PackedConvWeights>,
     /// The same conv for the channel-blocked inference path (x86), when it applies.
     blocked: Option<BlockedConv>,
+    /// The same conv on the GPU, uploaded on first use (`None` if unsupported there).
+    gpu: std::sync::OnceLock<Option<crate::kernels::cuda::GpuConv>>,
 }
 
 impl FusedConv {
@@ -59,7 +61,7 @@ impl FusedConv {
         let depthwise = conv.params.groups > 1 && weight.dim(1) == 1 && (weight.ndim() < 5 || weight.dim(2) == 1);
         let packed = (!depthwise).then(|| PackedConvWeights::new(&weight, conv.params.groups));
         let blocked = if blocked::enabled() { BlockedConv::new(&weight, &bias, &conv.params, act) } else { None };
-        FusedConv { weight, bias, params: conv.params, act, packed, blocked }
+        FusedConv { weight, bias, params: conv.params, act, packed, blocked, gpu: std::sync::OnceLock::new() }
     }
 
     /// Run on either layout. Blocked input stays blocked; plain input switches to the blocked
@@ -77,6 +79,15 @@ impl FusedConv {
             }
         }
         Feat::Plain(self.run(&x.into_plain(), residual.map(Feat::into_plain).as_ref()))
+    }
+
+    /// Run on the GPU (weights are uploaded on the first call).
+    pub fn run_cuda(&self, x: &crate::kernels::cuda::GpuTensor, residual: Option<&crate::kernels::cuda::GpuTensor>) -> crate::runtime::cuda::Result<crate::kernels::cuda::GpuTensor> {
+        let g = self.gpu.get_or_init(|| crate::kernels::cuda::GpuConv::new(&self.weight, &self.bias, &self.params, self.act).ok().flatten());
+        match g {
+            Some(g) => g.run(x, residual),
+            None => Err(crate::runtime::cuda::CudaError(format!("conv {:?} is not supported on the GPU yet", self.weight.dims()))),
+        }
     }
 
     /// Does [`FusedConv::run_feat`] run this conv in the blocked layout for blocked input?
@@ -372,6 +383,15 @@ impl Module for Act_ {
 pub struct MaxPool(pub PoolParams);
 
 impl MaxPool {
+    /// Max-pool on the GPU (square 2-d windows, floor mode).
+    pub fn infer_cuda(&self, x: &crate::kernels::cuda::GpuTensor) -> crate::runtime::cuda::Result<crate::kernels::cuda::GpuTensor> {
+        let p = &self.0;
+        if p.ceil_mode || p.kernel[1] != p.kernel[2] || p.stride[1] != p.stride[2] || p.padding[1] != p.padding[2] || p.kernel[0] != 1 {
+            return Err(crate::runtime::cuda::CudaError("this max-pool is not supported on the GPU yet".into()));
+        }
+        crate::kernels::cuda::max_pool(x, p.kernel[1], p.stride[1], p.padding[1])
+    }
+
     /// Max-pool in whichever layout `x` is in.
     pub fn infer_feat(&self, x: Feat) -> Feat {
         match x {
@@ -498,6 +518,33 @@ pub struct Sequential {
 impl Sequential {
     pub fn new(layers: Vec<Box<dyn Module>>) -> Sequential {
         Sequential { layers, plan: Mutex::new(None) }
+    }
+
+    /// Prepared inference on the GPU: convs and max-pools run there; from the first other
+    /// layer on (e.g. flatten + classifier) the activation comes back and runs on the CPU.
+    pub fn infer_cuda(&self, x: &Tensor) -> crate::runtime::cuda::Result<Tensor> {
+        use crate::kernels::cuda::GpuTensor;
+        let plan = self.plan.lock().unwrap().clone().ok_or_else(|| crate::runtime::cuda::CudaError("call prepare_inference first".into()))?;
+        let mut g = Some(GpuTensor::from_host(x)?);
+        let mut h = x.clone();
+        for s in plan.iter() {
+            match (&g, s) {
+                (Some(gx), Step::Fused(fc)) => g = Some(fc.run_cuda(gx, None)?),
+                (Some(gx), Step::Layer(i)) if self.layers[*i].as_any().downcast_ref::<MaxPool>().is_some() => {
+                    g = Some(self.layers[*i].as_any().downcast_ref::<MaxPool>().unwrap().infer_cuda(gx)?)
+                }
+                (Some(gx), Step::Layer(i)) => {
+                    h = self.layers[*i].infer(&gx.to_host()?);
+                    g = None;
+                }
+                (None, Step::Fused(fc)) => h = fc.run(&h, None),
+                (None, Step::Layer(i)) => h = self.layers[*i].infer(&h),
+            }
+        }
+        match g {
+            Some(gx) => gx.to_host(),
+            None => Ok(h),
+        }
     }
 }
 

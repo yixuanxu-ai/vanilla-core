@@ -4,7 +4,10 @@
 //! JIT-compiled by the NVIDIA driver for the installed GPU on first use. Targets PTX ISA 6.0 /
 //! sm_50, so one module runs on every GPU from Maxwell on.
 
-use crate::runtime::cuda::{Arg, DevPtr, Gpu, Kernel, Module, Result};
+use crate::kernels::conv::ConvParams;
+use crate::kernels::gemm::Act;
+use crate::runtime::cuda::{Arg, DevBuf, DevPtr, Gpu, Kernel, Module, Result};
+use crate::tensor::Tensor;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -19,119 +22,416 @@ pub struct GpuEpilogue {
 }
 
 // ---------------------------------------------------------------------------
-// SGEMM: C[b] = A * B[b] (row-major), 128x128 block tile, 8x8 per thread
+// SGEMM: C[b] = A * B[b] (row-major), register-tiled, optional split-K
 // ---------------------------------------------------------------------------
 
-const BM: usize = 128;
-const BN: usize = 128;
+/// One SGEMM tile configuration: `BM x BN` per 256-thread block, `TM x TN` per thread.
+#[derive(Clone, Copy)]
+struct Tile {
+    bm: usize,
+    bn: usize,
+    tm: usize,
+    tn: usize,
+}
+
 const BK: usize = 8;
 const THREADS: usize = 256;
+const BIG: Tile = Tile { bm: 128, bn: 128, tm: 8, tn: 8 };
+const SMALL: Tile = Tile { bm: 64, bn: 64, tm: 4, tn: 4 };
 
-fn sgemm_ptx() -> String {
+/// PTX for `C[z] = epi(A * B[z / splits])` over the K range of split `z % splits`.
+/// With `splits > 1` the caller points C at a workspace and applies the epilogue in
+/// `vc_splitk_reduce`.
+fn sgemm_ptx(name: &str, t: Tile) -> String {
+    let (bm, bn, tm, tn) = (t.bm, t.bn, t.tm, t.tn);
+    assert_eq!((bm / tm) * (bn / tn), THREADS);
+    assert_eq!(bm, bn, "double buffering shares one buffer offset for A and B");
+    let ea = bm * BK / THREADS; // A elements loaded per thread
+    let eb = BK * bn / THREADS; // B elements loaded per thread
     let mut s = String::new();
     let w = &mut s;
-    let _ = writeln!(w, ".version 6.0\n.target sm_50\n.address_size 64\n");
     let _ = writeln!(
         w,
-        ".visible .entry vc_sgemm(\n  .param .u64 pA, .param .u64 pB, .param .u64 pC, .param .u64 pBias, .param .u64 pR,\n  .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pLda, .param .u32 pLdb, .param .u32 pLdc,\n  .param .u64 pSB, .param .u64 pSC, .param .u32 pRelu)\n{{"
+        ".visible .entry {name}(\n  .param .u64 pA, .param .u64 pB, .param .u64 pC, .param .u64 pBias, .param .u64 pR,\n  .param .u32 pM, .param .u32 pN, .param .u32 pK, .param .u32 pLda, .param .u32 pLdb, .param .u32 pLdc,\n  .param .u64 pSB, .param .u64 pSC, .param .u32 pRelu, .param .u32 pSplits, .param .u32 pKc)\n{{"
     );
     let _ = writeln!(
         w,
-        "  .reg .pred %p<8>;\n  .reg .pred %pam, %pbk, %pdone, %prow, %pcol, %phb, %phr, %prelu;\n  .reg .b32 %r<16>;\n  .reg .b32 %th, %tx, %ty, %bx, %by, %bz, %M, %N, %K, %lda, %ldb, %ldc, %relu, %k0, %gm, %gn, %ak, %bk, %row, %col, %kk;\n  .reg .b64 %rd<16>;\n  .reg .b64 %A, %B, %C, %Bias, %R, %SB, %SC, %Arow, %sAst, %sBst, %sAld, %sBld;\n  .reg .f32 %acc<64>;\n  .reg .f32 %a<8>;\n  .reg .f32 %b<8>;\n  .reg .f32 %la<4>;\n  .reg .f32 %lb<4>;\n  .reg .f32 %v, %t;\n  .shared .align 16 .f32 sA[{}];\n  .shared .align 16 .f32 sB[{}];",
-        BK * BM,
-        BK * BN
+        "  .reg .pred %p<8>;\n  .reg .pred %pam, %pbk, %pdone, %prow, %pcol, %phb, %phr, %prelu;\n  .reg .b32 %r<16>;\n  .reg .b32 %th, %tx, %ty, %bx, %by, %bz, %M, %N, %K, %lda, %ldb, %ldc, %relu, %k0, %kend, %gm, %gn, %ak, %bk, %row, %col, %kk, %splits, %kc, %bb, %sp, %k1;\n  .reg .b64 %rd<16>;\n  .reg .b64 %A, %B, %C, %Bias, %R, %SB, %SC, %Arow, %sAst, %sBst, %sAld, %sBld, %cur, %nxt, %rAld, %rBld;\n  .reg .f32 %acc<{}>;\n  .reg .f32 %a<{tm}>;\n  .reg .f32 %b<{tn}>;\n  .reg .f32 %la<{ea}>;\n  .reg .f32 %lb<{eb}>;\n  .reg .f32 %v, %t;\n  .shared .align 16 .f32 sA[{}];\n  .shared .align 16 .f32 sB[{}];",
+        tm * tn,
+        2 * BK * bm,
+        2 * BK * bn
     );
-    // parameters and coordinates
     for (r, p) in [("%A", "pA"), ("%B", "pB"), ("%C", "pC"), ("%Bias", "pBias"), ("%R", "pR"), ("%SB", "pSB"), ("%SC", "pSC")] {
         let _ = writeln!(w, "  ld.param.u64 {r}, [{p}];");
     }
-    for (r, p) in [("%M", "pM"), ("%N", "pN"), ("%K", "pK"), ("%lda", "pLda"), ("%ldb", "pLdb"), ("%ldc", "pLdc"), ("%relu", "pRelu")] {
+    for (r, p) in [("%M", "pM"), ("%N", "pN"), ("%K", "pK"), ("%lda", "pLda"), ("%ldb", "pLdb"), ("%ldc", "pLdc"), ("%relu", "pRelu"), ("%splits", "pSplits"), ("%kc", "pKc")] {
         let _ = writeln!(w, "  ld.param.u32 {r}, [{p}];");
     }
     let _ = writeln!(
         w,
-        "  mov.u32 %th, %tid.x;\n  mov.u32 %bx, %ctaid.x;\n  mov.u32 %by, %ctaid.y;\n  mov.u32 %bz, %ctaid.z;\n  and.b32 %tx, %th, 15;\n  shr.u32 %ty, %th, 4;"
+        "  mov.u32 %th, %tid.x;\n  mov.u32 %bx, %ctaid.x;\n  mov.u32 %by, %ctaid.y;\n  mov.u32 %bz, %ctaid.z;\n  and.b32 %tx, %th, {};\n  shr.u32 %ty, %th, {};",
+        bn / tn - 1,
+        (bn / tn).trailing_zeros()
     );
-    // batch offsets: B += bz*SB, C/R += bz*SC (elements)
+    // z -> (batch entry, split); K range of this split
     let _ = writeln!(
         w,
-        "  cvt.u64.u32 %rd0, %bz;\n  mul.lo.u64 %rd1, %rd0, %SB;\n  shl.b64 %rd1, %rd1, 2;\n  add.u64 %B, %B, %rd1;\n  mul.lo.u64 %rd1, %rd0, %SC;\n  shl.b64 %rd1, %rd1, 2;\n  add.u64 %C, %C, %rd1;\n  setp.ne.u64 %phr, %R, 0;\n  @%phr add.u64 %R, %R, %rd1;\n  setp.ne.u64 %phb, %Bias, 0;\n  setp.ne.u32 %prelu, %relu, 0;"
+        "  div.u32 %bb, %bz, %splits;\n  rem.u32 %sp, %bz, %splits;\n  mul.lo.u32 %k0, %sp, %kc;\n  add.u32 %kend, %k0, %kc;\n  min.u32 %kend, %kend, %K;"
     );
-    // A tile loads: row = tid>>1, k = (tid&1)*4 ; gm = by*128 + row
+    // B += bb*SB; C/R += bz*SC (elements)
     let _ = writeln!(
         w,
-        "  shr.u32 %r0, %th, 1;\n  and.b32 %ak, %th, 1;\n  shl.b32 %ak, %ak, 2;\n  mad.lo.u32 %gm, %by, {BM}, %r0;\n  setp.lt.u32 %pam, %gm, %M;\n  mul.wide.u32 %rd2, %gm, %lda;\n  shl.b64 %rd2, %rd2, 2;\n  add.u64 %Arow, %A, %rd2;"
+        "  cvt.u64.u32 %rd0, %bb;\n  mul.lo.u64 %rd1, %rd0, %SB;\n  shl.b64 %rd1, %rd1, 2;\n  add.u64 %B, %B, %rd1;\n  cvt.u64.u32 %rd0, %bz;\n  mul.lo.u64 %rd1, %rd0, %SC;\n  shl.b64 %rd1, %rd1, 2;\n  add.u64 %C, %C, %rd1;\n  setp.ne.u64 %phr, %R, 0;\n  @%phr add.u64 %R, %R, %rd1;\n  setp.ne.u64 %phb, %Bias, 0;\n  setp.ne.u32 %prelu, %relu, 0;"
     );
-    // shared store address for A: sA[(ak)*128 + row] (transposed: [k][m])
-    let _ = writeln!(w, "  mad.lo.u32 %r1, %ak, {BM}, %r0;\n  shl.b32 %r1, %r1, 2;\n  mov.u64 %rd3, sA;\n  cvt.u64.u32 %rd4, %r1;\n  add.u64 %sAst, %rd3, %rd4;");
-    // B tile loads: k = tid>>5, n = (tid&31)*4 ; gn = bx*128 + n
+    // A loads: row = th / (BK/ea), k = (th % (BK/ea)) * ea
+    let apr = BK / ea;
     let _ = writeln!(
         w,
-        "  shr.u32 %bk, %th, 5;\n  and.b32 %r2, %th, 31;\n  shl.b32 %r2, %r2, 2;\n  mad.lo.u32 %gn, %bx, {BN}, %r2;\n  mad.lo.u32 %r3, %bk, {BN}, %r2;\n  shl.b32 %r3, %r3, 2;\n  mov.u64 %rd5, sB;\n  cvt.u64.u32 %rd6, %r3;\n  add.u64 %sBst, %rd5, %rd6;"
+        "  shr.u32 %r0, %th, {};\n  and.b32 %ak, %th, {};\n  mul.lo.u32 %ak, %ak, {ea};\n  mad.lo.u32 %gm, %by, {bm}, %r0;\n  setp.lt.u32 %pam, %gm, %M;\n  mul.wide.u32 %rd2, %gm, %lda;\n  shl.b64 %rd2, %rd2, 2;\n  add.u64 %Arow, %A, %rd2;",
+        apr.trailing_zeros(),
+        apr - 1
     );
-    // shared read bases: sA[k][ty*8], sB[k][tx*8]
-    let _ = writeln!(w, "  shl.b32 %r4, %ty, 5;\n  cvt.u64.u32 %rd7, %r4;\n  add.u64 %sAld, %rd3, %rd7;\n  shl.b32 %r5, %tx, 5;\n  cvt.u64.u32 %rd8, %r5;\n  add.u64 %sBld, %rd5, %rd8;");
-    for i in 0..64 {
+    let _ = writeln!(w, "  mad.lo.u32 %r1, %ak, {bm}, %r0;\n  shl.b32 %r1, %r1, 2;\n  mov.u64 %rd3, sA;\n  cvt.u64.u32 %rd4, %r1;\n  add.u64 %sAst, %rd3, %rd4;");
+    // B loads: k = th / (BN/eb), n = (th % (BN/eb)) * eb
+    let bpr = bn / eb;
+    let _ = writeln!(
+        w,
+        "  shr.u32 %bk, %th, {};\n  and.b32 %r2, %th, {};\n  mul.lo.u32 %r2, %r2, {eb};\n  mad.lo.u32 %gn, %bx, {bn}, %r2;\n  mad.lo.u32 %r3, %bk, {bn}, %r2;\n  shl.b32 %r3, %r3, 2;\n  mov.u64 %rd5, sB;\n  cvt.u64.u32 %rd6, %r3;\n  add.u64 %sBst, %rd5, %rd6;",
+        bpr.trailing_zeros(),
+        bpr - 1
+    );
+    let _ = writeln!(
+        w,
+        "  mul.lo.u32 %r4, %ty, {};\n  cvt.u64.u32 %rd7, %r4;\n  add.u64 %sAld, %rd3, %rd7;\n  mul.lo.u32 %r5, %tx, {};\n  cvt.u64.u32 %rd8, %r5;\n  add.u64 %sBld, %rd5, %rd8;",
+        tm * 4,
+        tn * 4
+    );
+    for i in 0..tm * tn {
         let _ = writeln!(w, "  mov.f32 %acc{i}, 0f00000000;");
     }
-    let _ = writeln!(w, "  mov.u32 %k0, 0;\nLOOP:\n  setp.ge.u32 %pdone, %k0, %K;\n  @%pdone bra END;");
-    // global -> registers (predicated, zero fill)
-    for q in 0..4 {
-        let _ = writeln!(
-            w,
-            "  add.u32 %kk, %k0, %ak;\n  add.u32 %kk, %kk, {q};\n  setp.lt.u32 %p0, %kk, %K;\n  and.pred %p0, %p0, %pam;\n  mul.wide.u32 %rd9, %kk, 4;\n  add.u64 %rd9, %Arow, %rd9;\n  mov.f32 %la{q}, 0f00000000;\n  @%p0 ld.global.nc.f32 %la{q}, [%rd9];"
-        );
-    }
-    let _ = writeln!(w, "  add.u32 %kk, %k0, %bk;\n  setp.lt.u32 %pbk, %kk, %K;\n  mul.wide.u32 %rd10, %kk, %ldb;\n  shl.b64 %rd10, %rd10, 2;\n  add.u64 %rd10, %B, %rd10;");
-    for q in 0..4 {
-        let _ = writeln!(
-            w,
-            "  add.u32 %col, %gn, {q};\n  setp.lt.u32 %p1, %col, %N;\n  and.pred %p1, %p1, %pbk;\n  mul.wide.u32 %rd11, %col, 4;\n  add.u64 %rd11, %rd10, %rd11;\n  mov.f32 %lb{q}, 0f00000000;\n  @%p1 ld.global.nc.f32 %lb{q}, [%rd11];"
-        );
-    }
-    // registers -> shared
-    for q in 0..4 {
-        let _ = writeln!(w, "  st.shared.f32 [%sAst+{}], %la{q};", q * BM * 4);
-    }
-    let _ = writeln!(w, "  st.shared.v4.f32 [%sBst], {{%lb0, %lb1, %lb2, %lb3}};\n  bar.sync 0;");
-    // compute: 8 k-steps of an 8x8 outer product
+    // Double buffering: tile k+1 is loaded from global memory (into registers) while tile k
+    // is multiplied out of shared memory, then stored into the other shared buffer. One
+    // barrier per step suffices: buffer (i+1)%2 was last read in step i-1, before its barrier.
+    let half = BK * bm * 4; // bytes per buffer (bm == bn)
+    let loads = |w: &mut String, k: &str| {
+        for q in 0..ea {
+            let _ = writeln!(
+                w,
+                "  add.u32 %kk, {k}, %ak;\n  add.u32 %kk, %kk, {q};\n  setp.lt.u32 %p0, %kk, %kend;\n  and.pred %p0, %p0, %pam;\n  mul.wide.u32 %rd9, %kk, 4;\n  add.u64 %rd9, %Arow, %rd9;\n  mov.f32 %la{q}, 0f00000000;\n  @%p0 ld.global.nc.f32 %la{q}, [%rd9];"
+            );
+        }
+        let _ = writeln!(w, "  add.u32 %kk, {k}, %bk;\n  setp.lt.u32 %pbk, %kk, %kend;\n  mul.wide.u32 %rd10, %kk, %ldb;\n  shl.b64 %rd10, %rd10, 2;\n  add.u64 %rd10, %B, %rd10;");
+        for q in 0..eb {
+            let _ = writeln!(
+                w,
+                "  add.u32 %col, %gn, {q};\n  setp.lt.u32 %p1, %col, %N;\n  and.pred %p1, %p1, %pbk;\n  mul.wide.u32 %rd11, %col, 4;\n  add.u64 %rd11, %rd10, %rd11;\n  mov.f32 %lb{q}, 0f00000000;\n  @%p1 ld.global.nc.f32 %lb{q}, [%rd11];"
+            );
+        }
+    };
+    let lbs: Vec<String> = (0..eb).map(|q| format!("%lb{q}")).collect();
+    let stores = |w: &mut String, off: &str| {
+        let _ = writeln!(w, "  add.u64 %rd12, %sAst, {off};\n  add.u64 %rd13, %sBst, {off};");
+        for q in 0..ea {
+            let _ = writeln!(w, "  st.shared.f32 [%rd12+{}], %la{q};", q * bm * 4);
+        }
+        let _ = writeln!(w, "  st.shared.v{eb}.f32 [%rd13], {{{}}};", lbs.join(", "));
+    };
+    loads(w, "%k0");
+    stores(w, "0");
+    let _ = writeln!(w, "  bar.sync 0;\n  mov.u64 %cur, 0;");
+    let _ = writeln!(w, "LOOP:\n  setp.ge.u32 %pdone, %k0, %kend;\n  @%pdone bra END;\n  add.u32 %k1, %k0, {BK};");
+    loads(w, "%k1");
+    let _ = writeln!(w, "  add.u64 %rAld, %sAld, %cur;\n  add.u64 %rBld, %sBld, %cur;");
+    let v4 = |w: &mut String, reg: &str, n: usize, base: &str, off: usize| {
+        for c in 0..n / 4 {
+            let _ = writeln!(w, "  ld.shared.v4.f32 {{%{reg}{}, %{reg}{}, %{reg}{}, %{reg}{}}}, [{base}+{}];", c * 4, c * 4 + 1, c * 4 + 2, c * 4 + 3, off + c * 16);
+        }
+    };
     for k in 0..BK {
-        let off = k * BM * 4;
-        let _ = writeln!(
-            w,
-            "  ld.shared.v4.f32 {{%a0, %a1, %a2, %a3}}, [%sAld+{off}];\n  ld.shared.v4.f32 {{%a4, %a5, %a6, %a7}}, [%sAld+{}];\n  ld.shared.v4.f32 {{%b0, %b1, %b2, %b3}}, [%sBld+{off}];\n  ld.shared.v4.f32 {{%b4, %b5, %b6, %b7}}, [%sBld+{}];",
-            off + 16,
-            off + 16
-        );
-        for i in 0..8 {
-            for j in 0..8 {
-                let _ = writeln!(w, "  fma.rn.f32 %acc{}, %a{i}, %b{j}, %acc{};", i * 8 + j, i * 8 + j);
+        v4(w, "a", tm, "%rAld", k * bm * 4);
+        v4(w, "b", tn, "%rBld", k * bn * 4);
+        for i in 0..tm {
+            for j in 0..tn {
+                let _ = writeln!(w, "  fma.rn.f32 %acc{}, %a{i}, %b{j}, %acc{};", i * tn + j, i * tn + j);
             }
         }
     }
-    let _ = writeln!(w, "  bar.sync 0;\n  add.u32 %k0, %k0, {BK};\n  bra LOOP;\nEND:");
-    // epilogue: row = by*128 + ty*8 + i, col = bx*128 + tx*8 + j
-    for i in 0..8 {
+    let _ = writeln!(w, "  mov.u64 %rd14, {half};\n  sub.u64 %nxt, %rd14, %cur;");
+    stores(w, "%nxt");
+    let _ = writeln!(w, "  bar.sync 0;\n  mov.u64 %cur, %nxt;\n  mov.u32 %k0, %k1;\n  bra LOOP;\nEND:");
+    for i in 0..tm {
         let _ = writeln!(
             w,
-            "  mul.lo.u32 %row, %by, {BM};\n  add.u32 %row, %row, {i};\n  mad.lo.u32 %row, %ty, 8, %row;\n  setp.lt.u32 %prow, %row, %M;\n  @!%prow bra SKIP{i};\n  mov.f32 %t, 0f00000000;\n  mul.wide.u32 %rd12, %row, 4;\n  add.u64 %rd12, %Bias, %rd12;\n  @%phb ld.global.nc.f32 %t, [%rd12];\n  mul.wide.u32 %rd13, %row, %ldc;"
+            "  mul.lo.u32 %row, %by, {bm};\n  add.u32 %row, %row, {i};\n  mad.lo.u32 %row, %ty, {tm}, %row;\n  setp.lt.u32 %prow, %row, %M;\n  @!%prow bra SKIP{i};\n  mov.f32 %t, 0f00000000;\n  mul.wide.u32 %rd12, %row, 4;\n  add.u64 %rd12, %Bias, %rd12;\n  @%phb ld.global.nc.f32 %t, [%rd12];\n  mul.wide.u32 %rd13, %row, %ldc;"
         );
-        for j in 0..8 {
+        for j in 0..tn {
             let _ = writeln!(
                 w,
-                "  mul.lo.u32 %col, %bx, {BN};\n  add.u32 %col, %col, {j};\n  mad.lo.u32 %col, %tx, 8, %col;\n  setp.lt.u32 %pcol, %col, %N;\n  cvt.u64.u32 %rd14, %col;\n  add.u64 %rd14, %rd13, %rd14;\n  shl.b64 %rd14, %rd14, 2;\n  add.f32 %v, %acc{}, %t;\n  add.u64 %rd15, %R, %rd14;\n  and.pred %p2, %pcol, %phr;\n  @%p2 ld.global.f32 %a0, [%rd15];\n  @%p2 add.f32 %v, %v, %a0;\n  @%prelu max.f32 %v, %v, 0f00000000;\n  add.u64 %rd15, %C, %rd14;\n  @%pcol st.global.f32 [%rd15], %v;",
-                i * 8 + j
+                "  mul.lo.u32 %col, %bx, {bn};\n  add.u32 %col, %col, {j};\n  mad.lo.u32 %col, %tx, {tn}, %col;\n  setp.lt.u32 %pcol, %col, %N;\n  cvt.u64.u32 %rd14, %col;\n  add.u64 %rd14, %rd13, %rd14;\n  shl.b64 %rd14, %rd14, 2;\n  add.f32 %v, %acc{}, %t;\n  add.u64 %rd15, %R, %rd14;\n  and.pred %p2, %pcol, %phr;\n  @%p2 ld.global.f32 %a0, [%rd15];\n  @%p2 add.f32 %v, %v, %a0;\n  @%prelu max.f32 %v, %v, 0f00000000;\n  add.u64 %rd15, %C, %rd14;\n  @%pcol st.global.f32 [%rd15], %v;",
+                i * tn + j
             );
         }
         let _ = writeln!(w, "SKIP{i}:");
     }
-    let _ = writeln!(w, "  ret;\n}}");
+    let _ = writeln!(w, "  ret;\n}}\n");
+    s
+}
+
+/// `C[b][e] = act(sum_s W[b*splits + s][e] + bias[e / n] + R[b][e])`, `e < m*n`, one thread
+/// per element; summing in a fixed order keeps split-K deterministic.
+fn splitk_reduce_ptx() -> &'static str {
+    r#".visible .entry vc_splitk_reduce(.param .u64 pW, .param .u64 pC, .param .u64 pBias, .param .u64 pR,
+  .param .u32 pMN, .param .u32 pN, .param .u32 pTotal, .param .u32 pSplits, .param .u32 pRelu)
+{
+  .reg .pred %p<4>;
+  .reg .b32 %i, %mn, %n, %tot, %sp, %relu, %b, %e, %s, %row;
+  .reg .b64 %W, %C, %Bias, %R, %a, %o;
+  .reg .f32 %acc, %x;
+  ld.param.u64 %W, [pW];
+  ld.param.u64 %C, [pC];
+  ld.param.u64 %Bias, [pBias];
+  ld.param.u64 %R, [pR];
+  ld.param.u32 %mn, [pMN];
+  ld.param.u32 %n, [pN];
+  ld.param.u32 %tot, [pTotal];
+  ld.param.u32 %sp, [pSplits];
+  ld.param.u32 %relu, [pRelu];
+  mov.u32 %i, %ctaid.x;
+  mov.u32 %e, %ntid.x;
+  mov.u32 %s, %tid.x;
+  mad.lo.u32 %i, %i, %e, %s;
+  setp.ge.u32 %p0, %i, %tot;
+  @%p0 bra DONE;
+  div.u32 %b, %i, %mn;
+  rem.u32 %e, %i, %mn;
+  mul.lo.u32 %s, %b, %sp;
+  mad.lo.u32 %s, %s, %mn, %e;
+  mul.wide.u32 %a, %s, 4;
+  add.u64 %a, %W, %a;
+  mul.wide.u32 %o, %mn, 4;
+  mov.f32 %acc, 0f00000000;
+  mov.u32 %s, 0;
+LOOP:
+  ld.global.f32 %x, [%a];
+  add.f32 %acc, %acc, %x;
+  add.u64 %a, %a, %o;
+  add.u32 %s, %s, 1;
+  setp.lt.u32 %p1, %s, %sp;
+  @%p1 bra LOOP;
+  setp.ne.u64 %p2, %Bias, 0;
+  div.u32 %row, %e, %n;
+  mul.wide.u32 %a, %row, 4;
+  add.u64 %a, %Bias, %a;
+  @%p2 ld.global.f32 %x, [%a];
+  @%p2 add.f32 %acc, %acc, %x;
+  mul.wide.u32 %o, %i, 4;
+  setp.ne.u64 %p2, %R, 0;
+  add.u64 %a, %R, %o;
+  @%p2 ld.global.f32 %x, [%a];
+  @%p2 add.f32 %acc, %acc, %x;
+  setp.ne.u32 %p3, %relu, 0;
+  @%p3 max.f32 %acc, %acc, 0f00000000;
+  add.u64 %a, %C, %o;
+  st.global.f32 [%a], %acc;
+DONE:
+  ret;
+}
+"#
+}
+
+// ---------------------------------------------------------------------------
+// Conv support kernels (NCHW): im2col, max-pool, global average pool
+// ---------------------------------------------------------------------------
+
+/// Shared prologue: `%i` = global thread index, exit when `%i >= %tot`.
+const INDEX: &str = "  mov.u32 %i, %ctaid.x;\n  mov.u32 %t0, %ntid.x;\n  mov.u32 %t1, %tid.x;\n  mad.lo.u32 %i, %i, %t0, %t1;\n  setp.ge.u32 %pq, %i, %tot;\n  @%pq bra DONE;";
+
+fn misc_ptx() -> String {
+    let mut s = String::new();
+    // im2col: Col[n][c*kh*kw + ki*kw + kj][oy*ow + ox] = X[n][c][oy*sh - ph + ki*dh][ox*sw - pw + kj*dw] (0 outside)
+    let _ = write!(
+        s,
+        r#".visible .entry vc_im2col(.param .u64 pX, .param .u64 pCol, .param .u32 pC, .param .u32 pH, .param .u32 pW,
+  .param .u32 pKH, .param .u32 pKW, .param .u32 pOH, .param .u32 pOW, .param .u32 pSH, .param .u32 pSW,
+  .param .u32 pPH, .param .u32 pPW, .param .u32 pDH, .param .u32 pDW, .param .u32 pTot)
+{{
+  .reg .pred %pq, %p<4>;
+  .reg .b32 %i, %t0, %t1, %tot, %C, %H, %W, %KH, %KW, %OH, %OW, %SH, %SW, %PH, %PW, %DH, %DW;
+  .reg .b32 %ohw, %kk, %img, %r, %kidx, %pos, %c, %ki, %kj, %oy, %ox, %iy, %ix, %khw;
+  .reg .b64 %X, %Col, %a;
+  .reg .f32 %v;
+  ld.param.u64 %X, [pX];
+  ld.param.u64 %Col, [pCol];
+  ld.param.u32 %C, [pC];
+  ld.param.u32 %H, [pH];
+  ld.param.u32 %W, [pW];
+  ld.param.u32 %KH, [pKH];
+  ld.param.u32 %KW, [pKW];
+  ld.param.u32 %OH, [pOH];
+  ld.param.u32 %OW, [pOW];
+  ld.param.u32 %SH, [pSH];
+  ld.param.u32 %SW, [pSW];
+  ld.param.u32 %PH, [pPH];
+  ld.param.u32 %PW, [pPW];
+  ld.param.u32 %DH, [pDH];
+  ld.param.u32 %DW, [pDW];
+  ld.param.u32 %tot, [pTot];
+{INDEX}
+  mul.lo.u32 %ohw, %OH, %OW;
+  mul.lo.u32 %khw, %KH, %KW;
+  mul.lo.u32 %kk, %khw, %C;
+  mul.lo.u32 %kk, %kk, %ohw;
+  div.u32 %img, %i, %kk;
+  rem.u32 %r, %i, %kk;
+  div.u32 %kidx, %r, %ohw;
+  rem.u32 %pos, %r, %ohw;
+  div.u32 %c, %kidx, %khw;
+  rem.u32 %r, %kidx, %khw;
+  div.u32 %ki, %r, %KW;
+  rem.u32 %kj, %r, %KW;
+  div.u32 %oy, %pos, %OW;
+  rem.u32 %ox, %pos, %OW;
+  mul.lo.u32 %iy, %oy, %SH;
+  mad.lo.u32 %iy, %ki, %DH, %iy;
+  sub.s32 %iy, %iy, %PH;
+  mul.lo.u32 %ix, %ox, %SW;
+  mad.lo.u32 %ix, %kj, %DW, %ix;
+  sub.s32 %ix, %ix, %PW;
+  setp.lt.u32 %p0, %iy, %H;
+  setp.lt.u32 %p1, %ix, %W;
+  and.pred %p0, %p0, %p1;
+  mov.f32 %v, 0f00000000;
+  mad.lo.u32 %r, %img, %C, %c;
+  mad.lo.u32 %r, %r, %H, %iy;
+  mad.lo.u32 %r, %r, %W, %ix;
+  mul.wide.u32 %a, %r, 4;
+  add.u64 %a, %X, %a;
+  @%p0 ld.global.nc.f32 %v, [%a];
+  mul.wide.u32 %a, %i, 4;
+  add.u64 %a, %Col, %a;
+  st.global.f32 [%a], %v;
+DONE:
+  ret;
+}}
+
+"#
+    );
+    // max-pool over planes: Y[p][oy][ox] = max over the window, NaN-propagating, padding ignored
+    let _ = write!(
+        s,
+        r#".visible .entry vc_maxpool(.param .u64 pX, .param .u64 pY, .param .u32 pH, .param .u32 pW, .param .u32 pOH, .param .u32 pOW,
+  .param .u32 pK, .param .u32 pS, .param .u32 pP, .param .u32 pTot)
+{{
+  .reg .pred %pq, %pn, %pin, %p<4>;
+  .reg .b32 %i, %t0, %t1, %tot, %H, %W, %OH, %OW, %K, %S, %P, %ohw, %pl, %r, %oy, %ox, %y0, %x0, %ky, %kx, %iy, %ix;
+  .reg .b64 %X, %Y, %a, %base;
+  .reg .f32 %m, %v;
+  ld.param.u64 %X, [pX];
+  ld.param.u64 %Y, [pY];
+  ld.param.u32 %H, [pH];
+  ld.param.u32 %W, [pW];
+  ld.param.u32 %OH, [pOH];
+  ld.param.u32 %OW, [pOW];
+  ld.param.u32 %K, [pK];
+  ld.param.u32 %S, [pS];
+  ld.param.u32 %P, [pP];
+  ld.param.u32 %tot, [pTot];
+{INDEX}
+  mul.lo.u32 %ohw, %OH, %OW;
+  div.u32 %pl, %i, %ohw;
+  rem.u32 %r, %i, %ohw;
+  div.u32 %oy, %r, %OW;
+  rem.u32 %ox, %r, %OW;
+  mul.lo.u32 %y0, %oy, %S;
+  sub.s32 %y0, %y0, %P;
+  mul.lo.u32 %x0, %ox, %S;
+  sub.s32 %x0, %x0, %P;
+  mul.lo.u32 %r, %H, %W;
+  mul.wide.u32 %base, %pl, %r;
+  shl.b64 %base, %base, 2;
+  add.u64 %base, %X, %base;
+  mov.f32 %m, 0fFF800000;
+  setp.ne.u32 %pn, 0, 0;
+  mov.u32 %ky, 0;
+LY:
+  add.u32 %iy, %y0, %ky;
+  mov.u32 %kx, 0;
+LX:
+  add.u32 %ix, %x0, %kx;
+  setp.lt.u32 %p0, %iy, %H;
+  setp.lt.u32 %p1, %ix, %W;
+  and.pred %pin, %p0, %p1;
+  mad.lo.u32 %r, %iy, %W, %ix;
+  mul.wide.u32 %a, %r, 4;
+  add.u64 %a, %base, %a;
+  @%pin ld.global.nc.f32 %v, [%a];
+  @%pin max.f32 %m, %m, %v;
+  setp.nan.f32 %p2, %v, %v;
+  and.pred %p2, %p2, %pin;
+  or.pred %pn, %pn, %p2;
+  add.u32 %kx, %kx, 1;
+  setp.lt.u32 %p3, %kx, %K;
+  @%p3 bra LX;
+  add.u32 %ky, %ky, 1;
+  setp.lt.u32 %p3, %ky, %K;
+  @%p3 bra LY;
+  @%pn mov.f32 %m, 0f7FC00000;
+  mul.wide.u32 %a, %i, 4;
+  add.u64 %a, %Y, %a;
+  st.global.f32 [%a], %m;
+DONE:
+  ret;
+}}
+
+"#
+    );
+    // global average pool: Y[p] = mean of plane p
+    let _ = write!(
+        s,
+        r#".visible .entry vc_gap(.param .u64 pX, .param .u64 pY, .param .u32 pHW, .param .u32 pTot)
+{{
+  .reg .pred %pq, %p0;
+  .reg .b32 %i, %t0, %t1, %tot, %hw, %j;
+  .reg .b64 %X, %Y, %a;
+  .reg .f32 %s, %v, %d;
+  ld.param.u64 %X, [pX];
+  ld.param.u64 %Y, [pY];
+  ld.param.u32 %hw, [pHW];
+  ld.param.u32 %tot, [pTot];
+{INDEX}
+  mul.wide.u32 %a, %i, %hw;
+  shl.b64 %a, %a, 2;
+  add.u64 %a, %X, %a;
+  mov.f32 %s, 0f00000000;
+  mov.u32 %j, 0;
+L:
+  ld.global.nc.f32 %v, [%a];
+  add.f32 %s, %s, %v;
+  add.u64 %a, %a, 4;
+  add.u32 %j, %j, 1;
+  setp.lt.u32 %p0, %j, %hw;
+  @%p0 bra L;
+  cvt.rn.f32.u32 %d, %hw;
+  div.rn.f32 %s, %s, %d;
+  mul.wide.u32 %a, %i, 4;
+  add.u64 %a, %Y, %a;
+  st.global.f32 [%a], %s;
+DONE:
+  ret;
+}}
+"#
+    );
     s
 }
 
 struct Kernels {
     _module: Module,
-    sgemm: Kernel,
+    big: Kernel,
+    small: Kernel,
+    reduce: Kernel,
+    im2col: Kernel,
+    maxpool: Kernel,
+    gap: Kernel,
 }
 
 fn kernels() -> Result<&'static Kernels> {
@@ -139,8 +439,17 @@ fn kernels() -> Result<&'static Kernels> {
     K.get_or_init(|| {
         let go = || -> Result<Kernels> {
             let gpu = Gpu::get()?;
-            let m = gpu.load_ptx(&sgemm_ptx())?;
-            Ok(Kernels { sgemm: m.function("vc_sgemm")?, _module: m })
+            let ptx = format!(".version 6.0\n.target sm_50\n.address_size 64\n\n{}{}{}{}", sgemm_ptx("vc_sgemm_128", BIG), sgemm_ptx("vc_sgemm_64", SMALL), splitk_reduce_ptx(), misc_ptx());
+            let m = gpu.load_ptx(&ptx)?;
+            Ok(Kernels {
+                big: m.function("vc_sgemm_128")?,
+                small: m.function("vc_sgemm_64")?,
+                reduce: m.function("vc_splitk_reduce")?,
+                im2col: m.function("vc_im2col")?,
+                maxpool: m.function("vc_maxpool")?,
+                gap: m.function("vc_gap")?,
+                _module: m,
+            })
         };
         go().map_err(|e| e.0)
     })
@@ -148,34 +457,203 @@ fn kernels() -> Result<&'static Kernels> {
     .map_err(|e| crate::runtime::cuda::CudaError(e.clone()))
 }
 
+/// Split-K workspace, grown on demand and reused.
+static WORKSPACE: std::sync::Mutex<Option<crate::runtime::cuda::DevBuf>> = std::sync::Mutex::new(None);
+
 /// `C[b] = epilogue(A * B[b])` for `b in 0..batch`, row-major, on the GPU (asynchronous).
 /// `A` is `m x k` (leading dimension `lda`), shared by every batch entry; `B[b]` is `k x n`
 /// at `b_ptr + b * stride_b`; `C[b]` is `m x n` at `c_ptr + b * stride_c` (strides in floats).
+///
+/// Picks a 128x128 or 64x64 tile so the GPU has enough blocks, and splits K across blocks
+/// (with a deterministic reduction) when the output is too small to fill it.
 #[allow(clippy::too_many_arguments)]
 pub fn sgemm(m: usize, n: usize, k: usize, a: DevPtr, lda: usize, b: DevPtr, ldb: usize, stride_b: usize, c: DevPtr, ldc: usize, stride_c: usize, batch: usize, epi: GpuEpilogue) -> Result<()> {
     let ks = kernels()?;
-    let grid = [n.div_ceil(BN) as u32, m.div_ceil(BM) as u32, batch as u32];
-    ks.sgemm.launch(
-        grid,
-        [THREADS as u32, 1, 1],
+    let gpu = Gpu::get()?;
+    let sms = gpu.sm_count.max(1);
+    let blocks = |t: Tile| m.div_ceil(t.bm) * n.div_ceil(t.bn) * batch;
+    let (tile, kern) = if blocks(BIG) >= 2 * sms { (BIG, &ks.big) } else { (SMALL, &ks.small) };
+    // Split K when even small tiles leave SMs idle and K is long enough to share.
+    let nb = blocks(tile);
+    let mut splits = 1;
+    if nb < 2 * sms && k >= 512 && ldc == n && stride_c == m * n {
+        splits = (2 * sms).div_ceil(nb).min(k / 256).clamp(1, 16);
+    }
+    let kc = k.div_ceil(splits).div_ceil(BK) * BK;
+    let splits = k.div_ceil(kc);
+    let grid = [n.div_ceil(tile.bn) as u32, m.div_ceil(tile.bm) as u32, (batch * splits) as u32];
+    let launch = |cp: DevPtr, sc: usize, e: GpuEpilogue| {
+        kern.launch(
+            grid,
+            [THREADS as u32, 1, 1],
+            0,
+            &[
+                Arg::Ptr(a),
+                Arg::Ptr(b),
+                Arg::Ptr(cp),
+                Arg::Ptr(e.bias),
+                Arg::Ptr(e.residual),
+                Arg::U32(m as u32),
+                Arg::U32(n as u32),
+                Arg::U32(k as u32),
+                Arg::U32(lda as u32),
+                Arg::U32(ldb as u32),
+                Arg::U32(ldc as u32),
+                Arg::U64(stride_b as u64),
+                Arg::U64(sc as u64),
+                Arg::U32(e.relu as u32),
+                Arg::U32(splits as u32),
+                Arg::U32(kc as u32),
+            ],
+        )
+    };
+    if splits == 1 {
+        return launch(c, stride_c, epi);
+    }
+    let need = splits * batch * m * n;
+    let mut ws = WORKSPACE.lock().unwrap();
+    if ws.as_ref().map_or(true, |w| w.len < need) {
+        *ws = Some(gpu.alloc(need.max(1 << 20))?);
+    }
+    let wp = ws.as_ref().unwrap().ptr;
+    launch(wp, m * n, GpuEpilogue::default())?;
+    let total = batch * m * n;
+    ks.reduce.launch(
+        [total.div_ceil(256) as u32, 1, 1],
+        [256, 1, 1],
         0,
-        &[
-            Arg::Ptr(a),
-            Arg::Ptr(b),
-            Arg::Ptr(c),
-            Arg::Ptr(epi.bias),
-            Arg::Ptr(epi.residual),
-            Arg::U32(m as u32),
-            Arg::U32(n as u32),
-            Arg::U32(k as u32),
-            Arg::U32(lda as u32),
-            Arg::U32(ldb as u32),
-            Arg::U32(ldc as u32),
-            Arg::U64(stride_b as u64),
-            Arg::U64(stride_c as u64),
-            Arg::U32(epi.relu as u32),
-        ],
+        &[Arg::Ptr(wp), Arg::Ptr(c), Arg::Ptr(epi.bias), Arg::Ptr(epi.residual), Arg::U32((m * n) as u32), Arg::U32(n as u32), Arg::U32(total as u32), Arg::U32(splits as u32), Arg::U32(epi.relu as u32)],
     )
+}
+
+// ---------------------------------------------------------------------------
+// GPU tensors and layers
+// ---------------------------------------------------------------------------
+
+/// A dense f32 tensor in GPU memory (row-major, like [`Tensor`]).
+pub struct GpuTensor {
+    pub buf: DevBuf,
+    pub dims: Vec<usize>,
+}
+
+impl GpuTensor {
+    pub fn from_host(t: &Tensor) -> Result<GpuTensor> {
+        Ok(GpuTensor { buf: Gpu::get()?.upload(t.data())?, dims: t.dims().to_vec() })
+    }
+    pub fn to_host(&self) -> Result<Tensor> {
+        let mut out = Tensor::empty(self.dims.clone());
+        self.buf.read(out.data_mut())?;
+        Ok(out)
+    }
+    pub fn empty(dims: &[usize]) -> Result<GpuTensor> {
+        Ok(GpuTensor { buf: Gpu::get()?.alloc(dims.iter().product())?, dims: dims.to_vec() })
+    }
+    pub fn numel(&self) -> usize {
+        self.dims.iter().product()
+    }
+}
+
+fn launch_1d(k: &Kernel, total: usize, args: &[Arg]) -> Result<()> {
+    k.launch([total.div_ceil(256).max(1) as u32, 1, 1], [256, 1, 1], 0, args)
+}
+
+/// im2col workspace, reused across layers (all work is ordered on one stream).
+static COLS: std::sync::Mutex<Option<DevBuf>> = std::sync::Mutex::new(None);
+
+/// A 2-d convolution (groups = 1) prepared for the GPU: folded weights `[cout, cin*kh*kw]`,
+/// bias, and a ReLU fused into the GEMM epilogue.
+pub struct GpuConv {
+    w: DevBuf,
+    b: DevBuf,
+    cin: usize,
+    cout: usize,
+    k: [usize; 2],
+    s: [usize; 2],
+    p: [usize; 2],
+    d: [usize; 2],
+    relu: bool,
+}
+
+impl GpuConv {
+    /// `Ok(None)` if this conv is not supported on the GPU path yet (grouped, not 2-d, or an
+    /// activation other than ReLU).
+    pub fn new(weight: &Tensor, bias: &Tensor, p: &ConvParams, act: Act) -> Result<Option<GpuConv>> {
+        let wd = weight.dims();
+        let relu = match act {
+            Act::None => false,
+            Act::Relu => true,
+            _ => return Ok(None),
+        };
+        if wd.len() != 4 || p.groups != 1 {
+            return Ok(None);
+        }
+        let gpu = Gpu::get()?;
+        Ok(Some(GpuConv {
+            w: gpu.upload(weight.data())?,
+            b: gpu.upload(bias.data())?,
+            cin: wd[1],
+            cout: wd[0],
+            k: [wd[2], wd[3]],
+            s: [p.stride[1], p.stride[2]],
+            p: [p.padding[1], p.padding[2]],
+            d: [p.dilation[1], p.dilation[2]],
+            relu,
+        }))
+    }
+
+    /// `act(conv(x) + bias + residual)`.
+    pub fn run(&self, x: &GpuTensor, residual: Option<&GpuTensor>) -> Result<GpuTensor> {
+        let ks = kernels()?;
+        let gpu = Gpu::get()?;
+        let [n, c, h, w] = [x.dims[0], x.dims[1], x.dims[2], x.dims[3]];
+        assert_eq!(c, self.cin, "GpuConv: channel mismatch");
+        let oh = (h + 2 * self.p[0] - self.d[0] * (self.k[0] - 1) - 1) / self.s[0] + 1;
+        let ow = (w + 2 * self.p[1] - self.d[1] * (self.k[1] - 1) - 1) / self.s[1] + 1;
+        let (ohw, kk) = (oh * ow, c * self.k[0] * self.k[1]);
+        let y = GpuTensor::empty(&[n, self.cout, oh, ow])?;
+        if let Some(r) = residual {
+            assert_eq!(r.dims, y.dims, "GpuConv: residual shape");
+        }
+        let epi = GpuEpilogue { bias: self.b.ptr, residual: residual.map_or(0, |r| r.buf.ptr), relu: self.relu };
+        let pointwise = self.k == [1, 1] && self.s == [1, 1] && self.p == [0, 0];
+        if pointwise {
+            // B is the input itself: [cin, h*w] per image
+            return sgemm(self.cout, ohw, kk, self.w.ptr, kk, x.buf.ptr, ohw, c * h * w, y.buf.ptr, ohw, self.cout * ohw, n, epi).map(|_| y);
+        }
+        let need = n * kk * ohw;
+        let mut cols = COLS.lock().unwrap();
+        if cols.as_ref().map_or(true, |b| b.len < need) {
+            *cols = Some(gpu.alloc(need)?);
+        }
+        let cp = cols.as_ref().unwrap().ptr;
+        let u = |v: usize| Arg::U32(v as u32);
+        launch_1d(
+            &ks.im2col,
+            need,
+            &[Arg::Ptr(x.buf.ptr), Arg::Ptr(cp), u(c), u(h), u(w), u(self.k[0]), u(self.k[1]), u(oh), u(ow), u(self.s[0]), u(self.s[1]), u(self.p[0]), u(self.p[1]), u(self.d[0]), u(self.d[1]), u(need)],
+        )?;
+        sgemm(self.cout, ohw, kk, self.w.ptr, kk, cp, ohw, kk * ohw, y.buf.ptr, ohw, self.cout * ohw, n, epi)?;
+        Ok(y)
+    }
+}
+
+/// Square max-pool (kernel `k`, stride `s`, padding `p`, floor mode) on `[n, c, h, w]`.
+pub fn max_pool(x: &GpuTensor, k: usize, s: usize, p: usize) -> Result<GpuTensor> {
+    let [n, c, h, w] = [x.dims[0], x.dims[1], x.dims[2], x.dims[3]];
+    let (oh, ow) = ((h + 2 * p - k) / s + 1, (w + 2 * p - k) / s + 1);
+    let y = GpuTensor::empty(&[n, c, oh, ow])?;
+    let tot = y.numel();
+    let u = |v: usize| Arg::U32(v as u32);
+    launch_1d(&kernels()?.maxpool, tot, &[Arg::Ptr(x.buf.ptr), Arg::Ptr(y.buf.ptr), u(h), u(w), u(oh), u(ow), u(k), u(s), u(p), u(tot)])?;
+    Ok(y)
+}
+
+/// Global average pool `[n, c, h, w] -> [n, c]`.
+pub fn global_avg_pool(x: &GpuTensor) -> Result<GpuTensor> {
+    let (nc, hw) = (x.dims[0] * x.dims[1], x.dims[2] * x.dims[3]);
+    let y = GpuTensor::empty(&[x.dims[0], x.dims[1]])?;
+    launch_1d(&kernels()?.gap, nc, &[Arg::Ptr(x.buf.ptr), Arg::Ptr(y.buf.ptr), Arg::U32(hw as u32), Arg::U32(nc as u32)])?;
+    Ok(y)
 }
 
 #[cfg(test)]
@@ -184,18 +662,55 @@ mod tests {
 
     #[test]
     fn ptx_is_well_formed_text() {
-        let p = sgemm_ptx();
-        assert!(p.starts_with(".version 6.0"));
-        assert_eq!(p.matches('{').count(), p.matches('}').count());
-        assert_eq!(p.matches("fma.rn.f32").count(), 64 * BK);
+        for (t, fmas) in [(BIG, 64 * BK), (SMALL, 16 * BK)] {
+            let p = sgemm_ptx("k", t);
+            assert_eq!(p.matches('{').count(), p.matches('}').count());
+            assert_eq!(p.matches("fma.rn.f32").count(), fmas);
+        }
     }
 
     /// Runs only where a CUDA GPU is present.
     #[test]
+    fn conv_and_pools_match_cpu() {
+        if Gpu::get().is_err() {
+            return;
+        }
+        let mut rng = crate::tensor::rng::Rng::new(9);
+        for (xd, wd, s, p, d, relu, res) in [([2, 5, 9, 11], [7, 5, 3, 3], 1, 1, 1, true, true), ([1, 3, 20, 20], [16, 3, 7, 7], 2, 3, 1, true, false), ([3, 16, 8, 8], [32, 16, 1, 1], 1, 0, 1, false, true), ([2, 8, 10, 10], [12, 8, 1, 1], 2, 0, 1, false, false), ([1, 4, 12, 12], [6, 4, 3, 3], 1, 2, 2, true, false)] {
+            let prm = ConvParams::uniform(2, s, p, d, 1);
+            let x = Tensor::randn(xd, &mut rng);
+            let w = Tensor::randn(wd, &mut rng);
+            let b = Tensor::randn([wd[0]], &mut rng);
+            let y0 = crate::kernels::conv::conv_forward(&x, &w, Some(&b), &prm);
+            let r = res.then(|| Tensor::randn(y0.dims(), &mut rng));
+            let act = if relu { Act::Relu } else { Act::None };
+            let want = crate::kernels::conv::conv_forward_fused(&x, &w, Some(&b), r.as_ref(), &prm, act, None);
+            let gc = GpuConv::new(&w, &b, &prm, act).unwrap().unwrap();
+            let gr = r.as_ref().map(|r| GpuTensor::from_host(r).unwrap());
+            let got = gc.run(&GpuTensor::from_host(&x).unwrap(), gr.as_ref()).unwrap().to_host().unwrap();
+            assert!(got.allclose(&want, 1e-4, 1e-4), "conv {xd:?} {wd:?}: max diff {}", got.max_abs_diff(&want));
+        }
+        let mut x = Tensor::randn([2, 3, 13, 12], &mut rng);
+        x.data_mut()[7] = f32::NAN;
+        for (k, s, p) in [(3, 2, 1), (2, 2, 0)] {
+            let want = crate::kernels::pool::max_pool_forward(&x, &crate::kernels::PoolParams::uniform(2, k, s, p), false).0;
+            let got = max_pool(&GpuTensor::from_host(&x).unwrap(), k, s, p).unwrap().to_host().unwrap();
+            for (a, b) in got.data().iter().zip(want.data()) {
+                assert!(a == b || (a.is_nan() && b.is_nan()), "maxpool {a} vs {b}");
+            }
+        }
+        let x = Tensor::randn([2, 3, 7, 7], &mut rng);
+        let want = crate::kernels::pool::global_avg_pool(&x).flatten_from(1);
+        let got = global_avg_pool(&GpuTensor::from_host(&x).unwrap()).unwrap().to_host().unwrap();
+        assert!(got.allclose(&want, 1e-5, 1e-5));
+    }
+
+    #[test]
     fn sgemm_matches_cpu() {
         let Ok(gpu) = Gpu::get() else { return };
         let mut rng = crate::tensor::rng::Rng::new(5);
-        for (m, n, k, batch) in [(1, 1, 1, 1), (37, 53, 29, 2), (128, 128, 8, 1), (130, 257, 300, 3), (64, 3136, 576, 2)] {
+        // covers both tiles, split-K (small output, long K) and ragged edges
+        for (m, n, k, batch) in [(1, 1, 1, 1), (37, 53, 29, 2), (128, 128, 8, 1), (130, 257, 300, 3), (64, 3136, 576, 2), (256, 196, 2304, 1), (512, 49, 4608, 2), (1000, 3, 777, 1), (600, 700, 50, 1)] {
             let a: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();
             let b: Vec<f32> = (0..batch * k * n).map(|_| rng.normal()).collect();
             let bias: Vec<f32> = (0..m).map(|_| rng.normal()).collect();

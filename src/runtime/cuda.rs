@@ -135,6 +135,9 @@ driver_api! {
 pub struct Gpu {
     api: Api,
     ctx: CuContext,
+    /// Freed buffers kept for reuse, by exact length: inference repeats the same shapes, and
+    /// cuMemAlloc / cuMemFree are slow and synchronise the device.
+    pool: std::sync::Mutex<Vec<(usize, DevPtr)>>,
     pub name: String,
     pub sm_count: usize,
     pub compute_capability: (i32, i32),
@@ -178,7 +181,7 @@ impl Gpu {
         let (sm, major, minor) = (attr(16), attr(75), attr(76));
         let mut ctx = std::ptr::null_mut();
         chk((api.cuDevicePrimaryCtxRetain)(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
-        Ok(Gpu { name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(), sm_count: sm as usize, compute_capability: (major, minor), api, ctx })
+        Ok(Gpu { name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(), sm_count: sm as usize, compute_capability: (major, minor), api, ctx, pool: std::sync::Mutex::new(Vec::new()) })
     }
 
     fn check(&self, r: CuResult, what: &str) -> Result<()> {
@@ -206,6 +209,13 @@ impl Gpu {
     /// Allocate `n` f32 on the device (uninitialised).
     pub fn alloc(&'static self, n: usize) -> Result<DevBuf> {
         self.bind()?;
+        {
+            let mut pool = self.pool.lock().unwrap();
+            if let Some(i) = pool.iter().position(|&(len, _)| len == n) {
+                let (_, ptr) = pool.swap_remove(i);
+                return Ok(DevBuf { gpu: self, ptr, len: n });
+            }
+        }
         let mut p = 0;
         self.check(unsafe { (self.api.cuMemAlloc)(&mut p, n.max(1) * 4) }, "cuMemAlloc")?;
         Ok(DevBuf { gpu: self, ptr: p, len: n })
@@ -228,16 +238,26 @@ impl Gpu {
         self.bind()?;
         let src = CString::new(ptx).map_err(|_| CudaError("PTX contains NUL".into()))?;
         let mut m = std::ptr::null_mut();
-        // Ask the JIT for its error log, so a bad kernel says which line is wrong.
+        // Ask the JIT for its error log (and, with VANILLA_CUDA_JIT_LOG=1, its info log with
+        // registers and spills per kernel), so a bad or slow kernel says why.
         let mut log = vec![0u8; 16384];
-        // CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6
-        let mut opts: [c_int; 2] = [5, 6];
-        let mut vals: [*mut c_void; 2] = [log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
-        let r = unsafe { (self.api.cuModuleLoadDataEx)(&mut m, src.as_ptr() as *const c_void, 2, opts.as_mut_ptr(), vals.as_mut_ptr()) };
+        let mut info = vec![0u8; 65536];
+        let verbose = std::env::var("VANILLA_CUDA_JIT_LOG").as_deref() == Ok("1");
+        // CU_JIT_INFO_LOG_BUFFER = 3, _SIZE_BYTES = 4, CU_JIT_ERROR_LOG_BUFFER = 5, _SIZE_BYTES = 6,
+        // CU_JIT_LOG_VERBOSE = 12
+        let mut opts: Vec<c_int> = vec![5, 6];
+        let mut vals: Vec<*mut c_void> = vec![log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
+        if verbose {
+            opts.extend([3, 4, 12]);
+            vals.extend([info.as_mut_ptr() as *mut c_void, info.len() as *mut c_void, 1usize as *mut c_void]);
+        }
+        let r = unsafe { (self.api.cuModuleLoadDataEx)(&mut m, src.as_ptr() as *const c_void, opts.len() as c_uint, opts.as_mut_ptr(), vals.as_mut_ptr()) };
+        let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned();
+        if verbose {
+            eprintln!("[cuda jit] {}", text(&info));
+        }
         if r != 0 {
-            let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
-            let detail = String::from_utf8_lossy(&log[..end]).into_owned();
-            return Err(CudaError(format!("{}: {detail}", self.check(r, "cuModuleLoadDataEx").unwrap_err().0)));
+            return Err(CudaError(format!("{}: {}", self.check(r, "cuModuleLoadDataEx").unwrap_err().0, text(&log))));
         }
         Ok(Module { gpu: self, m })
     }
@@ -289,9 +309,21 @@ impl DevBuf {
 
 impl Drop for DevBuf {
     fn drop(&mut self) {
-        let _ = self.gpu.bind();
-        // SAFETY: ptr came from cuMemAlloc and is freed once.
-        unsafe { (self.gpu.api.cuMemFree)(self.ptr) };
+        // Back to the pool: work already queued on the stream that uses this memory finishes
+        // before any later work that reuses it (one in-order stream).
+        self.gpu.pool.lock().unwrap().push((self.len, self.ptr));
+    }
+}
+
+impl Gpu {
+    /// Free every pooled buffer.
+    pub fn empty_cache(&self) -> Result<()> {
+        self.synchronize()?;
+        for (_, p) in self.pool.lock().unwrap().drain(..) {
+            // SAFETY: pooled pointers came from cuMemAlloc and are not in use.
+            unsafe { (self.api.cuMemFree)(p) };
+        }
+        Ok(())
     }
 }
 

@@ -63,6 +63,19 @@ impl BasicBlock {
     }
 }
 
+impl BasicBlock {
+    /// Prepared inference on the GPU.
+    pub fn infer_cuda(&self, x: crate::kernels::cuda::GpuTensor) -> crate::runtime::cuda::Result<crate::kernels::cuda::GpuTensor> {
+        let f = self.fused.lock().unwrap().clone().ok_or_else(|| crate::runtime::cuda::CudaError("call prepare_inference first".into()))?;
+        let h = f.c1.run_cuda(&x, None)?;
+        let sc = match &f.ds {
+            Some(d) => d.run_cuda(&x, None)?,
+            None => x,
+        };
+        f.c2.run_cuda(&h, Some(&sc))
+    }
+}
+
 impl Module for BasicBlock {
     fn forward(&self, x: &Var) -> Var {
         let h = self.bn1.forward_act(&self.conv1.forward(x), true);
@@ -161,6 +174,26 @@ impl ResNet {
     /// CIFAR ResNet-(6n+2): `n = 3` gives ResNet-20.
     pub fn cifar(n: usize, classes: usize) -> ResNet {
         ResNet::build(3, 1, 16, false, &[16, 32, 64], &[n, n, n], classes)
+    }
+}
+
+impl ResNet {
+    /// Prepared inference on the GPU: everything up to global pooling runs there; the
+    /// `[n, c]` features come back for the (tiny) classifier.
+    pub fn infer_cuda(&self, x: &Tensor) -> crate::runtime::cuda::Result<Tensor> {
+        use crate::kernels::cuda::{global_avg_pool, GpuTensor};
+        let stem = self.stem.lock().unwrap().clone().ok_or_else(|| crate::runtime::cuda::CudaError("call prepare_inference first".into()))?;
+        let mut h = stem.run_cuda(&GpuTensor::from_host(x)?, None)?;
+        if let Some(mp) = &self.maxpool {
+            h = mp.infer_cuda(&h)?;
+        }
+        for stage in &self.layers {
+            for b in stage {
+                h = b.infer_cuda(h)?;
+            }
+        }
+        let pooled = global_avg_pool(&h)?.to_host()?;
+        Ok(self.fc.infer(&pooled))
     }
 }
 
@@ -306,6 +339,25 @@ mod tests {
         s.prepare_inference();
         let fast = s.infer(&x);
         assert!(fast.allclose(&reference, 1e-4, 1e-4), "max diff {}", fast.max_abs_diff(&reference));
+    }
+
+    /// Runs only where a CUDA GPU is present.
+    #[test]
+    fn cuda_inference_matches_cpu() {
+        if crate::runtime::cuda::Gpu::get().is_err() {
+            return;
+        }
+        let x = Tensor::randn([2, 3, 32, 32], &mut Rng::new(3));
+        let m = ResNet::cifar(1, 10);
+        randomize_bn(&m, 2);
+        m.prepare_inference();
+        let (cpu, gpu) = (m.infer(&x), m.infer_cuda(&x).unwrap());
+        assert!(gpu.allclose(&cpu, 1e-4, 1e-4), "resnet max diff {}", gpu.max_abs_diff(&cpu));
+        let s = simple_cnn(3, 10, 32);
+        randomize_bn(&s, 4);
+        s.prepare_inference();
+        let (cpu, gpu) = (s.infer(&x), s.infer_cuda(&x).unwrap());
+        assert!(gpu.allclose(&cpu, 1e-4, 1e-4), "simple_cnn max diff {}", gpu.max_abs_diff(&cpu));
     }
 
     #[test]
