@@ -904,12 +904,18 @@ fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c:
                 unsafe { pack_b_panel(&b, n, q * nr, pc, kcur, nr, bfull.get().add((pc - k_lo) * npad + q * nr * kcur)) };
             }
         });
-        // Split by rows, so A (often large weights here) is streamed from memory once; split
-        // columns too only when there are too few rows to go round.
-        let want = threads * 3;
-        let mc = m.div_ceil(want).div_ceil(mr).clamp(1, kern.mc / mr) * mr;
+        // Task = 4 row panels x a third of the columns: enough tasks to balance 6+ threads,
+        // while each A panel (often large weights here) is streamed only ~3 times and each
+        // task reuses its B columns across 4 panels. (Swept on Zen 2 with 14x14x256 and
+        // 7x7x512 convs at batch 1.)
+        let m_panels = m.div_ceil(mr);
+        let n_chunks = b_panels.min(3);
+        let mut mcp = 4.min(kern.mc / mr).max(1);
+        while mcp > 1 && m_panels.div_ceil(mcp) * n_chunks < threads * 2 {
+            mcp /= 2;
+        }
+        let mc = mcp * mr;
         let m_blocks = m.div_ceil(mc);
-        let n_chunks = if m_blocks >= threads { 1 } else { want.div_ceil(m_blocks).clamp(1, b_panels) };
         let per = b_panels.div_ceil(n_chunks);
         let n_chunks = b_panels.div_ceil(per);
         let a_mat = if let ASrc::Mat(am) = a { Some(am) } else { None };
