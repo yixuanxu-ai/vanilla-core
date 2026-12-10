@@ -170,16 +170,24 @@ fn padded_copy(x: &Tensor, cs: &ConvShape, slack: usize) -> (Tensor, ConvGeom) {
     let op = SyncPtr(out.data_mut().as_mut_ptr());
     let xd = x.data();
     let ip = cs.in_plane();
+    let (p0, p1, p2) = (g.p[0], g.p[1], g.p[2]);
     parallel_for(cs.n * cs.cin, |t| {
-        // SAFETY: each task owns one padded plane.
+        // SAFETY: each task owns one padded plane; every element is written exactly once.
         let dst = unsafe { std::slice::from_raw_parts_mut(op.get().add(t * pplane), pplane) };
         let src = &xd[t * ip..(t + 1) * ip];
-        dst.fill(0.0);
+        let slab = hp * wp;
+        dst[..p0 * slab].fill(0.0);
+        dst[(p0 + g.d) * slab..].fill(0.0);
         for z in 0..g.d {
+            let zs = &mut dst[(z + p0) * slab..(z + p0 + 1) * slab];
+            zs[..p1 * wp].fill(0.0);
+            zs[(p1 + g.h) * wp..].fill(0.0);
             for y in 0..g.h {
-                let d0 = ((z + g.p[0]) * hp + y + g.p[1]) * wp + g.p[2];
+                let row = &mut zs[(y + p1) * wp..(y + p1 + 1) * wp];
                 let s0 = (z * g.h + y) * g.w;
-                dst[d0..d0 + g.w].copy_from_slice(&src[s0..s0 + g.w]);
+                row[..p2].fill(0.0);
+                row[p2..p2 + g.w].copy_from_slice(&src[s0..s0 + g.w]);
+                row[p2 + g.w..].fill(0.0);
             }
         }
     });
@@ -208,37 +216,48 @@ fn phase_split(x: &Tensor, cs: &ConvShape, slack: usize) -> (Tensor, PhaseGeom) 
     let op = SyncPtr(out.data_mut().as_mut_ptr());
     let xd = x.data();
     let ip = cs.in_plane();
-    let (s0, s1, s2) = (g.s[0], g.s[1], g.s[2]);
     parallel_for(cs.n * cs.cin, |t| {
         // SAFETY: each task owns one channel's phase planes.
         let dst = unsafe { std::slice::from_raw_parts_mut(op.get().add(t * pg.chan), pg.chan) };
-        let src = &xd[t * ip..(t + 1) * ip];
-        let mut i = 0;
-        for a in 0..s0 {
-            for b in 0..s1 {
-                for e in 0..s2 {
-                    for zq in 0..pg.dq {
-                        let z = (zq * s0 + a) as isize - g.p[0] as isize;
-                        for yq in 0..pg.hq {
-                            let y = (yq * s1 + b) as isize - g.p[1] as isize;
-                            let row = &mut dst[i..i + pg.wq];
-                            i += pg.wq;
-                            if z < 0 || z >= g.d as isize || y < 0 || y >= g.h as isize {
-                                row.fill(0.0);
-                                continue;
-                            }
-                            let srow = &src[(z as usize * g.h + y as usize) * g.w..][..g.w];
-                            for (xq, v) in row.iter_mut().enumerate() {
-                                let xx = (xq * s2 + e) as isize - g.p[2] as isize;
-                                *v = if xx >= 0 && (xx as usize) < g.w { srow[xx as usize] } else { 0.0 };
-                            }
+        split_channel(&xd[t * ip..(t + 1) * ip], dst, &g, &pg);
+    });
+    (out, pg)
+}
+
+/// Write one input channel into its [`PhaseGeom`] layout (`dst.len() == pg.chan`).
+fn split_channel(src: &[f32], dst: &mut [f32], g: &ConvGeom, pg: &PhaseGeom) {
+    let (s0, s1, s2) = (g.s[0], g.s[1], g.s[2]);
+    let mut i = 0;
+    for a in 0..s0 {
+        for b in 0..s1 {
+            for e in 0..s2 {
+                for zq in 0..pg.dq {
+                    let z = (zq * s0 + a) as isize - g.p[0] as isize;
+                    for yq in 0..pg.hq {
+                        let y = (yq * s1 + b) as isize - g.p[1] as isize;
+                        let row = &mut dst[i..i + pg.wq];
+                        i += pg.wq;
+                        if z < 0 || z >= g.d as isize || y < 0 || y >= g.h as isize {
+                            row.fill(0.0);
+                            continue;
+                        }
+                        let srow = &src[(z as usize * g.h + y as usize) * g.w..][..g.w];
+                        if s2 == 1 {
+                            let p = g.p[2];
+                            row[..p].fill(0.0);
+                            row[p..p + g.w].copy_from_slice(srow);
+                            row[p + g.w..].fill(0.0);
+                            continue;
+                        }
+                        for (xq, v) in row.iter_mut().enumerate() {
+                            let xx = (xq * s2 + e) as isize - g.p[2] as isize;
+                            *v = if xx >= 0 && (xx as usize) < g.w { srow[xx as usize] } else { 0.0 };
                         }
                     }
                 }
             }
         }
-    });
-    (out, pg)
+    }
 }
 
 /// Whether to run this conv as a direct (packing-free) convolution.
@@ -281,6 +300,45 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
     let op = cs.out_plane();
     let k = cs.cin_g * cs.g.kvol();
     let yp = y.data_mut().as_mut_ptr();
+    if use_direct(&cs) && cs.n >= crate::parallel::num_threads() && !crate::parallel::in_worker() {
+        // Enough images to go round: each task pads one image into a buffer that stays in
+        // cache and convolves it straight away (no padded copy of the batch through memory).
+        let pg = PhaseGeom::new(&cs.g);
+        let owned: Vec<PackedA>;
+        let packs: &[PackedA] = match packed {
+            Some(pw) => &pw.packs,
+            None => {
+                owned = (0..cs.groups).map(|gi| PackedA::pack(cs.cout_g, k, Mat::rowmajor(unsafe { w.as_ptr().add(gi * cs.cout_g * k) }, k))).collect();
+                &owned
+            }
+        };
+        let img_len = cs.cin * pg.chan;
+        let slack = crate::gemm::kernels::MAX_NR;
+        let ypp = SyncPtr(yp);
+        let xd = x.data();
+        let ip = cs.in_plane();
+        parallel_for(cs.n, |b| {
+            let mut buf = crate::memory::AlignedBuf::new_uninit(img_len + slack);
+            // SAFETY: buf has img_len + slack floats; each task owns image b of the output.
+            unsafe {
+                let bp = buf.as_mut_ptr();
+                std::ptr::write_bytes(bp.add(img_len), 0, slack);
+                for c in 0..cs.cin {
+                    let dst = std::slice::from_raw_parts_mut(bp.add(c * pg.chan), pg.chan);
+                    split_channel(&xd[(b * cs.cin + c) * ip..][..ip], dst, &cs.g, &pg);
+                }
+                for gi in 0..cs.groups {
+                    let o = b * cs.cout * op + gi * cs.cout_g * op;
+                    let c = Mat::rowmajor(ypp.get().add(o), op);
+                    let bias_slice = bias.map(|bb| &bb.data()[gi * cs.cout_g..(gi + 1) * cs.cout_g]);
+                    let res = residual.map(|r| SyncConstPtr(r.as_ptr().add(o)));
+                    let epi = Epilogue { bias: bias_slice, bias_per_row: true, residual: res, act };
+                    crate::gemm::conv_direct(cs.cout_g, ASrc::Packed(&packs[gi]), bp.add(gi * cs.cin_g * pg.chan), &cs.g, cs.cin_g, img_len, 1, c, epi);
+                }
+            }
+        });
+        return y;
+    }
     if use_direct(&cs) {
         let (xp, pg) = phase_split(x, &cs, crate::gemm::kernels::MAX_NR);
         for gi in 0..cs.groups {

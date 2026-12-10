@@ -705,30 +705,37 @@ unsafe fn epilogue_block(c: &Mat, cptr: *mut f32, i0: usize, j0: usize, rows: us
 unsafe fn epilogue_rows(p: *mut f32, off0: usize, ldc: usize, i0: usize, j0: usize, rows: usize, cols: usize, epi: &Epilogue) {
     for i in 0..rows {
         let row = std::slice::from_raw_parts_mut(p.add(i * ldc), cols);
-        if let Some(r) = epi.residual {
-            let rr = std::slice::from_raw_parts(r.get().add(off0 + i * ldc), cols);
-            for (v, x) in row.iter_mut().zip(rr) {
-                *v += *x;
-            }
-        }
-        match (epi.bias, epi.bias_per_row) {
-            (Some(b), true) => {
-                let bv = b[i0 + i];
-                for v in row.iter_mut() {
-                    *v = epi.act.apply(*v + bv);
-                }
-            }
-            (Some(b), false) => {
-                let bs = &b[j0..j0 + cols];
-                for (v, bv) in row.iter_mut().zip(bs) {
-                    *v = epi.act.apply(*v + *bv);
-                }
-            }
-            (None, _) => {
-                for v in row.iter_mut() {
-                    *v = epi.act.apply(*v);
-                }
-            }
+        let res = epi.residual.map(|r| std::slice::from_raw_parts(r.get().add(off0 + i * ldc), cols));
+        let (bs, bv) = match (epi.bias, epi.bias_per_row) {
+            (Some(b), true) => (Some(b[i0 + i]), None),
+            (Some(b), false) => (None, Some(&b[j0..j0 + cols])),
+            (None, _) => (None, None),
+        };
+        epilogue_row(row, res, bs, bv, epi.act);
+    }
+}
+
+/// One fused pass: `v = act(((v + residual) + bias))`, in the same order as the unfused
+/// definition (so results are bit-identical).
+#[inline(always)]
+fn epi_pass<F: Fn(f32) -> f32>(row: &mut [f32], res: Option<&[f32]>, bs: Option<f32>, bv: Option<&[f32]>, act: F) {
+    match (res, bs, bv) {
+        (Some(r), Some(b), _) => row.iter_mut().zip(r).for_each(|(v, x)| *v = act((*v + *x) + b)),
+        (Some(r), None, Some(bb)) => row.iter_mut().zip(r).zip(bb).for_each(|((v, x), b)| *v = act((*v + *x) + *b)),
+        (Some(r), None, None) => row.iter_mut().zip(r).for_each(|(v, x)| *v = act(*v + *x)),
+        (None, Some(b), _) => row.iter_mut().for_each(|v| *v = act(*v + b)),
+        (None, None, Some(bb)) => row.iter_mut().zip(bb).for_each(|(v, b)| *v = act(*v + *b)),
+        (None, None, None) => row.iter_mut().for_each(|v| *v = act(*v)),
+    }
+}
+
+crate::multiversion! {
+    fn epilogue_row(row: &mut [f32], res: Option<&[f32]>, bs: Option<f32>, bv: Option<&[f32]>, act: Act) {
+        match act {
+            Act::None => epi_pass(row, res, bs, bv, |x| x),
+            Act::Relu => epi_pass(row, res, bs, bv, |x| x.max(0.0)),
+            Act::Relu6 => epi_pass(row, res, bs, bv, |x| x.clamp(0.0, 6.0)),
+            Act::LeakyRelu(a) => epi_pass(row, res, bs, bv, |x| if x >= 0.0 { x } else { a * x }),
         }
     }
 }
