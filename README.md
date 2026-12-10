@@ -1,0 +1,354 @@
+<p align="center">
+  <img src="assets/vanilla-banner.png" alt="vanilla" width="420">
+</p>
+
+<p align="center">
+  <b>vanilla-core</b> 🍦 a tiny-but-mighty CNN engine in pure Rust.<br>
+  zero dependencies · training + inference · x86-64 & ARM · Linux, Windows, macOS
+</p>
+
+---
+
+vanilla-core is the tensor and ML engine under the vanilla framework. It does one thing and
+tries to do it really well: **convolutional networks on the CPU**, for both training and
+inference. There are no BLAS bindings, no C++ and no crates: just `std`, some hand-written
+SIMD and a lot of benchmarking. 🧁
+
+```toml
+[dependencies]
+vanilla-core = { git = "https://github.com/yixuanxu-ai/vanilla-core" }
+```
+
+## ✨ what's inside
+
+| | |
+|---|---|
+| 🧮 **GEMM** | BLIS-style packed SGEMM with runtime-dispatched microkernels: AVX2+FMA 6×16, AVX 6×16, NEON 8×12, **Apple AMX 32×32** (the M1/M2/M3 matrix coprocessor, driven directly with hand-encoded instructions, no Accelerate), plus a portable fallback. Fused epilogues (bias, residual add, ReLU/ReLU6/LeakyReLU). |
+| 🌀 **convolutions** | 1D / 2D / 3D, stride, padding, dilation, groups, depthwise. Picks per layer between a **direct (packing-free) conv** (an indirect microkernel reads straight from the input; strided convs go through a space-to-depth split), implicit-im2col GEMM, and dedicated depthwise kernels. |
+| 🔁 **autograd** | Dynamic tape, gradients only where needed, saved tensors freed as soon as backward has used them. Conv weight gradients use their own packing-free kernel. |
+| 🧱 **layers** | Conv, Linear, BatchNorm, LayerNorm, GroupNorm, Max/Avg/GlobalAvg pooling, Dropout, ReLU, GELU, SiLU, Sigmoid, Tanh, softmax, cross-entropy (with label smoothing), MSE. ResNet-18 and CIFAR ResNets included. |
+| ⚡ **inference mode** | `prepare_inference()` folds BatchNorm into convs (in f64), prepacks weights and fuses residual add + ReLU into the conv epilogue. |
+| 🧵 **threads** | A small persistent thread pool (spin-then-park) that defaults to physical cores. |
+| 🧠 **memory** | 64-byte-aligned buffers recycled through a size-class pool; copy-on-write tensors. |
+| 💾 **interop** | PyTorch-compatible parameter names (`layer1.0.bn1.running_mean`, ...), a simple `.vt` tensor file format with a Python reader and writer in `bench/vt.py`. |
+| 🏋️ **optimizers** | SGD (momentum, Nesterov, weight decay), Adam, AdamW, all with PyTorch semantics. |
+
+## 🔍 how it works
+
+**What happens when you call a conv** (forward, training or inference):
+
+```mermaid
+flowchart TD
+    A["conv(x, w)"] --> B{"depthwise?"}
+    B -- yes --> DW["depthwise kernel<br/>(per-channel SIMD)"]
+    B -- no --> C{"direct conv efficient?<br/>(few output channels per group,<br/>enough useful SIMD lanes)"}
+    C -- yes --> P["pad + split by stride phase<br/>(per image, stays in L2)"]
+    P --> D["direct conv<br/>indirect microkernel reads<br/>straight from the input"]
+    C -- no --> I["implicit im2col<br/>(patches packed on the fly,<br/>never materialised)"]
+    I --> G["packed GEMM"]
+    D --> E["fused epilogue<br/>+ residual, + bias, activation<br/>(one pass over the output)"]
+    G --> E
+    DW --> E
+    E --> Y["output"]
+```
+
+**Inside the GEMM** (BLIS-style blocking, picks a strategy from the matrix shape):
+
+```mermaid
+flowchart TD
+    S["gemm(A, B)"] --> K{"small M×N,<br/>very long K?"}
+    K -- yes --> SK["split K across threads,<br/>sum partial results"]
+    K -- no --> M{"shape"}
+    SK --> M
+    M -- "A block fits in L1" --> F["fused mode:<br/>pack a panel, use it at once"]
+    M -- "few columns, long K" --> WB["whole-B mode:<br/>pack B once,<br/>threads split rows of A"]
+    M -- otherwise --> ST["standard mode:<br/>K blocks × column blocks × row blocks"]
+    F --> U["microkernel<br/>(picked at startup)"]
+    WB --> U
+    ST --> U
+    U --> X1["AVX2+FMA 6×16"]
+    U --> X2["AVX 6×16"]
+    U --> X3["NEON 8×12"]
+    U --> X4["Apple AMX 32×32"]
+    U --> X5["scalar 4×8"]
+```
+
+**Training step:**
+
+```mermaid
+flowchart TD
+    FW["forward<br/>ops record themselves on the tape<br/>only if a gradient is needed"] --> L["loss"]
+    L --> BW["backward<br/>walk the graph in reverse"]
+    BW --> GI["input grads<br/>(conv with flipped weights,<br/>or GEMM + col2im when strided)"]
+    BW --> GW["weight grads<br/>(packing-free kernel or GEMM)"]
+    GI --> FR["saved tensors freed<br/>as soon as they are used"]
+    GW --> FR
+    FR --> OP["optimizer step<br/>SGD / Adam / AdamW"]
+```
+
+**`prepare_inference()`** turns a trained model into a fast inference graph once, ahead of time:
+
+```mermaid
+flowchart TD
+    T["trained model"] --> BN["fold BatchNorm into conv<br/>weights and bias (in f64)"]
+    BN --> PK["prepack weights<br/>into microkernel layout"]
+    PK --> FU["fuse residual add + ReLU<br/>into the conv epilogue"]
+    FU --> R["inference graph:<br/>one kernel call per conv"]
+```
+
+## 🚀 quickstart
+
+```rust
+use vanilla_core::autograd::functions as F;
+use vanilla_core::nn::{self, models::ResNet, Module};
+use vanilla_core::optim::{Optimizer, Sgd};
+use vanilla_core::{rng::Rng, Tensor, Var};
+
+let model = ResNet::cifar(3, 10); // ResNet-20
+let mut opt = Sgd::new(nn::parameters(&model), 0.1, 0.9, 5e-4, false);
+
+// training step
+model.set_training(true);
+let loss = F::cross_entropy(&model.forward(&Var::constant(images)), &labels, 0.0);
+opt.zero_grad();
+loss.backward();
+opt.step();
+
+// fast inference: BN folded, weights prepacked, residual + ReLU fused
+model.set_training(false);
+model.prepare_inference();
+let logits: Tensor = model.infer(&images);
+```
+
+A complete runnable version lives in [`examples/quickstart.rs`](examples/quickstart.rs):
+`cargo run --release --example quickstart`.
+
+Knobs (environment variables): `VANILLA_NUM_THREADS` (default: physical cores),
+`VANILLA_ISA=scalar|avx` (force a slower kernel family), `VANILLA_SPIN_US` (how long idle
+workers spin before parking, default 500).
+
+## 🎯 correctness first
+
+Every op and both training models are cross-checked against PyTorch, and training-step
+gradients against a **float64** run of the same step. (Comparing two float32 programs only
+says they disagree similarly. Comparing both with float64 says which one is right.)
+
+```sh
+python bench/xcheck.py bench/out/xcheck                    # writes cases (needs torch)
+cargo run --release --example xcheck -- bench/out/xcheck   # compares
+```
+
+Latest run (264 checks per machine: 12 convs, 4 pools, 2 inference models, one training step of
+ResNet-20 and of a small CNN, including every gradient and every updated weight). Errors are
+relative max errors; for the 81 training gradients both vanilla-core and PyTorch are measured
+against a float64 reference:
+
+| machine / kernel | failed | vanilla-core grad err (geo-mean / worst) | PyTorch grad err (geo-mean / worst) | vanilla-core at least as accurate |
+|---|---|---|---|---|
+| Ryzen 5 PRO 4650U, AVX2+FMA | **0** / 264 | 2.41e-6 / 9.19e-6 | 2.72e-6 / 1.09e-5 | 59 / 81 tensors |
+| Ryzen 5 PRO 4650U, scalar fallback | **0** / 264 | (worst normalised 7.48e-6) | | |
+| Apple M2, AMX | **0** / 264 | 2.64e-6 / 8.53e-6 | 2.73e-6 / 1.02e-5 | 50 / 81 tensors |
+| Apple M2, NEON | **0** / 264 | 2.45e-6 / 8.18e-6 | 2.73e-6 / 1.02e-5 | 53 / 81 tensors |
+| Core i5-3210M (Ivy Bridge), AVX | **0** / 264 | 1.94e-6 / 5.99e-6 | 2.73e-6 / 1.02e-5 | 72 / 81 tensors |
+
+So: no quality loss anywhere, and on average a little *closer* to the exact answer than PyTorch 🎯
+
+A detail that took a while to learn 🙃: if some activation lands within float32 rounding of
+zero, *any* two correct implementations may disagree on that ReLU and send one pixel's
+gradient down a different path. The end-to-end checks therefore draw inputs whose
+pre-activations all stay clear of zero by 10× the accumulated rounding error.
+
+## 📊 benchmarks
+
+Same workloads, same machine, same thread count, same methodology for everyone:
+
+* **vanilla-core**: `examples/bench.rs`.
+* **PyTorch**: eager mode, `inference_mode` for inference.
+* **ONNX Runtime**: models exported with all graph optimisations enabled (BN folding, Conv+ReLU fusion, weight prepacking). Inference only.
+* **TensorFlow**: `tf.function` graph mode in NHWC, TF's native CPU layout, run with and without oneDNN (best per workload: TF 2.22 on Windows takes ~2 s for a batch-1 conv with oneDNN).
+* Intra-op threads = N, inter-op = 1. Each workload: warm-up, then the median of ≥0.5 s of runs.
+* Frameworks run in **interleaved rounds** with a rotating order, so drift in the laptop's state (turbo, heat, battery) hits everyone alike. Reported: median over rounds.
+
+Workloads are defined in [`bench/workloads.txt`](bench/workloads.txt). Reproduce everything
+with:
+
+```sh
+cargo build --release --example bench
+pip install torch onnxruntime tensorflow numpy
+python bench/run_all.py --threads 6 1 --rounds 3 --min-time 0.5 --out bench/out/results
+```
+
+### tl;dr 🍦
+
+* 🍎 **Apple M2: vanilla-core is the fastest CPU engine on 20 of 26 workloads at 4 threads**,
+  including every whole-model inference (1.05–2.1x) and training (1.1–1.8x) run. Single-image
+  ResNet-18/20 even beat PyTorch on the M2's *GPU*. Still behind: max-pool (0.27x vs ONNX Runtime),
+  small GEMMs and 1×1 convs vs PyTorch, which calls Apple's Accelerate (and that ignores the thread
+  setting, so PyTorch's "1 thread" GEMM numbers really use the AMX unit at full speed).
+* 💻 **x86 (Ryzen 5 PRO 4650U): not there yet.** vanilla-core wins GEMM (1.07–1.29x) and model
+  *training* (1.20–1.21x) at 6 threads, but **ONNX Runtime is 1.3–1.5x faster at inference**
+  (0.65–0.77x), and TensorFlow's non-oneDNN path wins single-conv training. At 1 thread vanilla-core
+  is behind on most workloads. Reading ONNX Runtime's source showed why: it converts the whole
+  graph to a channel-blocked layout once and never pays the per-layer copies we do. That's the
+  next thing on the roadmap 👇
+
+Raw results (JSON lines + tables) are in [`bench/results/`](bench/results/). Numbers are
+milliseconds, lower is better; **bold** = vanilla-core is the fastest CPU engine. The PyTorch-MPS
+column is a GPU reference, not part of the speedup.
+
+<details>
+<summary><b>🍎 MacBook Air M2</b> (AMX kernels), 4 threads and 1 thread</summary>
+
+Machine: Apple M2 (Darwin 27.2.0), 3 interleaved rounds, median of per-round medians (ms, lower is better).
+
+Versions: onnxruntime 1.19.2, pytorch 2.8.0, tensorflow 2.20.0, vanilla-core 0.1.0
+
+#### 4 threads
+
+| workload | vanilla-core | pytorch | onnxruntime | tensorflow | pytorch-mps (GPU) | speedup vs best other CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| gemm_256 | 0.050 | 0.031 | 0.100 | 0.204 | 0.296 | 0.62x |
+| gemm_512 | 0.239 | 0.233 | 0.764 | 0.879 | 0.411 | 0.97x |
+| gemm_1024 | 2.010 | 1.948 | 6.081 | 6.229 | 1.223 | 0.97x |
+| conv_stem_7x7s2 | 0.407 | 0.834 | 0.940 | 1.534 | 0.660 | **2.05x** |
+| conv3x3_56x56_c64 | 0.260 | 0.279 | 0.803 | 1.034 | 0.389 | **1.07x** |
+| conv3x3_28x28_c128 | 0.328 | 0.258 | 0.792 | 1.029 | 0.396 | 0.79x |
+| conv3x3_14x14_c256 | 0.303 | 0.331 | 0.873 | 1.141 | 0.455 | **1.09x** |
+| conv3x3_7x7_c512 | 0.385 | 0.459 | 0.976 | 1.132 | 0.540 | **1.19x** |
+| conv3x3s2_56_c64 | 0.222 | 0.249 | 0.432 | 0.576 | 0.410 | **1.12x** |
+| conv1x1_56x56_64to256 | 0.174 | 0.163 | 0.385 | 0.479 | 0.404 | 0.94x |
+| dwconv3x3_56x56_c128 | 0.145 | 0.188 | 0.612 | 0.391 | 0.333 | **1.30x** |
+| conv3x3_cifar_b32 | 0.771 | 4.422 | 2.442 | 3.030 | 0.538 | **3.17x** |
+| conv1d_k3_l1024 | 0.218 | 0.292 | 0.705 | 0.964 | – | **1.34x** |
+| conv3d_k3_16x32x32 | 0.951 | 7.754 | 3.724 | 4.906 | – | **3.92x** |
+| convtrain3x3_b8_28_c128 | 7.743 | 10.205 | – | 17.995 | 3.169 | **1.32x** |
+| convtrain3x3_b32_cifar | 4.638 | 20.120 | – | 7.691 | 1.569 | **1.66x** |
+| convtrain7x7s2_b8_stem | 16.361 | 29.082 | – | 37.213 | 17.983 | **1.78x** |
+| maxpool3x3s2_112_c64 | 0.190 | 0.839 | 0.050 | 0.349 | 0.333 | 0.27x |
+| infer_resnet18_b1 | 6.432 | 10.089 | 14.300 | 17.994 | 6.704 | **1.57x** |
+| infer_resnet18_b8 | 46.081 | 96.931 | 111.541 | 130.235 | 22.563 | **2.10x** |
+| infer_resnet20_b1 | 0.422 | 2.096 | 0.443 | 1.286 | 3.187 | **1.05x** |
+| infer_resnet20_b64 | 17.466 | 51.252 | 26.830 | 29.964 | 7.955 | **1.54x** |
+| infer_simplecnn_b64 | 6.318 | 21.229 | 13.074 | 16.795 | 3.759 | **2.07x** |
+| train_resnet20_b64 | 100.478 | 302.091 | – | 111.545 | 27.395 | **1.11x** |
+| train_simplecnn_b64 | 37.849 | 107.242 | – | 63.097 | 17.534 | **1.67x** |
+| train_resnet18_b8 | 217.839 | 260.162 | – | 460.659 | 93.723 | **1.19x** |
+
+#### 1 thread
+
+| workload | vanilla-core | pytorch | onnxruntime | tensorflow | pytorch-mps (GPU) | speedup vs best other CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| gemm_256 | 0.065 | 0.031 | 0.327 | 0.423 | 0.295 | 0.47x |
+| gemm_512 | 0.304 | 0.233 | 2.549 | 2.690 | 0.411 | 0.77x |
+| gemm_1024 | 1.936 | 2.027 | 20.441 | 20.784 | 1.218 | **1.05x** |
+| conv_stem_7x7s2 | 0.860 | 2.160 | 3.229 | 5.096 | 0.656 | **2.51x** |
+| conv3x3_56x56_c64 | 0.415 | 0.436 | 2.630 | 3.327 | 0.393 | **1.05x** |
+| conv3x3_28x28_c128 | 0.475 | 0.370 | 2.450 | 3.224 | 0.397 | 0.78x |
+| conv3x3_14x14_c256 | 0.467 | 0.517 | 2.441 | 3.167 | 0.457 | **1.11x** |
+| conv3x3_7x7_c512 | 0.525 | 0.654 | 2.948 | 3.537 | 0.540 | **1.25x** |
+| conv3x3s2_56_c64 | 0.381 | 0.545 | 1.334 | 1.665 | 0.412 | **1.43x** |
+| conv1x1_56x56_64to256 | 0.387 | 0.169 | 1.066 | 1.238 | 0.404 | 0.44x |
+| dwconv3x3_56x56_c128 | 0.478 | 0.602 | 0.612 | 0.948 | 0.334 | **1.26x** |
+| conv3x3_cifar_b32 | 1.584 | 5.301 | 8.231 | 9.941 | 0.545 | **3.35x** |
+| conv1d_k3_l1024 | 0.520 | 0.360 | 2.269 | 2.960 | – | 0.69x |
+| conv3d_k3_16x32x32 | 1.574 | 14.922 | 12.342 | 16.351 | – | **7.84x** |
+| convtrain3x3_b8_28_c128 | 12.582 | 13.352 | – | 52.596 | 3.168 | **1.06x** |
+| convtrain3x3_b32_cifar | 7.945 | 27.602 | – | 21.130 | 1.570 | **2.66x** |
+| convtrain7x7s2_b8_stem | 36.925 | 58.362 | – | 91.485 | 18.004 | **1.58x** |
+| maxpool3x3s2_112_c64 | 0.516 | 3.064 | 0.149 | 0.349 | 0.332 | 0.29x |
+| infer_resnet18_b1 | 9.923 | 16.248 | 43.756 | 55.779 | 6.708 | **1.64x** |
+| infer_resnet18_b8 | 73.842 | 142.633 | 341.617 | 422.148 | 22.652 | **1.93x** |
+| infer_resnet20_b1 | 0.586 | 1.336 | 1.292 | 1.789 | 3.199 | **2.21x** |
+| infer_resnet20_b64 | 35.578 | 76.060 | 81.881 | 96.796 | 7.969 | **2.14x** |
+| infer_simplecnn_b64 | 13.898 | 34.984 | 42.002 | 55.361 | 3.754 | **2.52x** |
+| train_resnet20_b64 | 210.679 | 350.487 | – | 337.365 | 28.299 | **1.60x** |
+| train_simplecnn_b64 | 81.113 | 138.793 | – | 192.124 | 18.102 | **1.71x** |
+| train_resnet18_b8 | 377.491 | 382.859 | – | 1377.704 | 92.848 | **1.01x** |
+
+</details>
+
+<details>
+<summary><b>💻 ThinkPad, Ryzen 5 PRO 4650U</b> (AVX2+FMA), 6 threads and 1 thread</summary>
+
+Machine: AMD Ryzen 5 PRO 4650U with Radeon Graphics (Windows 11), 3 interleaved rounds, median of per-round medians (ms, lower is better).
+
+Versions: onnxruntime 1.32.0, pytorch 2.12.0+cpu, tensorflow 2.22.0, vanilla-core 0.1.0
+
+#### 6 threads
+
+| workload | vanilla-core | pytorch | onnxruntime | tensorflow | speedup vs best other CPU |
+|---|---:|---:|---:|---:|---:|
+| gemm_256 | 0.180 | 0.234 | 0.231 | 0.627 | **1.29x** |
+| gemm_512 | 1.273 | 1.640 | 1.706 | 1.981 | **1.29x** |
+| gemm_1024 | 10.623 | 15.018 | 17.307 | 11.405 | **1.07x** |
+| conv_stem_7x7s2 | 1.438 | 1.776 | 1.563 | 2.901 | **1.09x** |
+| conv3x3_56x56_c64 | 1.494 | 1.594 | 1.303 | 2.068 | 0.87x |
+| conv3x3_28x28_c128 | 1.370 | 1.599 | 1.326 | 1.921 | 0.97x |
+| conv3x3_14x14_c256 | 1.582 | 1.817 | 1.275 | 2.096 | 0.81x |
+| conv3x3_7x7_c512 | 1.847 | 3.048 | 1.384 | 3.012 | 0.75x |
+| conv3x3s2_56_c64 | 0.843 | 1.087 | 0.776 | 1.199 | 0.92x |
+| conv1x1_56x56_64to256 | 0.844 | 1.220 | 0.830 | 1.520 | 0.98x |
+| dwconv3x3_56x56_c128 | 0.344 | 0.480 | 0.293 | 0.862 | 0.85x |
+| conv3x3_cifar_b32 | 3.800 | 4.457 | 4.141 | 4.639 | **1.09x** |
+| conv1d_k3_l1024 | 1.165 | 1.635 | 1.772 | 1.974 | **1.40x** |
+| conv3d_k3_16x32x32 | 6.231 | 47.761 | 7.504 | 5.411 | 0.87x |
+| convtrain3x3_b8_28_c128 | 33.497 | 34.441 | – | 24.048 | 0.72x |
+| convtrain3x3_b32_cifar | 13.033 | 14.183 | – | 10.264 | 0.79x |
+| convtrain7x7s2_b8_stem | 52.287 | 77.563 | – | 54.902 | **1.05x** |
+| maxpool3x3s2_112_c64 | 0.551 | 3.415 | 0.335 | 0.935 | 0.61x |
+| infer_resnet18_b1 | 25.844 | 42.108 | 19.823 | 35.409 | 0.77x |
+| infer_resnet18_b8 | 225.334 | 262.991 | 156.107 | 195.358 | 0.69x |
+| infer_resnet20_b1 | 1.038 | 4.187 | 0.756 | 3.972 | 0.73x |
+| infer_resnet20_b64 | 42.745 | 56.228 | 27.868 | 49.529 | 0.65x |
+| infer_simplecnn_b64 | 25.354 | 38.619 | 17.828 | 24.756 | 0.70x |
+| train_resnet20_b64 | 177.975 | 215.672 | – | 270.709 | **1.21x** |
+| train_simplecnn_b64 | 93.614 | 112.269 | – | 133.059 | **1.20x** |
+| train_resnet18_b8 | 699.251 | 846.431 | – | 863.120 | **1.21x** |
+
+#### 1 thread
+
+| workload | vanilla-core | pytorch | onnxruntime | tensorflow | speedup vs best other CPU |
+|---|---:|---:|---:|---:|---:|
+| gemm_256 | 0.442 | 0.501 | 0.426 | 0.741 | 0.96x |
+| gemm_512 | 3.792 | 4.128 | 3.353 | 4.384 | 0.88x |
+| gemm_1024 | 28.318 | 37.558 | 29.458 | 27.074 | 0.96x |
+| conv_stem_7x7s2 | 3.859 | 3.436 | 3.392 | 5.457 | 0.88x |
+| conv3x3_56x56_c64 | 3.550 | 3.026 | 2.877 | 3.687 | 0.81x |
+| conv3x3_28x28_c128 | 3.594 | 3.154 | 2.724 | 3.433 | 0.76x |
+| conv3x3_14x14_c256 | 3.693 | 3.711 | 2.802 | 3.695 | 0.76x |
+| conv3x3_7x7_c512 | 4.436 | 5.497 | 3.610 | 3.964 | 0.81x |
+| conv3x3s2_56_c64 | 2.010 | 1.839 | 1.465 | 1.948 | 0.73x |
+| conv1x1_56x56_64to256 | 2.054 | 2.173 | 1.976 | 2.392 | 0.96x |
+| dwconv3x3_56x56_c128 | 0.861 | 0.810 | 0.713 | 0.919 | 0.83x |
+| conv3x3_cifar_b32 | 9.819 | 8.863 | 8.259 | 8.263 | 0.84x |
+| conv1d_k3_l1024 | 3.251 | 3.165 | 3.116 | 3.032 | 0.93x |
+| conv3d_k3_16x32x32 | 13.524 | 106.427 | 17.527 | 10.872 | 0.80x |
+| convtrain3x3_b8_28_c128 | 87.482 | 73.838 | – | 54.938 | 0.63x |
+| convtrain3x3_b32_cifar | 28.715 | 30.121 | – | 18.810 | 0.66x |
+| convtrain7x7s2_b8_stem | 115.204 | 171.195 | – | 118.657 | **1.03x** |
+| maxpool3x3s2_112_c64 | 1.479 | 11.232 | 0.850 | 0.996 | 0.57x |
+| infer_resnet18_b1 | 69.694 | 82.932 | 44.818 | 56.737 | 0.64x |
+| infer_resnet18_b8 | 487.588 | 599.210 | 360.818 | 415.060 | 0.74x |
+| infer_resnet20_b1 | 1.735 | 3.953 | 1.175 | 3.172 | 0.68x |
+| infer_resnet20_b64 | 113.699 | 120.600 | 73.571 | 92.412 | 0.65x |
+| infer_simplecnn_b64 | 57.765 | 86.619 | 39.094 | 50.144 | 0.68x |
+| train_resnet20_b64 | 417.113 | 379.579 | – | 410.967 | 0.91x |
+| train_simplecnn_b64 | 196.029 | 240.966 | – | 231.838 | **1.18x** |
+| train_resnet18_b8 | 1603.895 | 1640.494 | – | 1671.499 | **1.02x** |
+
+</details>
+
+## 🗺️ roadmap
+
+* GPU backends (CUDA, Metal). The kernel/driver split is already there to plug them into.
+* Python bindings.
+* More layers (transposed conv, upsampling, attention) and ONNX import.
+* **Channel-blocked inference layout + plan-ahead `prepare_inference()`** (pick each layer's
+  kernel and tile sizes for its exact shape, optionally autotuned, with every buffer preallocated)
+  to close the x86 inference gap to ONNX Runtime.
+* Faster max-pool, 1×1 convs and small GEMMs on Apple silicon.
+* Winograd for 3×3 convs, but only if it can pass the float64 accuracy gate above.
+
+## 🤝 license
+
+[AGPL-3.0-or-later](LICENSE). Made with 🍦 and an unreasonable number of benchmark runs.

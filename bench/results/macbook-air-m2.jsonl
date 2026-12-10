@@ -1,0 +1,732 @@
+{"framework": "vanilla-core", "workload": "gemm_256", "threads": 4, "median_ms": 0.05, "min_ms": 0.0411, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "gemm_512", "threads": 4, "median_ms": 0.2394, "min_ms": 0.209, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "gemm_1024", "threads": 4, "median_ms": 1.9578, "min_ms": 1.9127, "iters": 256, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.407, "min_ms": 0.3873, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.2596, "min_ms": 0.245, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.3278, "min_ms": 0.3216, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.3031, "min_ms": 0.2976, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.3847, "min_ms": 0.3728, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.2217, "min_ms": 0.2091, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.174, "min_ms": 0.1554, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.1318, "min_ms": 0.1292, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 0.7685, "min_ms": 0.6229, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.2132, "min_ms": 0.2029, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 0.9511, "min_ms": 0.8077, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 7.7432, "min_ms": 7.3951, "iters": 65, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 4.6343, "min_ms": 4.1976, "iters": 109, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 16.322, "min_ms": 16.0037, "iters": 31, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.1898, "min_ms": 0.176, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 6.4318, "min_ms": 6.3577, "iters": 78, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 45.3743, "min_ms": 44.9349, "iters": 12, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 0.422, "min_ms": 0.3912, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 17.1628, "min_ms": 16.0939, "iters": 30, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 6.1324, "min_ms": 6.0199, "iters": 82, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 100.4783, "min_ms": 81.2663, "iters": 6, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 35.7466, "min_ms": 32.6348, "iters": 15, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 204.5583, "min_ms": 202.7027, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "pytorch", "workload": "gemm_256", "threads": 4, "median_ms": 0.031, "min_ms": 0.0265, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "gemm_512", "threads": 4, "median_ms": 0.1955, "min_ms": 0.1905, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "gemm_1024", "threads": 4, "median_ms": 1.581, "min_ms": 1.5772, "iters": 316, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.8298, "min_ms": 0.8245, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.2779, "min_ms": 0.2752, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.2575, "min_ms": 0.2548, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.33, "min_ms": 0.3233, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.459, "min_ms": 0.4488, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.2479, "min_ms": 0.2437, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.163, "min_ms": 0.1603, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.1878, "min_ms": 0.1708, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 4.4072, "min_ms": 4.1414, "iters": 113, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.2891, "min_ms": 0.2765, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 7.7067, "min_ms": 7.672, "iters": 65, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 10.1632, "min_ms": 10.0577, "iters": 49, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 20.0949, "min_ms": 19.745, "iters": 25, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 29.0697, "min_ms": 28.8818, "iters": 18, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.8389, "min_ms": 0.8289, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 10.0891, "min_ms": 10.0385, "iters": 50, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 96.931, "min_ms": 92.14, "iters": 6, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 2.1216, "min_ms": 1.9105, "iters": 235, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 51.2515, "min_ms": 50.3315, "iters": 10, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 20.2219, "min_ms": 19.6126, "iters": 25, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 302.0912, "min_ms": 300.8324, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 107.0745, "min_ms": 106.5807, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 260.1616, "min_ms": 258.292, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "onnxruntime", "workload": "gemm_256", "threads": 4, "median_ms": 0.0969, "min_ms": 0.0965, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "gemm_512", "threads": 4, "median_ms": 0.7117, "min_ms": 0.7052, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "gemm_1024", "threads": 4, "median_ms": 5.6882, "min_ms": 5.6481, "iters": 88, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.885, "min_ms": 0.8737, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.747, "min_ms": 0.7427, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.7578, "min_ms": 0.731, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.8124, "min_ms": 0.8075, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.9366, "min_ms": 0.9007, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.4142, "min_ms": 0.3992, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.3687, "min_ms": 0.3555, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.6116, "min_ms": 0.6074, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 2.3379, "min_ms": 2.2582, "iters": 215, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.678, "min_ms": 0.6544, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 3.5461, "min_ms": 3.4433, "iters": 142, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.0478, "min_ms": 0.0459, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 13.6301, "min_ms": 13.4159, "iters": 37, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 106.8876, "min_ms": 106.622, "iters": 5, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 0.4253, "min_ms": 0.4093, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 25.6847, "min_ms": 25.4762, "iters": 20, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 12.5305, "min_ms": 12.4564, "iters": 40, "version": "1.19.2", "round": 0}
+{"framework": "tensorflow", "workload": "gemm_256", "threads": 4, "median_ms": 0.2037, "min_ms": 0.1889, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "gemm_512", "threads": 4, "median_ms": 0.8788, "min_ms": 0.8514, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "gemm_1024", "threads": 4, "median_ms": 5.8715, "min_ms": 5.7637, "iters": 86, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 1.5, "min_ms": 1.468, "iters": 334, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.9963, "min_ms": 0.9555, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.9879, "min_ms": 0.9407, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 1.0822, "min_ms": 1.013, "iters": 463, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 1.0878, "min_ms": 1.0391, "iters": 460, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.5539, "min_ms": 0.5297, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.4854, "min_ms": 0.4627, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.3914, "min_ms": 0.367, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 2.873, "min_ms": 2.858, "iters": 174, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.9177, "min_ms": 0.9054, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 4.7055, "min_ms": 4.6652, "iters": 106, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 17.3769, "min_ms": 17.0825, "iters": 29, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 7.5905, "min_ms": 7.43, "iters": 66, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 37.18, "min_ms": 37.1317, "iters": 14, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.3497, "min_ms": 0.3485, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 17.7392, "min_ms": 17.4739, "iters": 29, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 123.75, "min_ms": 122.7903, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 1.2853, "min_ms": 1.22, "iters": 389, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 29.209, "min_ms": 28.627, "iters": 18, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 16.1443, "min_ms": 15.9713, "iters": 32, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 111.5447, "min_ms": 111.3221, "iters": 5, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 63.1714, "min_ms": 62.9304, "iters": 8, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 444.5218, "min_ms": 440.4601, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_256", "threads": 4, "median_ms": 0.2965, "min_ms": 0.2471, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_512", "threads": 4, "median_ms": 0.4112, "min_ms": 0.3692, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_1024", "threads": 4, "median_ms": 1.2226, "min_ms": 1.1177, "iters": 408, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.6604, "min_ms": 0.6033, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.3893, "min_ms": 0.3513, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.3953, "min_ms": 0.3491, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.455, "min_ms": 0.4183, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.5403, "min_ms": 0.4988, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.406, "min_ms": 0.3475, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.4036, "min_ms": 0.3606, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.3331, "min_ms": 0.2978, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 0.5384, "min_ms": 0.5067, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 3.1789, "min_ms": 3.0409, "iters": 158, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 1.5669, "min_ms": 1.4717, "iters": 318, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 17.9955, "min_ms": 17.919, "iters": 28, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.3355, "min_ms": 0.2945, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 6.688, "min_ms": 6.575, "iters": 75, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 22.563, "min_ms": 22.3532, "iters": 23, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 3.1875, "min_ms": 3.0183, "iters": 157, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 8.3225, "min_ms": 7.9994, "iters": 61, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 3.854, "min_ms": 3.7523, "iters": 130, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 27.752, "min_ms": 25.6379, "iters": 19, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 17.5343, "min_ms": 14.2988, "iters": 29, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 94.3562, "min_ms": 82.7841, "iters": 6, "version": null, "round": 0}
+{"framework": "pytorch", "workload": "gemm_256", "threads": 4, "median_ms": 0.0308, "min_ms": 0.0265, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "gemm_512", "threads": 4, "median_ms": 0.2329, "min_ms": 0.1946, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "gemm_1024", "threads": 4, "median_ms": 1.9482, "min_ms": 1.5899, "iters": 255, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.8335, "min_ms": 0.8285, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.2786, "min_ms": 0.2687, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.2577, "min_ms": 0.2501, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.331, "min_ms": 0.3266, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.4564, "min_ms": 0.451, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.2487, "min_ms": 0.2434, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.163, "min_ms": 0.1616, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.1853, "min_ms": 0.1775, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 4.4223, "min_ms": 4.1363, "iters": 113, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.2921, "min_ms": 0.2809, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 7.7539, "min_ms": 7.7224, "iters": 65, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 10.2051, "min_ms": 10.048, "iters": 49, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 20.12, "min_ms": 19.8815, "iters": 25, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 29.0821, "min_ms": 28.8922, "iters": 18, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.8378, "min_ms": 0.8289, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 10.0411, "min_ms": 9.9825, "iters": 50, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 94.716, "min_ms": 90.4401, "iters": 6, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 2.0959, "min_ms": 1.7912, "iters": 233, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 50.556, "min_ms": 49.4835, "iters": 10, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 21.2289, "min_ms": 19.8948, "iters": 24, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 300.9968, "min_ms": 300.3054, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 107.2417, "min_ms": 106.4741, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 259.1763, "min_ms": 256.9022, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_256", "threads": 4, "median_ms": 0.1003, "min_ms": 0.0967, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_512", "threads": 4, "median_ms": 0.7636, "min_ms": 0.7564, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_1024", "threads": 4, "median_ms": 6.0814, "min_ms": 5.9568, "iters": 83, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.9403, "min_ms": 0.9356, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.8033, "min_ms": 0.7701, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.7917, "min_ms": 0.758, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.8729, "min_ms": 0.8345, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.9764, "min_ms": 0.9647, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.4318, "min_ms": 0.4136, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.3847, "min_ms": 0.3681, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.6118, "min_ms": 0.6085, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 2.4416, "min_ms": 2.3339, "iters": 204, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.705, "min_ms": 0.6816, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 3.7237, "min_ms": 3.5693, "iters": 135, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.0504, "min_ms": 0.0478, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 14.2997, "min_ms": 14.108, "iters": 36, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 111.5412, "min_ms": 111.334, "iters": 5, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 0.4433, "min_ms": 0.4238, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 26.8303, "min_ms": 26.662, "iters": 19, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 13.0739, "min_ms": 12.8685, "iters": 39, "version": "1.19.2", "round": 1}
+{"framework": "tensorflow", "workload": "gemm_256", "threads": 4, "median_ms": 0.2034, "min_ms": 0.1875, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "gemm_512", "threads": 4, "median_ms": 0.8772, "min_ms": 0.8362, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "gemm_1024", "threads": 4, "median_ms": 6.2285, "min_ms": 6.144, "iters": 81, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 1.5338, "min_ms": 1.4768, "iters": 325, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 1.0343, "min_ms": 1.0238, "iters": 482, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 1.029, "min_ms": 1.0093, "iters": 485, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 1.1409, "min_ms": 1.0813, "iters": 443, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 1.1324, "min_ms": 1.1113, "iters": 439, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.5756, "min_ms": 0.5475, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.4712, "min_ms": 0.4526, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.3851, "min_ms": 0.3667, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 3.0304, "min_ms": 2.9642, "iters": 165, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.9636, "min_ms": 0.937, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 4.9061, "min_ms": 4.8283, "iters": 102, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 17.9953, "min_ms": 17.8379, "iters": 28, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 7.6907, "min_ms": 7.6229, "iters": 65, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 37.2128, "min_ms": 37.1281, "iters": 14, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.3495, "min_ms": 0.3483, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 17.9945, "min_ms": 17.5712, "iters": 28, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 130.2347, "min_ms": 127.5976, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 1.2864, "min_ms": 1.2392, "iters": 389, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 29.9643, "min_ms": 29.198, "iters": 17, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 16.7951, "min_ms": 16.4078, "iters": 30, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 110.5803, "min_ms": 109.4243, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 62.5799, "min_ms": 61.6813, "iters": 8, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 460.6591, "min_ms": 455.3833, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_256", "threads": 4, "median_ms": 0.292, "min_ms": 0.2537, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_512", "threads": 4, "median_ms": 0.4108, "min_ms": 0.3715, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_1024", "threads": 4, "median_ms": 1.2236, "min_ms": 1.1435, "iters": 407, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.6576, "min_ms": 0.585, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.3893, "min_ms": 0.3462, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.3962, "min_ms": 0.3555, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.4549, "min_ms": 0.3961, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.5363, "min_ms": 0.4772, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.4101, "min_ms": 0.3786, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.3598, "min_ms": 0.3326, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.2834, "min_ms": 0.2615, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 0.4923, "min_ms": 0.4688, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 3.1062, "min_ms": 2.9843, "iters": 161, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 1.569, "min_ms": 1.4724, "iters": 318, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 17.98, "min_ms": 17.9005, "iters": 28, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.3328, "min_ms": 0.289, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 6.7074, "min_ms": 6.5582, "iters": 75, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 22.6207, "min_ms": 22.4327, "iters": 23, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 3.0861, "min_ms": 2.9815, "iters": 162, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 7.9168, "min_ms": 7.7632, "iters": 64, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 3.7472, "min_ms": 3.656, "iters": 134, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 27.3109, "min_ms": 24.6021, "iters": 17, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 17.0018, "min_ms": 11.6028, "iters": 30, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 91.4502, "min_ms": 81.9134, "iters": 6, "version": null, "round": 1}
+{"framework": "vanilla-core", "workload": "gemm_256", "threads": 4, "median_ms": 0.0548, "min_ms": 0.043, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "gemm_512", "threads": 4, "median_ms": 0.2337, "min_ms": 0.2234, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "gemm_1024", "threads": 4, "median_ms": 2.0312, "min_ms": 1.9644, "iters": 246, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.4725, "min_ms": 0.3909, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.2638, "min_ms": 0.2466, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.3379, "min_ms": 0.3227, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.312, "min_ms": 0.2969, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.395, "min_ms": 0.3801, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.267, "min_ms": 0.1964, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.2755, "min_ms": 0.187, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.2436, "min_ms": 0.2297, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 2.4369, "min_ms": 1.1191, "iters": 23, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.6101, "min_ms": 0.254, "iters": 257, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 1.5015, "min_ms": 0.749, "iters": 146, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 49.2224, "min_ms": 14.6699, "iters": 10, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 21.9485, "min_ms": 6.3532, "iters": 22, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 49.802, "min_ms": 36.7098, "iters": 9, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.4602, "min_ms": 0.164, "iters": 485, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 17.9783, "min_ms": 10.0741, "iters": 24, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 122.4985, "min_ms": 100.3163, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 0.8476, "min_ms": 0.5237, "iters": 371, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 27.9784, "min_ms": 18.6599, "iters": 18, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 6.8469, "min_ms": 6.3188, "iters": 71, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 99.8899, "min_ms": 83.0057, "iters": 6, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 38.6405, "min_ms": 31.6172, "iters": 13, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 237.4585, "min_ms": 206.8325, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_256", "threads": 4, "median_ms": 0.1084, "min_ms": 0.1079, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "gemm_512", "threads": 4, "median_ms": 0.8358, "min_ms": 0.83, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "gemm_1024", "threads": 4, "median_ms": 6.5985, "min_ms": 6.4464, "iters": 76, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 1.0262, "min_ms": 0.9713, "iters": 493, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.847, "min_ms": 0.8449, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.8326, "min_ms": 0.8297, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.9286, "min_ms": 0.881, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 1.0629, "min_ms": 1.0057, "iters": 479, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.4543, "min_ms": 0.431, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.4049, "min_ms": 0.384, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.6566, "min_ms": 0.6468, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 2.6483, "min_ms": 2.5157, "iters": 192, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.7432, "min_ms": 0.7395, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 3.9249, "min_ms": 3.7191, "iters": 128, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.0507, "min_ms": 0.0505, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 14.9134, "min_ms": 14.6984, "iters": 34, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 116.3924, "min_ms": 116.3356, "iters": 5, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 0.4665, "min_ms": 0.4415, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 27.9064, "min_ms": 27.7522, "iters": 18, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 13.5491, "min_ms": 13.4519, "iters": 37, "version": "1.19.2", "round": 2}
+{"framework": "tensorflow", "workload": "gemm_256", "threads": 4, "median_ms": 0.204, "min_ms": 0.1916, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "gemm_512", "threads": 4, "median_ms": 0.8853, "min_ms": 0.8396, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "gemm_1024", "threads": 4, "median_ms": 6.421, "min_ms": 6.2999, "iters": 78, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 1.5873, "min_ms": 1.5148, "iters": 315, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 1.073, "min_ms": 1.0228, "iters": 468, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 1.0631, "min_ms": 1.009, "iters": 473, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 1.1613, "min_ms": 1.0823, "iters": 431, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 1.173, "min_ms": 1.1137, "iters": 427, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.5895, "min_ms": 0.5579, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.4793, "min_ms": 0.465, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.3923, "min_ms": 0.3766, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 3.096, "min_ms": 3.0707, "iters": 162, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.9836, "min_ms": 0.9765, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 5.0421, "min_ms": 5.0294, "iters": 100, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 18.4583, "min_ms": 18.2708, "iters": 28, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 7.9059, "min_ms": 7.8279, "iters": 64, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 37.6237, "min_ms": 37.2111, "iters": 14, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.3494, "min_ms": 0.3427, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 18.5117, "min_ms": 17.742, "iters": 28, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 131.7448, "min_ms": 131.4285, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 1.2896, "min_ms": 1.2387, "iters": 388, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 31.0943, "min_ms": 29.3875, "iters": 17, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 17.059, "min_ms": 16.9289, "iters": 30, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 112.2782, "min_ms": 109.9725, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 63.0972, "min_ms": 61.7218, "iters": 8, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 469.9103, "min_ms": 464.6284, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_256", "threads": 4, "median_ms": 0.2961, "min_ms": 0.2547, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_512", "threads": 4, "median_ms": 0.4085, "min_ms": 0.3666, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_1024", "threads": 4, "median_ms": 1.2228, "min_ms": 1.1283, "iters": 408, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.6655, "min_ms": 0.5927, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.3915, "min_ms": 0.3527, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.3962, "min_ms": 0.3541, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.4559, "min_ms": 0.422, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.5457, "min_ms": 0.509, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.4124, "min_ms": 0.3788, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.4044, "min_ms": 0.3577, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.3335, "min_ms": 0.2946, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 0.5409, "min_ms": 0.5053, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 3.1688, "min_ms": 3.0044, "iters": 158, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 1.581, "min_ms": 1.5018, "iters": 315, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 17.9835, "min_ms": 17.935, "iters": 28, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.3315, "min_ms": 0.2925, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 6.7039, "min_ms": 6.5733, "iters": 75, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 22.548, "min_ms": 22.4068, "iters": 23, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 3.1866, "min_ms": 3.0484, "iters": 158, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 7.9549, "min_ms": 7.8897, "iters": 63, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 3.7586, "min_ms": 3.6543, "iters": 134, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 27.3952, "min_ms": 26.2238, "iters": 19, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 18.3227, "min_ms": 14.3441, "iters": 28, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 93.7234, "min_ms": 83.0296, "iters": 6, "version": null, "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_256", "threads": 4, "median_ms": 0.0503, "min_ms": 0.0428, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_512", "threads": 4, "median_ms": 0.2635, "min_ms": 0.2216, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_1024", "threads": 4, "median_ms": 2.0102, "min_ms": 1.9468, "iters": 245, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 0.3964, "min_ms": 0.3865, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.2572, "min_ms": 0.2453, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.3282, "min_ms": 0.3219, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.3028, "min_ms": 0.2973, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.3853, "min_ms": 0.3766, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.222, "min_ms": 0.1745, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.1517, "min_ms": 0.1323, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.1446, "min_ms": 0.1417, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 0.7707, "min_ms": 0.635, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.2177, "min_ms": 0.1984, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 0.9506, "min_ms": 0.8109, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 7.729, "min_ms": 7.3949, "iters": 65, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 4.6383, "min_ms": 4.1058, "iters": 109, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 16.3607, "min_ms": 16.0543, "iters": 31, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 0.1593, "min_ms": 0.1504, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 6.0677, "min_ms": 5.9035, "iters": 83, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 46.0808, "min_ms": 45.5388, "iters": 11, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 0.4214, "min_ms": 0.3475, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 17.4659, "min_ms": 14.7618, "iters": 30, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 6.3177, "min_ms": 6.1292, "iters": 79, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 101.9555, "min_ms": 88.2337, "iters": 6, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 37.8486, "min_ms": 37.3971, "iters": 13, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 217.8395, "min_ms": 217.0579, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "pytorch", "workload": "gemm_256", "threads": 4, "median_ms": 0.0376, "min_ms": 0.0309, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "gemm_512", "threads": 4, "median_ms": 0.2537, "min_ms": 0.2311, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "gemm_1024", "threads": 4, "median_ms": 2.1446, "min_ms": 2.006, "iters": 234, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv_stem_7x7s2", "threads": 4, "median_ms": 1.065, "min_ms": 0.9423, "iters": 482, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_56x56_c64", "threads": 4, "median_ms": 0.3109, "min_ms": 0.3079, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_28x28_c128", "threads": 4, "median_ms": 0.2867, "min_ms": 0.2829, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_14x14_c256", "threads": 4, "median_ms": 0.3557, "min_ms": 0.351, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_7x7_c512", "threads": 4, "median_ms": 0.48, "min_ms": 0.4738, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3s2_56_c64", "threads": 4, "median_ms": 0.2911, "min_ms": 0.2858, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv1x1_56x56_64to256", "threads": 4, "median_ms": 0.1734, "min_ms": 0.1711, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "dwconv3x3_56x56_c128", "threads": 4, "median_ms": 0.2391, "min_ms": 0.2358, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_cifar_b32", "threads": 4, "median_ms": 4.6948, "min_ms": 4.3792, "iters": 106, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv1d_k3_l1024", "threads": 4, "median_ms": 0.2946, "min_ms": 0.2738, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3d_k3_16x32x32", "threads": 4, "median_ms": 8.3556, "min_ms": 7.9135, "iters": 61, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "convtrain3x3_b8_28_c128", "threads": 4, "median_ms": 10.2943, "min_ms": 10.0527, "iters": 49, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "convtrain3x3_b32_cifar", "threads": 4, "median_ms": 21.6375, "min_ms": 20.8575, "iters": 24, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "convtrain7x7s2_b8_stem", "threads": 4, "median_ms": 32.4282, "min_ms": 32.1508, "iters": 16, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "maxpool3x3s2_112_c64", "threads": 4, "median_ms": 1.1099, "min_ms": 1.1046, "iters": 441, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet18_b1", "threads": 4, "median_ms": 10.78, "min_ms": 10.7323, "iters": 47, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet18_b8", "threads": 4, "median_ms": 101.2415, "min_ms": 97.5444, "iters": 6, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet20_b1", "threads": 4, "median_ms": 2.0888, "min_ms": 1.9323, "iters": 239, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet20_b64", "threads": 4, "median_ms": 56.556, "min_ms": 53.7871, "iters": 9, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_simplecnn_b64", "threads": 4, "median_ms": 24.9295, "min_ms": 23.3696, "iters": 21, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "train_resnet20_b64", "threads": 4, "median_ms": 311.3589, "min_ms": 308.5822, "iters": 5, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "train_simplecnn_b64", "threads": 4, "median_ms": 113.395, "min_ms": 112.894, "iters": 5, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "train_resnet18_b8", "threads": 4, "median_ms": 280.5922, "min_ms": 279.9791, "iters": 5, "version": "2.8.0", "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_256", "threads": 1, "median_ms": 0.0761, "min_ms": 0.0693, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "gemm_512", "threads": 1, "median_ms": 0.337, "min_ms": 0.3328, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "gemm_1024", "threads": 1, "median_ms": 2.2858, "min_ms": 2.1691, "iters": 219, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 0.9065, "min_ms": 0.8968, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.4502, "min_ms": 0.4477, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.5264, "min_ms": 0.5144, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.52, "min_ms": 0.5091, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.5705, "min_ms": 0.5515, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.4095, "min_ms": 0.406, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.3902, "min_ms": 0.389, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.4993, "min_ms": 0.4942, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 1.59, "min_ms": 1.5426, "iters": 315, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 0.5265, "min_ms": 0.5193, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 1.6645, "min_ms": 1.6002, "iters": 302, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 13.4606, "min_ms": 13.3807, "iters": 38, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 8.2321, "min_ms": 8.1173, "iters": 61, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 36.9249, "min_ms": 36.7685, "iters": 14, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.5356, "min_ms": 0.534, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 9.9185, "min_ms": 9.8446, "iters": 51, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 76.3489, "min_ms": 75.9933, "iters": 7, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 0.595, "min_ms": 0.5783, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 35.5517, "min_ms": 35.4868, "iters": 15, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 13.8449, "min_ms": 13.7486, "iters": 37, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 210.6786, "min_ms": 210.4937, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 81.1283, "min_ms": 80.937, "iters": 7, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "vanilla-core", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 377.4908, "min_ms": 377.3326, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 0}
+{"framework": "pytorch", "workload": "gemm_256", "threads": 1, "median_ms": 0.0315, "min_ms": 0.0266, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "gemm_512", "threads": 1, "median_ms": 0.2068, "min_ms": 0.2039, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "gemm_1024", "threads": 1, "median_ms": 1.7601, "min_ms": 1.756, "iters": 282, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 2.3827, "min_ms": 2.2984, "iters": 209, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.4715, "min_ms": 0.4676, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.4089, "min_ms": 0.3947, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.5535, "min_ms": 0.5344, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.6584, "min_ms": 0.6433, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.5786, "min_ms": 0.5719, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.1696, "min_ms": 0.1691, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.6172, "min_ms": 0.6152, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 5.3012, "min_ms": 5.2938, "iters": 95, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 0.3631, "min_ms": 0.3568, "iters": 500, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 14.7505, "min_ms": 14.2296, "iters": 34, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 13.37, "min_ms": 13.2733, "iters": 38, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 27.595, "min_ms": 27.5166, "iters": 19, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 58.3299, "min_ms": 58.2016, "iters": 9, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 3.0638, "min_ms": 3.0588, "iters": 163, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 16.2617, "min_ms": 16.1968, "iters": 31, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 142.4366, "min_ms": 142.3308, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.3359, "min_ms": 1.3227, "iters": 374, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 75.651, "min_ms": 75.6053, "iters": 7, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 34.9277, "min_ms": 34.8484, "iters": 15, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 350.5859, "min_ms": 350.2533, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 138.7642, "min_ms": 138.6315, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "pytorch", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 382.9293, "min_ms": 381.4872, "iters": 5, "version": "2.8.0", "round": 0}
+{"framework": "onnxruntime", "workload": "gemm_256", "threads": 1, "median_ms": 0.3273, "min_ms": 0.3261, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "gemm_512", "threads": 1, "median_ms": 2.5481, "min_ms": 2.5443, "iters": 196, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "gemm_1024", "threads": 1, "median_ms": 20.4156, "min_ms": 20.3409, "iters": 25, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 3.2282, "min_ms": 3.2225, "iters": 155, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 2.629, "min_ms": 2.6215, "iters": 190, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 2.4502, "min_ms": 2.445, "iters": 204, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 2.4413, "min_ms": 2.4372, "iters": 205, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 2.9478, "min_ms": 2.9398, "iters": 170, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 1.3342, "min_ms": 1.3303, "iters": 375, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 1.0653, "min_ms": 1.0645, "iters": 468, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.6119, "min_ms": 0.6079, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 8.2336, "min_ms": 8.2155, "iters": 61, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 2.2691, "min_ms": 2.2641, "iters": 221, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 12.3483, "min_ms": 12.3333, "iters": 41, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.1492, "min_ms": 0.1491, "iters": 500, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 43.7793, "min_ms": 43.6935, "iters": 12, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 341.4113, "min_ms": 341.0874, "iters": 5, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.293, "min_ms": 1.2891, "iters": 386, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 81.7244, "min_ms": 81.6487, "iters": 7, "version": "1.19.2", "round": 0}
+{"framework": "onnxruntime", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 42.1963, "min_ms": 41.7187, "iters": 12, "version": "1.19.2", "round": 0}
+{"framework": "tensorflow", "workload": "gemm_256", "threads": 1, "median_ms": 0.4235, "min_ms": 0.4219, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "gemm_512", "threads": 1, "median_ms": 2.6904, "min_ms": 2.6844, "iters": 186, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "gemm_1024", "threads": 1, "median_ms": 20.7849, "min_ms": 20.7613, "iters": 25, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 5.0958, "min_ms": 5.0909, "iters": 99, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 3.3283, "min_ms": 3.322, "iters": 151, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 3.2233, "min_ms": 3.2178, "iters": 155, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 3.1668, "min_ms": 3.1617, "iters": 158, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 3.5365, "min_ms": 3.5311, "iters": 142, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 1.6652, "min_ms": 1.6596, "iters": 300, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 1.2385, "min_ms": 1.2356, "iters": 403, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.9484, "min_ms": 0.9148, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 9.9328, "min_ms": 9.9238, "iters": 51, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 2.9593, "min_ms": 2.953, "iters": 169, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 16.3468, "min_ms": 16.3349, "iters": 31, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 52.6025, "min_ms": 52.245, "iters": 10, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 21.1441, "min_ms": 21.0735, "iters": 24, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 91.462, "min_ms": 91.4252, "iters": 6, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.3487, "min_ms": 0.3476, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 55.7332, "min_ms": 55.4435, "iters": 9, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 422.0923, "min_ms": 421.8787, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.7889, "min_ms": 1.7794, "iters": 279, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "tensorflow", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 96.7708, "min_ms": 96.7219, "iters": 6, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 55.1771, "min_ms": 54.9717, "iters": 10, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 337.4583, "min_ms": 337.2512, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 192.1887, "min_ms": 191.8207, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 0}
+{"framework": "tensorflow", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 1377.6257, "min_ms": 1376.9925, "iters": 5, "version": "2.20.0", "tf_onednn": "0", "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_256", "threads": 1, "median_ms": 0.2947, "min_ms": 0.2533, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_512", "threads": 1, "median_ms": 0.4114, "min_ms": 0.3696, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_1024", "threads": 1, "median_ms": 1.2223, "min_ms": 1.1337, "iters": 408, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 0.6561, "min_ms": 0.5899, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.391, "min_ms": 0.3408, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.3968, "min_ms": 0.3585, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.4567, "min_ms": 0.4276, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.5389, "min_ms": 0.5072, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.4118, "min_ms": 0.3852, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.4041, "min_ms": 0.359, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.3338, "min_ms": 0.2876, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 0.5453, "min_ms": 0.5126, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 3.1737, "min_ms": 3.0745, "iters": 158, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 1.5749, "min_ms": 1.4978, "iters": 316, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 18.0008, "min_ms": 17.9401, "iters": 28, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.3286, "min_ms": 0.2983, "iters": 500, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 6.7135, "min_ms": 6.5893, "iters": 75, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 22.6941, "min_ms": 22.4553, "iters": 23, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 3.2463, "min_ms": 3.0708, "iters": 154, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 7.9693, "min_ms": 7.9088, "iters": 63, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 3.7553, "min_ms": 3.6593, "iters": 134, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 27.962, "min_ms": 25.7938, "iters": 19, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 17.9272, "min_ms": 14.3517, "iters": 28, "version": null, "round": 0}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 83.3902, "min_ms": 82.1695, "iters": 6, "version": null, "round": 0}
+{"framework": "pytorch", "workload": "gemm_256", "threads": 1, "median_ms": 0.0309, "min_ms": 0.0263, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "gemm_512", "threads": 1, "median_ms": 0.2361, "min_ms": 0.2184, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "gemm_1024", "threads": 1, "median_ms": 2.0335, "min_ms": 1.7149, "iters": 250, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 2.1604, "min_ms": 2.1535, "iters": 232, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.4354, "min_ms": 0.4345, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.3705, "min_ms": 0.3695, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.5164, "min_ms": 0.5153, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.6537, "min_ms": 0.6429, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.545, "min_ms": 0.5439, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.1682, "min_ms": 0.1673, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.6022, "min_ms": 0.6, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 5.3018, "min_ms": 5.293, "iters": 95, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 0.3591, "min_ms": 0.3498, "iters": 500, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 14.9222, "min_ms": 14.3645, "iters": 34, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 13.3067, "min_ms": 13.224, "iters": 38, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 27.6015, "min_ms": 27.4862, "iters": 19, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 58.41, "min_ms": 58.3287, "iters": 9, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 3.0638, "min_ms": 3.0579, "iters": 163, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 16.1944, "min_ms": 16.1057, "iters": 31, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 142.6332, "min_ms": 142.3012, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.3354, "min_ms": 1.3241, "iters": 374, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 76.0992, "min_ms": 76.0645, "iters": 7, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 34.9843, "min_ms": 34.9185, "iters": 15, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 350.4868, "min_ms": 350.0867, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 139.09, "min_ms": 138.8495, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "pytorch", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 382.8588, "min_ms": 382.4523, "iters": 5, "version": "2.8.0", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_256", "threads": 1, "median_ms": 0.3274, "min_ms": 0.3262, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_512", "threads": 1, "median_ms": 2.5485, "min_ms": 2.5446, "iters": 196, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_1024", "threads": 1, "median_ms": 20.4409, "min_ms": 20.3942, "iters": 25, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 3.2287, "min_ms": 3.2225, "iters": 155, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 2.63, "min_ms": 2.6228, "iters": 190, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 2.451, "min_ms": 2.4451, "iters": 204, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 2.4409, "min_ms": 2.4368, "iters": 205, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 2.9475, "min_ms": 2.9391, "iters": 170, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 1.334, "min_ms": 1.331, "iters": 374, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 1.0695, "min_ms": 1.0648, "iters": 462, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.6119, "min_ms": 0.6079, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 8.2313, "min_ms": 8.2138, "iters": 61, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 2.2688, "min_ms": 2.2636, "iters": 221, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 12.3425, "min_ms": 12.3277, "iters": 41, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.1493, "min_ms": 0.1492, "iters": 500, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 43.7562, "min_ms": 43.6807, "iters": 12, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 341.6174, "min_ms": 341.5374, "iters": 5, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.2925, "min_ms": 1.29, "iters": 386, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 81.8812, "min_ms": 81.655, "iters": 7, "version": "1.19.2", "round": 1}
+{"framework": "onnxruntime", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 41.8489, "min_ms": 41.4269, "iters": 12, "version": "1.19.2", "round": 1}
+{"framework": "tensorflow", "workload": "gemm_256", "threads": 1, "median_ms": 0.4236, "min_ms": 0.4219, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "gemm_512", "threads": 1, "median_ms": 2.6904, "min_ms": 2.6833, "iters": 186, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "gemm_1024", "threads": 1, "median_ms": 20.7843, "min_ms": 20.7575, "iters": 25, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 5.0954, "min_ms": 5.0906, "iters": 99, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 3.3273, "min_ms": 3.3223, "iters": 151, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 3.224, "min_ms": 3.2183, "iters": 155, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 3.167, "min_ms": 3.1608, "iters": 158, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 3.5355, "min_ms": 3.529, "iters": 142, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 1.665, "min_ms": 1.6597, "iters": 300, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 1.2377, "min_ms": 1.2352, "iters": 404, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.9485, "min_ms": 0.916, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 9.9405, "min_ms": 9.9249, "iters": 51, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 2.9597, "min_ms": 2.9531, "iters": 169, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 16.3659, "min_ms": 16.3295, "iters": 31, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 52.5187, "min_ms": 52.2148, "iters": 10, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 21.1023, "min_ms": 21.046, "iters": 24, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 91.4854, "min_ms": 91.3562, "iters": 6, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.3491, "min_ms": 0.348, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 55.7795, "min_ms": 55.7266, "iters": 9, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 422.1476, "min_ms": 421.3389, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.7878, "min_ms": 1.7783, "iters": 279, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 96.82, "min_ms": 96.6528, "iters": 6, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 55.373, "min_ms": 55.321, "iters": 10, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 337.3652, "min_ms": 337.2578, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "tensorflow", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 192.1237, "min_ms": 191.3021, "iters": 5, "version": "2.20.0", "tf_onednn": "0", "round": 1}
+{"framework": "tensorflow", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 1377.9418, "min_ms": 1376.4516, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_256", "threads": 1, "median_ms": 0.2937, "min_ms": 0.244, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_512", "threads": 1, "median_ms": 0.4117, "min_ms": 0.3732, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_1024", "threads": 1, "median_ms": 1.2183, "min_ms": 1.1339, "iters": 410, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 0.6603, "min_ms": 0.5863, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.3931, "min_ms": 0.351, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.3951, "min_ms": 0.3537, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.4567, "min_ms": 0.4274, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.5458, "min_ms": 0.5125, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.4165, "min_ms": 0.3778, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.4041, "min_ms": 0.36, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.331, "min_ms": 0.2883, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 0.5505, "min_ms": 0.5137, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 3.1685, "min_ms": 3.0327, "iters": 157, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 1.5701, "min_ms": 1.487, "iters": 318, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 18.0073, "min_ms": 17.9111, "iters": 28, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.3324, "min_ms": 0.2967, "iters": 500, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 6.7009, "min_ms": 6.5604, "iters": 75, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 22.5164, "min_ms": 22.3662, "iters": 23, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 3.1987, "min_ms": 3.0454, "iters": 157, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 7.9628, "min_ms": 7.8892, "iters": 63, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 3.7494, "min_ms": 3.6528, "iters": 134, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 29.4405, "min_ms": 25.6543, "iters": 18, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 18.1087, "min_ms": 14.1005, "iters": 29, "version": null, "round": 1}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 97.5656, "min_ms": 82.6767, "iters": 6, "version": null, "round": 1}
+{"framework": "vanilla-core", "workload": "gemm_256", "threads": 1, "median_ms": 0.0652, "min_ms": 0.0625, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "gemm_512", "threads": 1, "median_ms": 0.3037, "min_ms": 0.2925, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "gemm_1024", "threads": 1, "median_ms": 1.9229, "min_ms": 1.9138, "iters": 252, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 0.859, "min_ms": 0.8519, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.415, "min_ms": 0.4078, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.475, "min_ms": 0.46, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.4672, "min_ms": 0.4613, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.5247, "min_ms": 0.5124, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.3805, "min_ms": 0.3749, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.3854, "min_ms": 0.3813, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.4781, "min_ms": 0.4493, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 1.5843, "min_ms": 1.5408, "iters": 316, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 0.5146, "min_ms": 0.5091, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 1.5736, "min_ms": 1.5562, "iters": 317, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 12.5435, "min_ms": 12.4806, "iters": 40, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 7.9452, "min_ms": 7.9025, "iters": 63, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 36.0095, "min_ms": 35.9085, "iters": 14, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.5155, "min_ms": 0.5022, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 9.9234, "min_ms": 9.8341, "iters": 51, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 73.7732, "min_ms": 73.7065, "iters": 7, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 0.5855, "min_ms": 0.5797, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 35.5778, "min_ms": 35.5093, "iters": 15, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 13.9042, "min_ms": 13.7746, "iters": 36, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 211.4977, "min_ms": 210.6403, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 81.097, "min_ms": 80.685, "iters": 7, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "vanilla-core", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 381.5156, "min_ms": 377.1725, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 1}
+{"framework": "onnxruntime", "workload": "gemm_256", "threads": 1, "median_ms": 0.3273, "min_ms": 0.326, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "gemm_512", "threads": 1, "median_ms": 2.5486, "min_ms": 2.545, "iters": 196, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "gemm_1024", "threads": 1, "median_ms": 20.5462, "min_ms": 20.4478, "iters": 25, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 3.2338, "min_ms": 3.2274, "iters": 155, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 2.6301, "min_ms": 2.6225, "iters": 190, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 2.4494, "min_ms": 2.4452, "iters": 204, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 2.4415, "min_ms": 2.4369, "iters": 205, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 2.9568, "min_ms": 2.9474, "iters": 169, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 1.334, "min_ms": 1.3307, "iters": 375, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 1.0661, "min_ms": 1.0653, "iters": 468, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.6105, "min_ms": 0.6067, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 8.2195, "min_ms": 8.2071, "iters": 61, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 2.2687, "min_ms": 2.2637, "iters": 221, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 12.3404, "min_ms": 12.3307, "iters": 41, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.1492, "min_ms": 0.1491, "iters": 500, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 43.5789, "min_ms": 43.534, "iters": 12, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 341.6498, "min_ms": 341.361, "iters": 5, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.2919, "min_ms": 1.2896, "iters": 387, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 81.8848, "min_ms": 81.8207, "iters": 7, "version": "1.19.2", "round": 2}
+{"framework": "onnxruntime", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 42.0025, "min_ms": 41.8376, "iters": 12, "version": "1.19.2", "round": 2}
+{"framework": "tensorflow", "workload": "gemm_256", "threads": 1, "median_ms": 0.4235, "min_ms": 0.4215, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "gemm_512", "threads": 1, "median_ms": 2.6897, "min_ms": 2.6841, "iters": 184, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "gemm_1024", "threads": 1, "median_ms": 20.7841, "min_ms": 20.763, "iters": 25, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 5.0965, "min_ms": 5.0928, "iters": 99, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 3.3271, "min_ms": 3.3208, "iters": 151, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 3.2242, "min_ms": 3.2182, "iters": 155, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 3.1669, "min_ms": 3.1614, "iters": 158, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 3.5397, "min_ms": 3.535, "iters": 142, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 1.6654, "min_ms": 1.6594, "iters": 300, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 1.2399, "min_ms": 1.237, "iters": 403, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.9481, "min_ms": 0.9103, "iters": 500, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 9.9522, "min_ms": 9.9332, "iters": 51, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 2.9614, "min_ms": 2.9543, "iters": 169, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 16.351, "min_ms": 16.3392, "iters": 31, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 52.596, "min_ms": 52.4659, "iters": 10, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 21.1303, "min_ms": 21.0467, "iters": 24, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 91.5191, "min_ms": 91.414, "iters": 6, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.3489, "min_ms": 0.3477, "iters": 500, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 55.8336, "min_ms": 55.6445, "iters": 9, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 422.1614, "min_ms": 421.3375, "iters": 5, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.7905, "min_ms": 1.7799, "iters": 279, "version": "2.20.0", "tf_onednn": "0", "round": 2}
+{"framework": "tensorflow", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 96.7965, "min_ms": 96.6758, "iters": 6, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 55.361, "min_ms": 55.1579, "iters": 10, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 337.2617, "min_ms": 337.1046, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 192.0982, "min_ms": 191.8845, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "tensorflow", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 1377.7037, "min_ms": 1377.3425, "iters": 5, "version": "2.20.0", "tf_onednn": "1", "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_256", "threads": 1, "median_ms": 0.2949, "min_ms": 0.2504, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_512", "threads": 1, "median_ms": 0.4103, "min_ms": 0.3667, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "gemm_1024", "threads": 1, "median_ms": 1.2176, "min_ms": 1.1208, "iters": 410, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 0.6562, "min_ms": 0.6025, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.393, "min_ms": 0.3559, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.3969, "min_ms": 0.354, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.4569, "min_ms": 0.4147, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.5405, "min_ms": 0.5091, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.4125, "min_ms": 0.3826, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.4048, "min_ms": 0.3642, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.3351, "min_ms": 0.2982, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 0.545, "min_ms": 0.5094, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 3.163, "min_ms": 3.0074, "iters": 159, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 1.5618, "min_ms": 1.4595, "iters": 320, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 18.0041, "min_ms": 17.938, "iters": 28, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.3356, "min_ms": 0.2915, "iters": 500, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 6.7078, "min_ms": 6.5858, "iters": 75, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 22.6525, "min_ms": 22.4497, "iters": 23, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 3.1846, "min_ms": 2.9987, "iters": 158, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 7.9721, "min_ms": 7.8514, "iters": 63, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 3.7544, "min_ms": 3.6594, "iters": 134, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 28.2989, "min_ms": 25.9875, "iters": 18, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 18.1023, "min_ms": 14.3764, "iters": 29, "version": null, "round": 2}
+{"framework": "pytorch-mps (GPU)", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 92.8479, "min_ms": 82.719, "iters": 6, "version": null, "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_256", "threads": 1, "median_ms": 0.0651, "min_ms": 0.0619, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_512", "threads": 1, "median_ms": 0.3036, "min_ms": 0.2926, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "gemm_1024", "threads": 1, "median_ms": 1.9358, "min_ms": 1.9069, "iters": 258, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 0.8595, "min_ms": 0.8489, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.4155, "min_ms": 0.4094, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.4752, "min_ms": 0.4608, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.4667, "min_ms": 0.4595, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.5202, "min_ms": 0.5147, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.3808, "min_ms": 0.3747, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.3869, "min_ms": 0.3823, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.4499, "min_ms": 0.4489, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 1.5633, "min_ms": 1.5346, "iters": 320, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 0.5199, "min_ms": 0.5109, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 1.5693, "min_ms": 1.5593, "iters": 319, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 12.5824, "min_ms": 12.5396, "iters": 40, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 7.8426, "min_ms": 7.798, "iters": 64, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 36.9539, "min_ms": 35.926, "iters": 14, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 0.5157, "min_ms": 0.5016, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 9.9315, "min_ms": 9.866, "iters": 51, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 73.842, "min_ms": 73.7118, "iters": 7, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 0.5847, "min_ms": 0.579, "iters": 500, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 35.6149, "min_ms": 35.4833, "iters": 15, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 13.8976, "min_ms": 13.7897, "iters": 37, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 210.58, "min_ms": 210.4522, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 81.1134, "min_ms": 81.0095, "iters": 7, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "vanilla-core", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 377.2562, "min_ms": 377.1412, "iters": 5, "isa": "Amx", "version": "0.1.0", "round": 2}
+{"framework": "pytorch", "workload": "gemm_256", "threads": 1, "median_ms": 0.0308, "min_ms": 0.0262, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "gemm_512", "threads": 1, "median_ms": 0.2332, "min_ms": 0.2079, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "gemm_1024", "threads": 1, "median_ms": 2.0274, "min_ms": 1.8658, "iters": 248, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv_stem_7x7s2", "threads": 1, "median_ms": 2.1543, "min_ms": 2.1497, "iters": 232, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_56x56_c64", "threads": 1, "median_ms": 0.4357, "min_ms": 0.4341, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_28x28_c128", "threads": 1, "median_ms": 0.3705, "min_ms": 0.3698, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_14x14_c256", "threads": 1, "median_ms": 0.5173, "min_ms": 0.5162, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_7x7_c512", "threads": 1, "median_ms": 0.6378, "min_ms": 0.6212, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3s2_56_c64", "threads": 1, "median_ms": 0.5447, "min_ms": 0.5429, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv1x1_56x56_64to256", "threads": 1, "median_ms": 0.169, "min_ms": 0.1682, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "dwconv3x3_56x56_c128", "threads": 1, "median_ms": 0.6014, "min_ms": 0.6008, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3x3_cifar_b32", "threads": 1, "median_ms": 5.2671, "min_ms": 5.2598, "iters": 95, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv1d_k3_l1024", "threads": 1, "median_ms": 0.3603, "min_ms": 0.3494, "iters": 500, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "conv3d_k3_16x32x32", "threads": 1, "median_ms": 14.9969, "min_ms": 14.4794, "iters": 34, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "convtrain3x3_b8_28_c128", "threads": 1, "median_ms": 13.3519, "min_ms": 13.2734, "iters": 38, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "convtrain3x3_b32_cifar", "threads": 1, "median_ms": 27.6703, "min_ms": 27.6114, "iters": 19, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "convtrain7x7s2_b8_stem", "threads": 1, "median_ms": 58.3625, "min_ms": 58.3358, "iters": 9, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "maxpool3x3s2_112_c64", "threads": 1, "median_ms": 3.0634, "min_ms": 3.0585, "iters": 163, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet18_b1", "threads": 1, "median_ms": 16.248, "min_ms": 16.1865, "iters": 31, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet18_b8", "threads": 1, "median_ms": 142.8907, "min_ms": 142.6917, "iters": 5, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet20_b1", "threads": 1, "median_ms": 1.3397, "min_ms": 1.3267, "iters": 373, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_resnet20_b64", "threads": 1, "median_ms": 76.0599, "min_ms": 76.0186, "iters": 7, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "infer_simplecnn_b64", "threads": 1, "median_ms": 35.0678, "min_ms": 34.9907, "iters": 15, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "train_resnet20_b64", "threads": 1, "median_ms": 350.2205, "min_ms": 349.9312, "iters": 5, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "train_simplecnn_b64", "threads": 1, "median_ms": 138.7931, "min_ms": 138.6454, "iters": 5, "version": "2.8.0", "round": 2}
+{"framework": "pytorch", "workload": "train_resnet18_b8", "threads": 1, "median_ms": 382.6939, "min_ms": 382.0929, "iters": 5, "version": "2.8.0", "round": 2}
