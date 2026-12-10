@@ -1,0 +1,34 @@
+# Shared benchmark workloads: read by examples/bench.rs and bench/run_py.py.
+# kind  name  args...
+#   gemm   M N K
+#   conv   x_dims w_dims stride pad groups        (inference forward + bias)
+#   convtr x_dims w_dims stride pad groups        (training: forward + backward wrt x, w, b)
+#   pool   x_dims kernel stride pad               (max pool, inference)
+#   infer  model batch                            (eval-mode model forward)
+#   train  model batch                            (one SGD step: fwd + CE + bwd + update)
+gemm   gemm_256            256 256 256
+gemm   gemm_512            512 512 512
+gemm   gemm_1024           1024 1024 1024
+conv   conv_stem_7x7s2     1,3,224,224   64,3,7,7      2 3 1
+conv   conv3x3_56x56_c64   1,64,56,56    64,64,3,3     1 1 1
+conv   conv3x3_28x28_c128  1,128,28,28   128,128,3,3   1 1 1
+conv   conv3x3_14x14_c256  1,256,14,14   256,256,3,3   1 1 1
+conv   conv3x3_7x7_c512    1,512,7,7     512,512,3,3   1 1 1
+conv   conv3x3s2_56_c64    1,64,56,56    128,64,3,3    2 1 1
+conv   conv1x1_56x56_64to256 1,64,56,56  256,64,1,1    1 0 1
+conv   dwconv3x3_56x56_c128 1,128,56,56  128,1,3,3     1 1 128
+conv   conv3x3_cifar_b32   32,32,32,32   32,32,3,3     1 1 1
+conv   conv1d_k3_l1024     8,64,1024     64,64,3       1 1 1
+conv   conv3d_k3_16x32x32  1,32,16,32,32 32,32,3,3,3   1 1 1
+convtr convtrain3x3_b8_28_c128 8,128,28,28 128,128,3,3 1 1 1
+convtr convtrain3x3_b32_cifar  32,32,32,32 32,32,3,3   1 1 1
+convtr convtrain7x7s2_b8_stem  8,3,224,224 64,3,7,7    2 3 1
+pool   maxpool3x3s2_112_c64 1,64,112,112 3 2 1
+infer  resnet18            1
+infer  resnet18            8
+infer  resnet20            1
+infer  resnet20            64
+infer  simplecnn           64
+train  resnet20            64
+train  simplecnn           64
+train  resnet18            8
