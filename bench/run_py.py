@@ -8,6 +8,8 @@ Notes on equivalence:
 * TensorFlow runs inside tf.function (graph mode) in NHWC — TF's CPU convolutions only support
   channels-last, so this is its native, fastest layout. Workloads are otherwise identical.
 * All frameworks: intra-op threads = N, inter-op threads = 1.
+* --fw mps runs PyTorch on the Apple GPU (Metal Performance Shaders), as a reference point
+  (vanilla-core has no GPU backend yet). Each timed call ends with torch.mps.synchronize().
 """
 import argparse
 import json
@@ -19,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--fw", required=True, choices=["torch", "ort", "tf"])
+ap.add_argument("--fw", required=True, choices=["torch", "ort", "tf", "mps"])
 ap.add_argument("--threads", type=int, required=True)
 ap.add_argument("--workloads", default=os.path.join(HERE, "workloads.txt"))
 ap.add_argument("--min-time", type=float, default=1.0)
@@ -135,8 +137,75 @@ def ort_session(model_bytes):
     return ort.InferenceSession(model_bytes, so, providers=["CPUExecutionProvider"])
 
 
+def run_mps(kind, name, f):
+    dev = torch.device("mps")
+    sync = torch.mps.synchronize
+
+    def timed(fn):
+        def g():
+            fn()
+            sync()
+        return timeit(g)
+
+    if kind == "gemm":
+        m, n, k = int(f[2]), int(f[3]), int(f[4])
+        ta, tb = torch.from_numpy(randn(m, k)).to(dev), torch.from_numpy(randn(k, n)).to(dev)
+        return timed(lambda: torch.mm(ta, tb))
+    if kind in ("conv", "convtr"):
+        xd, wd = [int(v) for v in f[2].split(",")], [int(v) for v in f[3].split(",")]
+        s, p, g = int(f[4]), int(f[5]), int(f[6])
+        if len(xd) != 4:
+            return None  # MPS: conv1d/conv3d coverage varies across versions; skip
+        conv = torch.nn.functional.conv2d
+        x, w, b = (torch.from_numpy(v).to(dev) for v in (randn(*xd), randn(*wd) * 0.1, randn(wd[0])))
+        if kind == "conv":
+            def fwd():
+                with torch.inference_mode():
+                    conv(x, w, b, s, p, 1, g)
+            return timed(fwd)
+        x, w, b = (v.requires_grad_() for v in (x, w, b))
+
+        def step():
+            y = conv(x, w, b, s, p, 1, g)
+            y.backward(torch.ones_like(y))
+        return timed(step)
+    if kind == "pool":
+        xd = [int(v) for v in f[2].split(",")]
+        k, s, p = int(f[3]), int(f[4]), int(f[5])
+        x = torch.from_numpy(randn(*xd)).to(dev)
+
+        def fwd():
+            with torch.inference_mode():
+                torch.nn.functional.max_pool2d(x, k, s, p)
+        return timed(fwd)
+    batch = int(f[2])
+    ctor, hw = torch_model(name)
+    torch.manual_seed(0)
+    if kind == "infer":
+        m = ctor().eval().to(dev)
+        x = torch.from_numpy(randn(batch, 3, hw, hw)).to(dev)
+
+        def fwd():
+            with torch.inference_mode():
+                m(x)
+        return timed(fwd)
+    classes = 1000 if name == "resnet18" else 10
+    m = ctor().train().to(dev)
+    x, tt = torch.from_numpy(randn(batch, 3, hw, hw)).to(dev), torch.from_numpy(rng.integers(0, classes, batch)).to(dev)
+    opt = torch.optim.SGD(m.parameters(), lr=0.01, momentum=0.9, weight_decay=5e-4)
+
+    def step():
+        loss = torch.nn.functional.cross_entropy(m(x), tt)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    return timed(step)
+
+
 def run_workload(kind, name, f):
     fw = args.fw
+    if fw == "mps":
+        return run_mps(kind, name, f)
     if kind == "gemm":
         m, n, k = int(f[2]), int(f[3]), int(f[4])
         a, b = randn(m, k), randn(k, n)
@@ -326,5 +395,5 @@ for line in open(args.workloads):
     if r is None:
         continue
     med, mn, n = r
-    fwname = {"torch": "pytorch", "ort": "onnxruntime", "tf": "tensorflow"}[args.fw]
+    fwname = {"torch": "pytorch", "ort": "onnxruntime", "tf": "tensorflow", "mps": "pytorch-mps (GPU)"}[args.fw]
     print(json.dumps({"framework": fwname, "workload": full, "threads": T, "median_ms": round(med, 4), "min_ms": round(mn, 4), "iters": n, "version": versions.get(args.fw)}), flush=True)

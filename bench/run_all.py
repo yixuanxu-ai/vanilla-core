@@ -20,8 +20,10 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 EXE = os.path.join(ROOT, "target", "release", "examples", "bench" + (".exe" if os.name == "nt" else ""))
-FW_ORDER = ["vanilla", "torch", "ort", "tf"]
-FW_NAME = {"vanilla": "vanilla-core", "torch": "pytorch", "ort": "onnxruntime", "tf": "tensorflow"}
+FW_ORDER = ["vanilla", "torch", "ort", "tf", "mps"]
+DEFAULT_FWS = ["vanilla", "torch", "ort", "tf"]
+FW_NAME = {"vanilla": "vanilla-core", "torch": "pytorch", "ort": "onnxruntime", "tf": "tensorflow", "mps": "pytorch-mps (GPU)"}
+GPU = {"pytorch-mps (GPU)"}
 
 
 def run(fw, threads, args):
@@ -63,18 +65,19 @@ def summarise(rows, path_md, meta):
         by.setdefault((r["threads"], r["workload"]), {}).setdefault(r["framework"], []).append(r["median_ms"])
         if r.get("version"):
             versions[r["framework"]] = r["version"]
-    fws = [FW_NAME[f] for f in FW_ORDER]
+    present = {r["framework"] for r in rows}
+    fws = [FW_NAME[f] for f in FW_ORDER if FW_NAME[f] in present]
     lines = [f"Machine: {meta['cpu']} ({meta['os']}), {meta['rounds']} interleaved rounds, median of per-round medians (ms, lower is better).", ""]
     if versions:
         lines += ["Versions: " + ", ".join(f"{k} {v}" for k, v in sorted(versions.items())), ""]
     for T in sorted({k[0] for k in by}, reverse=True):
         lines += [f"### {T} thread{'s' if T > 1 else ''}", ""]
-        lines += ["| workload | " + " | ".join(fws) + " | speedup vs best other |", "|---|" + "---:|" * (len(fws) + 1)]
+        lines += ["| workload | " + " | ".join(fws) + " | speedup vs best other CPU |", "|---|" + "---:|" * (len(fws) + 1)]
         for (t, w), d in by.items():
             if t != T:
                 continue
             med = {f: statistics.median(v) for f, v in d.items()}
-            others = [v for f, v in med.items() if f != "vanilla-core"]
+            others = [v for f, v in med.items() if f != "vanilla-core" and f not in GPU]
             sp = (min(others) / med["vanilla-core"]) if others and "vanilla-core" in med else None
             cells = [f"{med[f]:.3f}" if f in med else "–" for f in fws]
             mark = "" if sp is None else (f"**{sp:.2f}x**" if sp >= 1 else f"{sp:.2f}x")
@@ -90,7 +93,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--min-time", type=float, default=1.0)
     ap.add_argument("--filter", default=None)
-    ap.add_argument("--frameworks", nargs="+", default=FW_ORDER, choices=FW_ORDER)
+    ap.add_argument("--frameworks", nargs="+", default=DEFAULT_FWS, choices=FW_ORDER)
     ap.add_argument("--python", default=sys.executable, help="interpreter with torch/onnxruntime/tensorflow")
     ap.add_argument("--out", default=os.path.join(HERE, "out", "results"))
     ap.add_argument("--summarise-only", action="store_true")

@@ -71,10 +71,94 @@ fn window(o: usize, k: usize, s: usize, p: usize, n: usize) -> (usize, usize) {
     (st.max(0) as usize, en.max(0) as usize)
 }
 
+/// `max` that propagates NaN like PyTorch (keeps `a` on ties).
+#[inline(always)]
+fn nan_max(a: f32, b: f32) -> f32 {
+    if b > a || b.is_nan() {
+        b
+    } else {
+        a
+    }
+}
+
+crate::multiversion! {
+    fn max_into(acc: &mut [f32], row: &[f32]) {
+        for (a, &v) in acc.iter_mut().zip(row) {
+            *a = nan_max(*a, v);
+        }
+    }
+}
+
+crate::multiversion! {
+    /// Horizontal pass: `out[ox] = max(tmp[window(ox)])` along one row.
+    fn max_pool_row(tmp: &[f32], out: &mut [f32], k: usize, s: usize, p: usize) {
+        let w = tmp.len();
+        let n = out.len();
+        // Interior outputs (window fully inside): ox*s >= p and ox*s - p + k <= w.
+        let lo = p.div_ceil(s).min(n);
+        let hi = if w + p >= k { ((w + p - k) / s + 1).clamp(lo, n) } else { lo };
+        for ox in (0..lo).chain(hi..n) {
+            let (x0, x1) = window(ox, k, s, p, w);
+            let mut m = f32::NEG_INFINITY;
+            for &v in &tmp[x0..x1] {
+                m = nan_max(m, v);
+            }
+            out[ox] = m;
+        }
+        if hi > lo {
+            let base = lo * s - p;
+            let o = &mut out[lo..hi];
+            o.fill(f32::NEG_INFINITY);
+            for j in 0..k {
+                let t = &tmp[base + j..];
+                for (i, v) in o.iter_mut().enumerate() {
+                    *v = nan_max(*v, t[i * s]);
+                }
+            }
+        }
+    }
+}
+
+/// Max pooling without argmax (inference): separable, so take the max over the window's rows
+/// first (contiguous, vectorised), then along x.
+fn max_pool_fast(x: &Tensor, p: &PoolParams, g: &PoolGeom, y: &mut Tensor) {
+    let ip = g.sp[0] * g.sp[1] * g.sp[2];
+    let op = g.o[0] * g.o[1] * g.o[2];
+    let yp = SyncPtr(y.data_mut().as_mut_ptr());
+    let xd = x.data();
+    let w = g.sp[2];
+    parallel_for(g.nc, |pl| {
+        let inp = &xd[pl * ip..(pl + 1) * ip];
+        // SAFETY: each task owns one output plane.
+        let out = unsafe { std::slice::from_raw_parts_mut(yp.get().add(pl * op), op) };
+        let mut tmp = vec![f32::NEG_INFINITY; w];
+        let mut oi = 0;
+        for oz in 0..g.o[0] {
+            let (z0, z1) = window(oz, p.kernel[0], p.stride[0], p.padding[0], g.sp[0]);
+            for oy in 0..g.o[1] {
+                let (y0, y1) = window(oy, p.kernel[1], p.stride[1], p.padding[1], g.sp[1]);
+                tmp.fill(f32::NEG_INFINITY);
+                for z in z0..z1 {
+                    for yy in y0..y1 {
+                        let r = (z * g.sp[1] + yy) * w;
+                        max_into(&mut tmp, &inp[r..r + w]);
+                    }
+                }
+                max_pool_row(&tmp, &mut out[oi..oi + g.o[2]], p.kernel[2], p.stride[2], p.padding[2]);
+                oi += g.o[2];
+            }
+        }
+    });
+}
+
 /// Max pooling. Returns the output and (if `with_indices`) the in-plane argmax of every output.
 pub fn max_pool_forward(x: &Tensor, p: &PoolParams, with_indices: bool) -> (Tensor, Option<Vec<u32>>) {
     let g = geom(x.dims(), p);
     let mut y = Tensor::empty(out_dims(x.dims(), &g));
+    if !with_indices {
+        max_pool_fast(x, p, &g, &mut y);
+        return (y, None);
+    }
     let ip = g.sp[0] * g.sp[1] * g.sp[2];
     let op = g.o[0] * g.o[1] * g.o[2];
     assert!(ip <= u32::MAX as usize);
@@ -270,6 +354,32 @@ mod tests {
         let (y, _) = max_pool_forward(&x, &PoolParams::uniform(2, 3, 2, 1), false);
         assert_eq!(y.dims(), &[1, 1, 3, 3]);
         assert_eq!(y.data(), &[6.0, 8.0, 9.0, 16.0, 18.0, 19.0, 21.0, 23.0, 24.0]);
+    }
+
+    #[test]
+    fn maxpool_fast_path_matches_reference() {
+        let mut rng = Rng::new(5);
+        let cases: [(&[usize], usize, usize, usize, usize, bool); 6] = [
+            (&[2, 3, 13, 11], 2, 3, 2, 1, false),
+            (&[1, 2, 12, 12], 2, 2, 2, 0, false),
+            (&[1, 2, 9, 10], 2, 3, 2, 1, true),
+            (&[1, 4, 33], 1, 3, 1, 1, false),
+            (&[1, 2, 5, 6, 7], 3, 3, 2, 1, false),
+            (&[1, 1, 7, 7], 2, 5, 3, 2, true),
+        ];
+        for (dims, nd, k, st, pad, ceil) in cases {
+            let mut x = Tensor::randn(dims, &mut rng);
+            x.data_mut()[3] = f32::NAN; // NaN must propagate like PyTorch
+            let mut p = PoolParams::uniform(nd, k, st, pad);
+            p.ceil_mode = ceil;
+            let (fast, _) = max_pool_forward(&x, &p, false);
+            let (slow, _) = max_pool_forward(&x, &p, true);
+            assert_eq!(fast.dims(), slow.dims());
+            for (a, b) in fast.data().iter().zip(slow.data()) {
+                assert!(a == b || (a.is_nan() && b.is_nan()), "{dims:?}: {a} vs {b}");
+            }
+            assert!(fast.data().iter().any(|v| v.is_nan()));
+        }
     }
 
     #[test]
