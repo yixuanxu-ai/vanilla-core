@@ -95,7 +95,7 @@ impl Conv {
     pub fn with(nd: usize, cin: usize, cout: usize, k: usize, stride: usize, padding: usize, dilation: usize, groups: usize, bias: bool) -> Conv {
         assert!(cin % groups == 0 && cout % groups == 0);
         let mut wd = vec![cout, cin / groups];
-        wd.extend(std::iter::repeat_n(k, nd));
+        wd.extend(std::iter::repeat(k).take(nd));
         let fan_in = (cin / groups) * k.pow(nd as u32);
         let weight = Var::param(init::default_weight(wd, fan_in));
         let bias = bias.then(|| Var::param(init::uniform([cout], 1.0 / (fan_in as f32).sqrt())));

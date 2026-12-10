@@ -93,7 +93,7 @@ pub fn erf_f32(x: f32) -> f32 {
     let ax = x.abs();
     // near zero use the Maclaurin series (better relative accuracy than 1 - erfc)
     let z = x * x;
-    let series = x * (1.128_379_2 + z * (-0.376_126_4 + z * (0.112_837_92 + z * (-0.026_866_17 + z * 0.005_223_977))));
+    let series = x * (std::f32::consts::FRAC_2_SQRT_PI + z * (-0.376_126_4 + z * (0.112_837_92 + z * (-0.026_866_17 + z * 0.005_223_977))));
     let far = (1.0 - erfc_abs(ax)).copysign(x);
     if ax < 0.5 {
         series

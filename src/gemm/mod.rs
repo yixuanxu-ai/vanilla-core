@@ -30,18 +30,28 @@ pub struct Kernel {
     pub mc: usize,
     pub nc: usize,
     pub ukr: UkrFn,
+    pub ukr_ind: UkrIndFn,
+    pub ukr_inda: UkrIndAFn,
     pub id: u8,
+}
+
+/// K-block size for a GEMM with inner dimension `k`: split `k` into equal blocks no larger
+/// than the kernel's `kc` (e.g. K = 288 runs as one block, not 256 + a wasteful 32 tail).
+#[inline]
+pub fn k_block(kern: &Kernel, k: usize) -> usize {
+    let blocks = k.div_ceil(kern.kc).max(1);
+    k.div_ceil(blocks).div_ceil(4) * 4
 }
 
 pub fn kernel() -> Kernel {
     match isa() {
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2Fma => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 144, nc: 4096, ukr: ukr_avx2_6x16, id: 1 },
+        Isa::Avx2Fma => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 144, nc: 4096, ukr: ukr_avx2_6x16, ukr_ind: ukr_avx2_6x16_ind, ukr_inda: ukr_avx2_6x16_inda, id: 1 },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 96, nc: 4096, ukr: ukr_avx_6x16, id: 2 },
+        Isa::Avx => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 96, nc: 4096, ukr: ukr_avx_6x16, ukr_ind: ukr_avx_6x16_ind, ukr_inda: ukr_avx_6x16_inda, id: 2 },
         #[cfg(target_arch = "aarch64")]
-        Isa::Neon => Kernel { mr: NEON_MR, nr: NEON_NR, kc: 512, mc: 128, nc: 4092, ukr: ukr_neon_8x12, id: 3 },
-        _ => Kernel { mr: SCALAR_MR, nr: SCALAR_NR, kc: 256, mc: 128, nc: 4096, ukr: ukr_scalar, id: 0 },
+        Isa::Neon => Kernel { mr: NEON_MR, nr: NEON_NR, kc: 512, mc: 128, nc: 4092, ukr: ukr_neon_8x12, ukr_ind: ukr_neon_8x12_ind, ukr_inda: ukr_neon_8x12_inda, id: 3 },
+        _ => Kernel { mr: SCALAR_MR, nr: SCALAR_NR, kc: 256, mc: 128, nc: 4096, ukr: ukr_scalar, ukr_ind: ukr_scalar_ind, ukr_inda: ukr_scalar_inda, id: 0 },
     }
 }
 
@@ -217,18 +227,19 @@ impl PackedA {
         let mut data = crate::memory::AlignedBuf::new_uninit(mpad * k.max(1));
         let dst = SyncPtr(data.as_mut_ptr());
         let panels = mpad / kern.mr;
-        let blocks: Vec<usize> = (0..k).step_by(kern.kc).collect();
+        let kc = k_block(&kern, k);
+        let blocks: Vec<usize> = (0..k).step_by(kc).collect();
         parallel_for(blocks.len() * panels, |t| {
             let (bi, p) = (t / panels, t % panels);
             let pc = blocks[bi];
-            let kcur = kern.kc.min(k - pc);
+            let kcur = kc.min(k - pc);
             // SAFETY: each task writes a disjoint panel.
             unsafe {
                 let d = dst.get().add(pc * mpad + p * kern.mr * kcur);
                 pack_a_panel(&a, m, p * kern.mr, pc, kcur, kern.mr, d);
             }
         });
-        PackedA { data, m, k, kid: kern.id, mr: kern.mr, kc: kern.kc }
+        PackedA { data, m, k, kid: kern.id, mr: kern.mr, kc }
     }
 
     fn block(&self, pc: usize) -> *const f32 {
@@ -243,7 +254,8 @@ impl PackedA {
 // ---------------------------------------------------------------------------
 
 /// Pack rows `i0..i0+mr` (zero padded past `m`) and columns `k0..k0+kc` of A.
-unsafe fn pack_a_panel(a: &Mat, m: usize, i0: usize, k0: usize, kc: usize, mr: usize, dst: *mut f32) {
+#[inline(always)]
+unsafe fn pack_a_panel_inner(a: &Mat, m: usize, i0: usize, k0: usize, kc: usize, mr: usize, dst: *mut f32) {
     let rows = mr.min(m.saturating_sub(i0));
     if a.cg == usize::MAX && a.cs == 1 {
         // Row-major A: read each row contiguously.
@@ -257,7 +269,7 @@ unsafe fn pack_a_panel(a: &Mat, m: usize, i0: usize, k0: usize, kc: usize, mr: u
         // Column-major A (e.g. W^T): each k gives `rows` contiguous floats.
         for k in 0..kc {
             let src = a.ptr.add((k0 + k) * a.cs + i0);
-            std::ptr::copy_nonoverlapping(src, dst.add(k * mr), rows);
+            copy_small(src, dst.add(k * mr), rows);
         }
     } else {
         for k in 0..kc {
@@ -276,8 +288,42 @@ unsafe fn pack_a_panel(a: &Mat, m: usize, i0: usize, k0: usize, kc: usize, mr: u
     }
 }
 
+/// Packing routines are compiled once per ISA (they run inside thread-pool closures,
+/// which would otherwise only get the baseline instruction set).
+macro_rules! isa_dispatch {
+    ($vis:vis unsafe fn $name:ident => $inner:ident ($($a:ident : $t:ty),*)) => {
+        $vis unsafe fn $name($($a: $t),*) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,fma")]
+                unsafe fn v2($($a: $t),*) { $inner($($a),*) }
+                #[target_feature(enable = "avx")]
+                unsafe fn v1($($a: $t),*) { $inner($($a),*) }
+                match isa() {
+                    Isa::Avx2Fma => return v2($($a),*),
+                    Isa::Avx => return v1($($a),*),
+                    _ => {}
+                }
+            }
+            $inner($($a),*)
+        }
+    };
+}
+
+isa_dispatch!(unsafe fn pack_b_panel => pack_b_panel_inner(b: &BSrc, n: usize, j0: usize, k0: usize, kc: usize, nr: usize, dst: *mut f32));
+isa_dispatch!(unsafe fn pack_a_panel => pack_a_panel_inner(a: &Mat, m: usize, i0: usize, k0: usize, kc: usize, mr: usize, dst: *mut f32));
+
+/// Copy `n` floats (small, unknown n): an inlinable loop instead of a `memcpy` call.
+#[inline(always)]
+unsafe fn copy_small(src: *const f32, dst: *mut f32, n: usize) {
+    for t in 0..n {
+        *dst.add(t) = *src.add(t);
+    }
+}
+
 /// Pack columns `j0..j0+nr_valid` (zero padded to `nr`) and rows `k0..k0+kc` of B.
-unsafe fn pack_b_panel(b: &BSrc, n: usize, j0: usize, k0: usize, kc: usize, nr: usize, dst: *mut f32) {
+#[inline(always)]
+unsafe fn pack_b_panel_inner(b: &BSrc, n: usize, j0: usize, k0: usize, kc: usize, nr: usize, dst: *mut f32) {
     let cols = nr.min(n.saturating_sub(j0));
     match b {
         BSrc::Mat(bm) => pack_b_mat(bm, j0, cols, k0, kc, nr, dst),
@@ -286,6 +332,7 @@ unsafe fn pack_b_panel(b: &BSrc, n: usize, j0: usize, k0: usize, kc: usize, nr: 
     }
 }
 
+#[inline(always)]
 unsafe fn pack_b_mat(b: &Mat, j0: usize, cols: usize, k0: usize, kc: usize, nr: usize, dst: *mut f32) {
     let one_group = b.cg == usize::MAX || (j0 % b.cg) + cols <= b.cg;
     if b.cs == 1 && one_group {
@@ -293,7 +340,7 @@ unsafe fn pack_b_mat(b: &Mat, j0: usize, cols: usize, k0: usize, kc: usize, nr: 
         for k in 0..kc {
             let src = b.ptr.add((k0 + k) * b.rs + co);
             let d = dst.add(k * nr);
-            std::ptr::copy_nonoverlapping(src, d, cols);
+            copy_small(src, d, cols);
             for j in cols..nr {
                 *d.add(j) = 0.0;
             }
@@ -330,30 +377,23 @@ struct Seg {
     ix0: isize,
 }
 
-/// Split output-pixel range `[j0, j0+cnt)` into row segments.
-#[inline]
-fn segments(g: &ConvGeom, j0: usize, cnt: usize, out: &mut Vec<Seg>) {
-    out.clear();
+/// The row segment starting at output pixel `j` (clipped to `end`).
+#[inline(always)]
+fn seg_at(g: &ConvGeom, j: usize, end: usize, base: usize) -> Seg {
     let opix = g.opix();
-    let mut j = j0;
-    let end = j0 + cnt;
-    while j < end {
-        let b = j / opix;
-        let r = j % opix;
-        let ox = r % g.ow;
-        let t = r / g.ow;
-        let oy = t % g.oh;
-        let oz = t / g.oh;
-        let len = (g.ow - ox).min(end - j);
-        out.push(Seg {
-            start: j - j0,
-            len,
-            img: b * g.batch_stride,
-            iz0: (oz * g.s[0]) as isize - g.p[0] as isize,
-            iy0: (oy * g.s[1]) as isize - g.p[1] as isize,
-            ix0: (ox * g.s[2]) as isize - g.p[2] as isize,
-        });
-        j += len;
+    let b = j / opix;
+    let r = j % opix;
+    let ox = r % g.ow;
+    let t = r / g.ow;
+    let oy = t % g.oh;
+    let oz = t / g.oh;
+    Seg {
+        start: j - base,
+        len: (g.ow - ox).min(end - j),
+        img: b * g.batch_stride,
+        iz0: (oz * g.s[0]) as isize - g.p[0] as isize,
+        iy0: (oy * g.s[1]) as isize - g.p[1] as isize,
+        ix0: (ox * g.s[2]) as isize - g.p[2] as isize,
     }
 }
 
@@ -369,17 +409,64 @@ fn valid_range(ix0: isize, s: usize, w: usize, len: usize) -> (usize, usize) {
     (lo, hi)
 }
 
-thread_local! {
-    static SEGS: std::cell::RefCell<Vec<Seg>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 unsafe fn pack_b_im2col(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize, k0: usize, kc: usize, nr: usize, dst: *mut f32) {
-    SEGS.with(|segs| {
-        let mut segs = segs.borrow_mut();
-        segments(g, j0, cols, &mut segs);
+    {
+        // A panel has at most `cols` <= MAX_NR row segments.
+        let mut segs = [Seg::default(); MAX_NR];
+        let mut nseg = 0;
+        let mut j = j0;
+        while j < j0 + cols {
+            let sg = seg_at(g, j, j0 + cols, j0);
+            j += sg.len;
+            segs[nseg] = sg;
+            nseg += 1;
+        }
+        let segs = &segs[..nseg];
         let (kd, kh, kw) = (g.k[0], g.k[1], g.k[2]);
         let plane = g.plane();
+        if g.p == [0, 0, 0] {
+            // Fast path (input was pre-padded): no bounds checks, no divisions.
+            let hw = g.h * g.w;
+            let mut x = k0 % kw;
+            let mut y = (k0 / kw) % kh;
+            let mut z = (k0 / (kw * kh)) % kd;
+            let mut c = k0 / (kw * kh * kd);
+            let sx = g.s[2];
+            for k in 0..kc {
+                let d = dst.add(k * nr);
+                let off = (c * plane + z * g.dl[0] * hw + y * g.dl[1] * g.w + x * g.dl[2]) as isize;
+                for sg in segs {
+                    let row = inp.offset(sg.img as isize + off + sg.iz0 * hw as isize + sg.iy0 * g.w as isize + sg.ix0);
+                    let dd = d.add(sg.start);
+                    if sx == 1 {
+                        copy_small(row, dd, sg.len);
+                    } else {
+                        for t in 0..sg.len {
+                            *dd.add(t) = *row.add(t * sx);
+                        }
+                    }
+                }
+                for j in cols..nr {
+                    *d.add(j) = 0.0;
+                }
+                x += 1;
+                if x == kw {
+                    x = 0;
+                    y += 1;
+                    if y == kh {
+                        y = 0;
+                        z += 1;
+                        if z == kd {
+                            z = 0;
+                            c += 1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // decompose k0 -> (c, z, y, x)
         let mut x = k0 % kw;
         let mut y = (k0 / kw) % kh;
@@ -396,7 +483,9 @@ unsafe fn pack_b_im2col(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize, k
                 let iz = sg.iz0 + dz;
                 let iy = sg.iy0 + dy;
                 if iz < 0 || iz >= g.d as isize || iy < 0 || iy >= g.h as isize {
-                    std::ptr::write_bytes(dd, 0, sg.len);
+                    for t in 0..sg.len {
+                        *dd.add(t) = 0.0;
+                    }
                     continue;
                 }
                 let ix0 = sg.ix0 + dx;
@@ -406,7 +495,7 @@ unsafe fn pack_b_im2col(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize, k
                     *dd.add(t) = 0.0;
                 }
                 if g.s[2] == 1 {
-                    std::ptr::copy_nonoverlapping(row.offset(ix0 + lo as isize), dd.add(lo), hi - lo);
+                    copy_small(row.offset(ix0 + lo as isize), dd.add(lo), hi - lo);
                 } else {
                     let s = g.s[2] as isize;
                     for t in lo..hi {
@@ -434,10 +523,11 @@ unsafe fn pack_b_im2col(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize, k
                 }
             }
         }
-    });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 unsafe fn pack_b_im2col_t(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize, k0: usize, kc: usize, nr: usize, dst: *mut f32) {
     // Rows: output pixels k0..k0+kc. Columns: kernel taps j0..j0+cols.
     let (kd, kh, kw) = (g.k[0], g.k[1], g.k[2]);
@@ -451,10 +541,27 @@ unsafe fn pack_b_im2col_t(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize,
         let c = t / (kw * kh * kd);
         tap[j] = (c * plane, (z * g.dl[0]) as isize, (y * g.dl[1]) as isize, (x * g.dl[2]) as isize);
     }
-    SEGS.with(|segs| {
-        let mut segs = segs.borrow_mut();
-        segments(g, k0, kc, &mut segs);
-        for sg in segs.iter() {
+    if g.p == [0, 0, 0] {
+        let hw = (g.h * g.w) as isize;
+        let sx = g.s[2];
+        let mut kk = k0;
+        while kk < k0 + kc {
+            let sg = seg_at(g, kk, k0 + kc, k0);
+            kk += sg.len;
+            let base = sg.img as isize + sg.iz0 * hw + sg.iy0 * g.w as isize + sg.ix0;
+            for (j, &(chan, dz, dy, dx)) in tap.iter().enumerate().take(cols) {
+                let row = inp.offset(base + chan as isize + dz * hw + dy * g.w as isize + dx);
+                let d = dst.add(sg.start * nr + j);
+                for t in 0..sg.len {
+                    *d.add(t * nr) = *row.add(t * sx);
+                }
+            }
+        }
+    } else {
+        let mut kk = k0;
+        while kk < k0 + kc {
+            let sg = seg_at(g, kk, k0 + kc, k0);
+            kk += sg.len;
             for j in 0..cols {
                 let (chan, dz, dy, dx) = tap[j];
                 let iz = sg.iz0 + dz;
@@ -481,7 +588,7 @@ unsafe fn pack_b_im2col_t(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize,
                 }
             }
         }
-    });
+    }
     if cols < nr {
         for k in 0..kc {
             for j in cols..nr {
@@ -497,6 +604,50 @@ unsafe fn pack_b_im2col_t(inp: *const f32, g: &ConvGeom, j0: usize, cols: usize,
 
 #[repr(C, align(64))]
 struct Tile([f32; MAX_MR * MAX_NR]);
+
+/// One packed B panel kept in L1 (fused pack-and-compute mode).
+const PANEL_CAP: usize = 8192;
+#[repr(C, align(64))]
+struct PanelBuf([f32; PANEL_CAP]);
+
+/// Multiply all row tiles `[i_start, i_end)` of the packed A block against one packed B panel.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn compute_panel(
+    kern: &Kernel, c: &Mat, cptr: *mut f32, a_block: *const f32, bp: *const f32, m: usize, n: usize, j0: usize,
+    i_start: usize, i_end: usize, kcur: usize, acc: bool, last: bool, epi: &Epilogue,
+) {
+    let (mr, nr) = (kern.mr, kern.nr);
+    let cols = nr.min(n - j0);
+    let contiguous_cols = c.cs == 1 && (c.cg == usize::MAX || (j0 % c.cg) + cols <= c.cg);
+    let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
+    let mut i0 = i_start;
+    while i0 < i_end {
+        let rows = mr.min(m - i0);
+        let ap = a_block.add((i0 / mr) * mr * kcur);
+        if rows == mr && cols == nr && contiguous_cols {
+            let off0 = c.off(i0, j0);
+            let cp = cptr.add(off0);
+            (kern.ukr)(kcur, ap, bp, cp, c.rs, acc);
+            if last && !epi.is_noop() {
+                epilogue_rows(cp, off0, c.rs, i0, j0, rows, cols, epi);
+            }
+        } else {
+            (kern.ukr)(kcur, ap, bp, tile.0.as_mut_ptr(), nr, false);
+            for i in 0..rows {
+                for j in 0..cols {
+                    let p = cptr.add(c.off(i0 + i, j0 + j));
+                    let v = tile.0[i * nr + j];
+                    *p = if acc { *p + v } else { v };
+                }
+            }
+            if last && !epi.is_noop() {
+                epilogue_block(c, cptr, i0, j0, rows, cols, epi);
+            }
+        }
+        i0 += mr;
+    }
+}
 
 /// Apply the epilogue to the `rows x cols` block at (i0, j0).
 #[inline(always)]
@@ -563,7 +714,53 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
         return;
     }
     let cptr = SyncPtr(c.ptr as *mut f32);
-    if k == 0 {
+    // Split-K: a small output with a long inner dimension (e.g. a conv weight gradient, which
+    // sums over every pixel) gives too little work per K-block to parallelise well. Each
+    // thread then computes a partial product over its own K range, and the partials are summed.
+    let threads = num_threads();
+    let splits = threads.min(k / 1024);
+    if splits > 1 && m * n <= 128 * 1024 && k >= 4096 && matches!(a, ASrc::Mat(_)) && !crate::parallel::in_worker() {
+        let mut ws = Workspace::new(splits * m * n);
+        let wp = SyncPtr(ws.ptr());
+        let chunk = k.div_ceil(splits).div_ceil(16) * 16;
+        let splits = k.div_ceil(chunk);
+        parallel_for(splits, |sidx| {
+            let lo = sidx * chunk;
+            let hi = (lo + chunk).min(k);
+            // SAFETY: each split owns its partial buffer; nested gemm runs on this thread.
+            let part = Mat::rowmajor(unsafe { wp.get().add(sidx * m * n) }, n);
+            gemm_range(m, n, lo, hi, a, b, part, false, Epilogue::none());
+        });
+        // Reduce partials (and apply the epilogue) in row bands.
+        parallel_for(m, |i| {
+            // SAFETY: each task owns row i of C.
+            unsafe {
+                for jj in 0..n {
+                    let mut v = *wp.get().add(i * n + jj);
+                    for sidx in 1..splits {
+                        v += *wp.get().add(sidx * m * n + i * n + jj);
+                    }
+                    let p = cptr.get().add(c.off(i, jj));
+                    *p = if accumulate { *p + v } else { v };
+                }
+                if !epi.is_noop() {
+                    epilogue_block(&c, cptr.get(), i, 0, 1, n, &epi);
+                }
+            }
+        });
+        return;
+    }
+    gemm_range(m, n, 0, k, a, b, c, accumulate, epi);
+}
+
+/// `gemm` restricted to the inner-dimension range `k_lo..k_hi` (absolute indices into A's
+/// columns and B's rows).
+#[allow(clippy::too_many_arguments)]
+fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c: Mat, accumulate: bool, epi: Epilogue) {
+    let k = k_hi;
+    let klen = k_hi - k_lo;
+    let cptr = SyncPtr(c.ptr as *mut f32);
+    if klen == 0 {
         // SAFETY: caller guarantees C is a valid m x n view.
         unsafe {
             if !accumulate {
@@ -582,14 +779,15 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
     let kern = kernel();
     let (mr, nr) = (kern.mr, kern.nr);
     if let ASrc::Packed(p) = a {
-        assert!(p.m == m && p.k == k, "packed A has the wrong shape");
-        if p.kid != kern.id || p.mr != mr || p.kc != kern.kc {
+        assert!(p.m == m && p.k == k && k_lo == 0, "packed A has the wrong shape");
+        if p.kid != kern.id || p.mr != mr || p.kc != k_block(&kern, k) {
             panic!("PackedA was packed for a different kernel");
         }
     }
     let threads = num_threads();
     let nc = kern.nc.min(n.div_ceil(nr) * nr);
-    let kc_max = kern.kc.min(k);
+    let kcb = k_block(&kern, klen);
+    let kc_max = kcb.min(klen);
     let mpad = m.div_ceil(mr) * mr;
     let a_panels = mpad / mr;
 
@@ -610,12 +808,51 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
         mc.max(mr)
     };
 
+    // Fused mode: when all of A's K-block fits in L2, each task packs one B panel into an
+    // L1 buffer and runs every row tile against it, so packed B never goes to memory.
+    if mpad * kc_max <= 64 * 1024 && kc_max * nr <= PANEL_CAP && std::env::var_os("VANILLA_NO_FUSED_PACK").is_none() {
+        let b_panels = n.div_ceil(nr);
+        let chunks = (threads * 4).min(b_panels);
+        let per = b_panels.div_ceil(chunks);
+        let chunks = b_panels.div_ceil(per);
+        for pc in (k_lo..k).step_by(kcb) {
+            let kcur = kcb.min(k - pc);
+            let acc = accumulate || pc > k_lo;
+            let last = pc + kcur >= k;
+            let a_block: SyncConstPtr<f32> = match a {
+                ASrc::Packed(p) => SyncConstPtr(p.block(pc)),
+                ASrc::Mat(am) => {
+                    let grain = if a_panels * kcur * mr < 32 * 1024 { a_panels } else { 1 };
+                    parallel_for(a_panels.div_ceil(grain), |g| {
+                        for t in g * grain..((g + 1) * grain).min(a_panels) {
+                            // SAFETY: disjoint destination panels.
+                            unsafe { pack_a_panel(&am, m, t * mr, pc, kcur, mr, apk.get().add(t * mr * kcur)) };
+                        }
+                    });
+                    SyncConstPtr(apk.get() as *const f32)
+                }
+            };
+            parallel_for(chunks, |ci| {
+                let mut buf = PanelBuf([0.0; PANEL_CAP]);
+                for q in ci * per..((ci + 1) * per).min(b_panels) {
+                    let j0 = q * nr;
+                    // SAFETY: each task owns the C columns of its panels; buffers are local.
+                    unsafe {
+                        pack_b_panel(&b, n, j0, pc, kcur, nr, buf.0.as_mut_ptr());
+                        compute_panel(&kern, &c, cptr.get(), a_block.get(), buf.0.as_ptr(), m, n, j0, 0, m, kcur, acc, last, &epi);
+                    }
+                }
+            });
+        }
+        return;
+    }
+
     for jc in (0..n).step_by(nc) {
         let ncur = nc.min(n - jc);
         let b_panels = ncur.div_ceil(nr);
-        for pc in (0..k).step_by(kern.kc) {
-            let kcur = kern.kc.min(k - pc);
-            let acc = accumulate || pc > 0;
+        for pc in (k_lo..k).step_by(kcb) {
+            let kcur = kcb.min(k - pc);
+            let acc = accumulate || pc > k_lo;
             let last = pc + kcur >= k;
 
             // ---- pack A and B (in parallel) ----
@@ -658,27 +895,109 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
                 let i_end = (i_start + mc).min(m);
                 let q_start = nchunk * panels_per_chunk;
                 let q_end = (q_start + panels_per_chunk).min(b_panels);
-                let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
                 for q in q_start..q_end {
                     let j0 = jc + q * nr;
-                    let cols = nr.min(n - j0);
                     let bp = unsafe { bpk.get().add(q * nr * kcur) } as *const f32;
-                    let contiguous_cols = c.cs == 1 && (c.cg == usize::MAX || (j0 % c.cg) + cols <= c.cg);
-                    let mut i0 = i_start;
-                    while i0 < i_end {
-                        let rows = mr.min(m - i0);
-                        let ap = unsafe { a_block.get().add((i0 / mr) * mr * kcur) };
-                        // SAFETY: tiles are disjoint across tasks; panels are valid.
-                        unsafe {
-                            if rows == mr && cols == nr && contiguous_cols {
+                    // SAFETY: tiles are disjoint across tasks; panels are valid.
+                    unsafe { compute_panel(&kern, &c, cptr.get(), a_block.get(), bp, m, n, j0, i_start, i_end, kcur, acc, last, &epi) };
+                }
+            });
+        }
+    }
+}
+
+/// Fraction of computed columns that are useful when output rows of width `ow` are
+/// covered by `nr`-wide tiles (direct convolution wastes the rest).
+pub fn direct_conv_efficiency(ow: usize) -> f64 {
+    let nr = kernel().nr;
+    ow as f64 / (ow.div_ceil(nr) * nr) as f64
+}
+
+/// Direct convolution: `C[m, pixels] = A[m, cin*kvol] * im2col(inp)` without packing B.
+///
+/// Requirements: `g` describes an input with no padding (pre-padded) and x-stride 1, and the
+/// buffer behind `inp` is readable for `kernel().nr` floats past its end: tiles that overhang
+/// an output row read (and then discard) a few neighbouring floats.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_direct(m: usize, a: ASrc, inp: *const f32, g: &ConvGeom, cin: usize, nimg: usize, c: Mat, epi: Epilogue) {
+    assert!(g.p == [0, 0, 0] && g.s[2] == 1, "conv_direct needs pre-padded input and x-stride 1");
+    let kern = kernel();
+    let (mr, nr) = (kern.mr, kern.nr);
+    let kvol = g.kvol();
+    let k = cin * kvol;
+    let (hw, w) = ((g.h * g.w) as isize, g.w as isize);
+    let plane = g.plane() as isize;
+    let mut offs = Vec::with_capacity(k);
+    for ci in 0..cin as isize {
+        for z in 0..g.k[0] {
+            for y in 0..g.k[1] {
+                for x in 0..g.k[2] {
+                    offs.push(ci * plane + (z * g.dl[0]) as isize * hw + (y * g.dl[1]) as isize * w + (x * g.dl[2]) as isize);
+                }
+            }
+        }
+    }
+    let owned;
+    let pa: &PackedA = match a {
+        ASrc::Packed(p) => {
+            assert!(p.m == m && p.k == k && p.kid == kern.id, "packed A does not match");
+            p
+        }
+        ASrc::Mat(am) => {
+            owned = PackedA::pack(m, k, am);
+            &owned
+        }
+    };
+    let kcb = pa.kc;
+    let (od, oh, ow) = (g.od, g.oh, g.ow);
+    let opix = od * oh * ow;
+    let rows_total = nimg * od * oh;
+    let tiles = ow.div_ceil(nr);
+    // Task = a run of output rows. Aim for a few tasks per thread, but keep each task big
+    // enough (>= ~64 kFLOP) that claiming it is negligible.
+    let row_flops = 2 * m * ow * k;
+    let threads = num_threads();
+    let per = rows_total.div_ceil(threads * 4).max((65536 / row_flops.max(1)).max(1)).min(rows_total.max(1));
+    let ntasks = rows_total.div_ceil(per);
+    let cptr = SyncPtr(c.ptr as *mut f32);
+    let inp = SyncConstPtr(inp);
+    let offs = SyncConstPtr(offs.as_ptr());
+    let (s0, s1) = (g.s[0], g.s[1]);
+    parallel_for(ntasks, |t| {
+        let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
+        for r in t * per..((t + 1) * per).min(rows_total) {
+            let b = r / (od * oh);
+            let rr = r % (od * oh);
+            let (oz, oy) = (rr / oh, rr % oh);
+            let in_base = b * g.batch_stride + oz * s0 * hw as usize + oy * s1 * g.w;
+            let j_row = b * opix + rr * ow;
+            for pc in (0..k).step_by(kcb) {
+                let kcur = kcb.min(k - pc);
+                let acc = pc > 0;
+                let last = pc + kcur >= k;
+                let ablk = pa.block(pc);
+                let mut i0 = 0;
+                while i0 < m {
+                    let rows = mr.min(m - i0);
+                    // SAFETY: A panel in bounds; B reads stay inside the input (+ nr slack);
+                    // each task writes only its own output rows.
+                    unsafe {
+                        let ap = ablk.add((i0 / mr) * mr * kcur);
+                        for tx in 0..tiles {
+                            let ox = tx * nr;
+                            let cols = nr.min(ow - ox);
+                            let bb = inp.get().add(in_base + ox);
+                            let j0 = j_row + ox;
+                            let op_ = offs.get().add(pc);
+                            if rows == mr && cols == nr && c.cs == 1 {
                                 let off0 = c.off(i0, j0);
                                 let cp = cptr.get().add(off0);
-                                (kern.ukr)(kcur, ap, bp, cp, c.rs, acc);
+                                (kern.ukr_ind)(kcur, ap, bb, op_, cp, c.rs, acc);
                                 if last && !epi.is_noop() {
                                     epilogue_rows(cp, off0, c.rs, i0, j0, rows, cols, &epi);
                                 }
                             } else {
-                                (kern.ukr)(kcur, ap, bp, tile.0.as_mut_ptr(), nr, false);
+                                (kern.ukr_ind)(kcur, ap, bb, op_, tile.0.as_mut_ptr(), nr, false);
                                 for i in 0..rows {
                                     for j in 0..cols {
                                         let p = cptr.get().add(c.off(i0 + i, j0 + j));
@@ -691,12 +1010,136 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
                                 }
                             }
                         }
+                    }
+                    i0 += mr;
+                }
+            }
+        }
+    });
+}
+
+/// Convolution weight gradient without im2col:
+/// `dW[co, tap] = sum_pixels dy[co, pixel] * x[tap at pixel]` for one group.
+///
+/// Computes `dW^T = im2col(x) * dy^T` with A read directly from the (pre-padded, `g.p == 0`)
+/// input and only `dy^T` packed. Pixels are split across threads (each with a private
+/// partial result, summed at the end), so it suits outputs of modest size.
+/// `dy` is a `cout x pixels` view, `dw` row-major `cout x (cin*kvol)`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_weight_grad_direct(cout: usize, dy: Mat, inp: *const f32, g: &ConvGeom, cin: usize, nimg: usize, dw: *mut f32) {
+    assert!(g.p == [0, 0, 0], "conv_weight_grad_direct needs pre-padded input");
+    let kern = kernel();
+    let (mr, nr) = (kern.mr, kern.nr);
+    let kvol = g.kvol();
+    let taps = cin * kvol;
+    let (hw, w) = ((g.h * g.w) as isize, g.w as isize);
+    let plane = g.plane() as isize;
+    let mut toffs = Vec::with_capacity(taps.div_ceil(mr) * mr);
+    for ci in 0..cin as isize {
+        for z in 0..g.k[0] {
+            for y in 0..g.k[1] {
+                for x in 0..g.k[2] {
+                    toffs.push(ci * plane + (z * g.dl[0]) as isize * hw + (y * g.dl[1]) as isize * w + (x * g.dl[2]) as isize);
+                }
+            }
+        }
+    }
+    let last_off = *toffs.last().unwrap();
+    toffs.resize(taps.div_ceil(mr) * mr, last_off); // tail rows read valid data, then are dropped
+    let cpad = cout.div_ceil(nr) * nr;
+    let (od, oh, ow) = (g.od, g.oh, g.ow);
+    let opix = od * oh * ow;
+    let rows_total = nimg * od * oh;
+    let threads = num_threads();
+    let splits = threads.min(rows_total).max(1);
+    let per = rows_total.div_ceil(splits);
+    let splits = rows_total.div_ceil(per);
+    let part_len = taps * cpad;
+    let mut ws = Workspace::new(splits * part_len);
+    let wp = SyncPtr(ws.ptr());
+    let blk_rows = (256 / ow).max(1);
+    let (s0, s1, s2) = (g.s[0], g.s[1], g.s[2]);
+    let inp = SyncConstPtr(inp);
+    let toffs = SyncConstPtr(toffs.as_ptr());
+    parallel_for(splits, |sidx| {
+        // SAFETY: each split owns its partial buffer; all reads are inside the padded input.
+        unsafe {
+            let part = wp.get().add(sidx * part_len);
+            std::ptr::write_bytes(part, 0, part_len);
+            let mut bbuf = crate::memory::AlignedBuf::new_uninit(blk_rows * ow * cpad);
+            let bpk = bbuf.as_mut_ptr();
+            let mut row_offs = vec![0isize; blk_rows];
+            let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
+            let r_end = ((sidx + 1) * per).min(rows_total);
+            let mut r0 = sidx * per;
+            while r0 < r_end {
+                let nrows = blk_rows.min(r_end - r0);
+                let npx = nrows * ow;
+                // Pack dy^T for these pixels: panel q holds b[p*nr + j] = dy[q*nr + j, pixel p].
+                for (ri, r) in (r0..r0 + nrows).enumerate() {
+                    let b = r / (od * oh);
+                    let rr = r % (od * oh);
+                    let (oz, oy) = (rr / oh, rr % oh);
+                    row_offs[ri] = (b * g.batch_stride + oz * s0 * hw as usize + oy * s1 * g.w) as isize;
+                    let j_row = b * opix + rr * ow;
+                    for co in 0..cpad {
+                        let (q, jj) = (co / nr, co % nr);
+                        let dst = bpk.add(q * npx * nr + ri * ow * nr + jj);
+                        if co < cout {
+                            let src = (dy.ptr).add(dy.off(co, j_row));
+                            if dy.cs == 1 {
+                                for ox in 0..ow {
+                                    *dst.add(ox * nr) = *src.add(ox);
+                                }
+                            } else {
+                                for ox in 0..ow {
+                                    *dst.add(ox * nr) = *(dy.ptr).add(dy.off(co, j_row + ox));
+                                }
+                            }
+                        } else {
+                            for ox in 0..ow {
+                                *dst.add(ox * nr) = 0.0;
+                            }
+                        }
+                    }
+                }
+                for q in 0..cpad / nr {
+                    let bp = bpk.add(q * npx * nr) as *const f32;
+                    let mut i0 = 0;
+                    while i0 < taps {
+                        let rows = mr.min(taps - i0);
+                        let ao = toffs.get().add(i0);
+                        let cp = part.add(i0 * cpad + q * nr);
+                        if rows == mr {
+                            (kern.ukr_inda)(nrows, ow, inp.get(), row_offs.as_ptr(), ao, s2, bp, cp, cpad, true);
+                        } else {
+                            (kern.ukr_inda)(nrows, ow, inp.get(), row_offs.as_ptr(), ao, s2, bp, tile.0.as_mut_ptr(), nr, false);
+                            for i in 0..rows {
+                                for j in 0..nr {
+                                    *cp.add(i * cpad + j) += tile.0[i * nr + j];
+                                }
+                            }
+                        }
                         i0 += mr;
                     }
                 }
-            });
+                r0 += nrows;
+            }
         }
-    }
+    });
+    let dwp = SyncPtr(dw);
+    parallel_for(cout, |co| {
+        // SAFETY: each task owns row `co` of dW.
+        unsafe {
+            for t in 0..taps {
+                let mut v = *wp.get().add(t * cpad + co);
+                for sidx in 1..splits {
+                    v += *wp.get().add(sidx * part_len + t * cpad + co);
+                }
+                *dwp.get().add(co * taps + t) = v;
+            }
+        }
+    });
 }
 
 /// Convenience: row-major `C[m,n] = A[m,k] * B[k,n]` with optional transposes.
@@ -732,7 +1175,7 @@ mod tests {
     #[test]
     fn sgemm_matches_naive() {
         let mut rng = Rng::new(1);
-        for &(m, n, k) in &[(1, 1, 1), (7, 5, 3), (6, 16, 256), (13, 37, 300), (64, 100, 513), (150, 33, 70), (5, 4100, 9)] {
+        for &(m, n, k) in &[(1, 1, 1), (7, 5, 3), (6, 16, 256), (13, 37, 300), (64, 100, 513), (150, 33, 70), (5, 4100, 9), (19, 21, 5000), (7, 40, 9001)] {
             for ta in [false, true] {
                 for tb in [false, true] {
                     let a: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();

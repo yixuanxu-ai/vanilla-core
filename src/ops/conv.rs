@@ -151,6 +151,64 @@ impl PackedConvWeights {
     }
 }
 
+/// Copy `x` into a zero-padded buffer so im2col packing never needs bounds checks.
+/// Returns the padded tensor and the geometry for reading it with zero padding.
+/// `None` when the conv has no padding.
+fn padded_input(x: &Tensor, cs: &ConvShape) -> Option<(Tensor, ConvGeom)> {
+    if cs.g.p == [0, 0, 0] {
+        return None;
+    }
+    Some(padded_copy(x, cs, 0))
+}
+
+/// Zero-padded copy of `x` followed by `slack` extra zero floats.
+fn padded_copy(x: &Tensor, cs: &ConvShape, slack: usize) -> (Tensor, ConvGeom) {
+    let g = cs.g;
+    let (dp, hp, wp) = (g.d + 2 * g.p[0], g.h + 2 * g.p[1], g.w + 2 * g.p[2]);
+    let pplane = dp * hp * wp;
+    let mut out = Tensor::empty([cs.n * cs.cin * pplane + slack]);
+    let op = SyncPtr(out.data_mut().as_mut_ptr());
+    let xd = x.data();
+    let ip = cs.in_plane();
+    parallel_for(cs.n * cs.cin, |t| {
+        // SAFETY: each task owns one padded plane.
+        let dst = unsafe { std::slice::from_raw_parts_mut(op.get().add(t * pplane), pplane) };
+        let src = &xd[t * ip..(t + 1) * ip];
+        dst.fill(0.0);
+        for z in 0..g.d {
+            for y in 0..g.h {
+                let d0 = ((z + g.p[0]) * hp + y + g.p[1]) * wp + g.p[2];
+                let s0 = (z * g.h + y) * g.w;
+                dst[d0..d0 + g.w].copy_from_slice(&src[s0..s0 + g.w]);
+            }
+        }
+    });
+    let mut pg = g;
+    pg.d = dp;
+    pg.h = hp;
+    pg.w = wp;
+    pg.p = [0, 0, 0];
+    pg.batch_stride = cs.cin * pplane;
+    if slack > 0 {
+        out.data_mut()[cs.n * cs.cin * pplane..].fill(0.0);
+    }
+    (out, pg)
+}
+
+/// Whether to run this conv as a direct (packing-free) convolution.
+fn use_direct(cs: &ConvShape) -> bool {
+    if cs.is_pointwise() || cs.g.s[2] != 1 {
+        return false;
+    }
+    match std::env::var("VANILLA_CONV_ALGO").as_deref() {
+        Ok("direct") => true,
+        Ok("im2col") => false,
+        // Measured on Zen 2: direct wins for small M (packing dominates im2col there) and loses
+        // from M = 128 on, where the packed panel's reuse across row tiles pays for itself.
+        _ => cs.cout_g <= 64 && crate::gemm::direct_conv_efficiency(cs.g.ow) >= 0.85,
+    }
+}
+
 /// Full-featured forward: `act(conv(x, w) + bias + residual)`.
 ///
 /// `packed` may hold pre-packed weights (must correspond to `w`).
@@ -171,12 +229,34 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
     let op = cs.out_plane();
     let k = cs.cin_g * cs.g.kvol();
     let yp = y.data_mut().as_mut_ptr();
+    if use_direct(&cs) {
+        let (xp, pg) = padded_copy(x, &cs, crate::gemm::kernels::MAX_NR);
+        let sip = pg.d * pg.h * pg.w;
+        for gi in 0..cs.groups {
+            let c = Mat::grouped(unsafe { yp.add(gi * cs.cout_g * op) }, op, op, cs.cout * op);
+            let bias_slice = bias.map(|b| &b.data()[gi * cs.cout_g..(gi + 1) * cs.cout_g]);
+            let res = residual.map(|r| SyncConstPtr(unsafe { r.as_ptr().add(gi * cs.cout_g * op) }));
+            let epi = Epilogue { bias: bias_slice, bias_per_row: true, residual: res, act };
+            let a = match packed {
+                Some(pw) => ASrc::Packed(&pw.packs[gi]),
+                None => ASrc::Mat(Mat::rowmajor(unsafe { w.as_ptr().add(gi * cs.cout_g * k) }, k)),
+            };
+            crate::gemm::conv_direct(cs.cout_g, a, unsafe { xp.as_ptr().add(gi * cs.cin_g * sip) }, &pg, cs.cin_g, cs.n, c, epi);
+        }
+        return y;
+    }
+    let padded = if cs.is_pointwise() { None } else { padded_input(x, &cs) };
+    let (src, sg) = match &padded {
+        Some((t, g)) => (t.as_ptr(), *g),
+        None => (x.as_ptr(), cs.g),
+    };
+    let sip = sg.d * sg.h * sg.w;
     for gi in 0..cs.groups {
-        let xg = unsafe { x.as_ptr().add(gi * cs.cin_g * ip) };
         let bsrc = if cs.is_pointwise() {
+            let xg = unsafe { x.as_ptr().add(gi * cs.cin_g * ip) };
             BSrc::Mat(Mat::grouped(xg, ip, ip, cs.cin * ip))
         } else {
-            BSrc::Im2col { ptr: xg, g: cs.g }
+            BSrc::Im2col { ptr: unsafe { src.add(gi * cs.cin_g * sip) }, g: sg }
         };
         let c = Mat::grouped(unsafe { yp.add(gi * cs.cout_g * op) }, op, op, cs.cout * op);
         let bias_slice = bias.map(|b| &b.data()[gi * cs.cout_g..(gi + 1) * cs.cout_g]);
@@ -419,7 +499,6 @@ pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_d
         let (dx, dw) = depthwise_backward(x, w, dy, &cs, need_dx, need_dw);
         return ConvGrads { dx, dw, db };
     }
-    let ip = cs.in_plane();
     let op = cs.out_plane();
     let k = cs.cin_g * cs.g.kvol();
 
@@ -427,9 +506,26 @@ pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_d
     let dw = need_dw.then(|| {
         let mut dw = Tensor::empty(w.dims());
         let dwp = dw.data_mut().as_mut_ptr();
+        let padded = padded_input(x, &cs);
+        let (src, sg) = match &padded {
+            Some((t, g)) => (t.as_ptr(), *g),
+            None => (x.as_ptr(), cs.g),
+        };
+        let sip = sg.d * sg.h * sg.w;
+        let direct = match std::env::var("VANILLA_DW_ALGO").as_deref() {
+            Ok("direct") => true,
+            Ok("gemm") => false,
+            // Small outputs: per-thread partials are cheap and im2col packing would dominate.
+            _ => k * cs.cout_g <= 128 * 1024,
+        };
         for gi in 0..cs.groups {
             let a = Mat::grouped(unsafe { dy.as_ptr().add(gi * cs.cout_g * op) }, op, op, cs.cout * op);
-            let b = BSrc::Im2colT { ptr: unsafe { x.as_ptr().add(gi * cs.cin_g * ip) }, g: cs.g };
+            if direct {
+                let xg = unsafe { src.add(gi * cs.cin_g * sip) };
+                crate::gemm::conv_weight_grad_direct(cs.cout_g, a, xg, &sg, cs.cin_g, cs.n, unsafe { dwp.add(gi * cs.cout_g * k) });
+                continue;
+            }
+            let b = BSrc::Im2colT { ptr: unsafe { src.add(gi * cs.cin_g * sip) }, g: sg };
             let c = Mat::rowmajor(unsafe { dwp.add(gi * cs.cout_g * k) }, k);
             gemm(cs.cout_g, k, cs.n * op, ASrc::Mat(a), b, c, false, Epilogue::none());
         }

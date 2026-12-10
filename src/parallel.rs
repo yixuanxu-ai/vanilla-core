@@ -63,6 +63,12 @@ thread_local! {
     static IN_PARALLEL: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether the current thread is executing inside a parallel region (where nested
+/// parallel calls run serially).
+pub fn in_worker() -> bool {
+    IN_PARALLEL.with(|c| c.get())
+}
+
 impl ThreadPool {
     pub fn new(n_threads: usize) -> ThreadPool {
         let n_threads = n_threads.max(1);

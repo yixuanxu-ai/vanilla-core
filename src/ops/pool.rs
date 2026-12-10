@@ -227,7 +227,7 @@ pub fn global_avg_pool(x: &Tensor) -> Tensor {
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let mut d = vec![n, c];
-    d.extend(std::iter::repeat_n(1, x.ndim() - 2));
+    d.extend(std::iter::repeat(1).take(x.ndim() - 2));
     let mut y = Tensor::empty(d);
     let yp = SyncPtr(y.data_mut().as_mut_ptr());
     let xd = x.data();
