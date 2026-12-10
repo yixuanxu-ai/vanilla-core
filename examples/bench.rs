@@ -10,10 +10,10 @@
 use std::time::Instant;
 use vanilla_core::autograd::functions as F;
 use vanilla_core::nn::{self, Module};
-use vanilla_core::ops::{self, conv::ConvParams, conv::PackedConvWeights, pool::PoolParams};
-use vanilla_core::optim::{Optimizer, Sgd};
-use vanilla_core::rng::Rng;
-use vanilla_core::{parallel, Tensor, Var};
+use vanilla_core::kernels::{self, conv::ConvParams, conv::PackedConvWeights, pool::PoolParams};
+use vanilla_core::nn::optim::{Optimizer, Sgd};
+use vanilla_core::tensor::rng::Rng;
+use vanilla_core::{runtime::parallel, Tensor, Var};
 
 fn dims(s: &str) -> Vec<usize> {
     s.split(',').map(|x| x.parse().unwrap()).collect()
@@ -54,9 +54,9 @@ fn main() {
     let min_time: f64 = arg("--min-time").map(|s| s.parse().unwrap()).unwrap_or(1.0);
     let filter = arg("--filter");
     parallel::set_num_threads(threads);
-    let isa = format!("{:?}", vanilla_core::simd::isa());
+    let isa = format!("{:?}", vanilla_core::runtime::simd::isa());
     let mut rng = Rng::new(42);
-    vanilla_core::rng::manual_seed(42);
+    vanilla_core::tensor::rng::manual_seed(42);
 
     for line in std::fs::read_to_string(&path).expect("workloads file").lines() {
         let line = line.trim();
@@ -81,7 +81,7 @@ fn main() {
                 let a = Tensor::randn([m, k], &mut rng);
                 let b = Tensor::randn([k, nn_], &mut rng);
                 let mut c = vec![0.0f32; m * nn_];
-                time(min_time, || vanilla_core::gemm::sgemm(false, false, m, nn_, k, a.data(), b.data(), &mut c, false))
+                time(min_time, || vanilla_core::kernels::gemm::sgemm(false, false, m, nn_, k, a.data(), b.data(), &mut c, false))
             }
             "conv" | "convtr" => {
                 let (xd, wd) = (dims(f[2]), dims(f[3]));
@@ -94,13 +94,13 @@ fn main() {
                     // inference: weights are constants, so pack them once (as ORT/TF graphs do)
                     let pw = PackedConvWeights::new(&w, g);
                     time(min_time, || {
-                        std::hint::black_box(ops::conv::conv_forward_fused(&x, &w, Some(&b), None, &prm, vanilla_core::gemm::Act::None, Some(&pw)));
+                        std::hint::black_box(kernels::conv::conv_forward_fused(&x, &w, Some(&b), None, &prm, vanilla_core::kernels::gemm::Act::None, Some(&pw)));
                     })
                 } else {
                     let xv = Var::param(x.clone());
                     let wv = Var::param(w.clone());
                     let bv = Var::param(b.clone());
-                    let y0 = ops::conv::conv_forward(&x, &w, Some(&b), &prm);
+                    let y0 = kernels::conv::conv_forward(&x, &w, Some(&b), &prm);
                     let dy = Tensor::randn(y0.dims().to_vec(), &mut rng);
                     time(min_time, || {
                         let y = F::conv(&xv, &wv, Some(&bv), prm);
@@ -116,7 +116,7 @@ fn main() {
                 let p = PoolParams::uniform(xd.len() - 2, f[3].parse().unwrap(), f[4].parse().unwrap(), f[5].parse().unwrap());
                 let x = Tensor::randn(xd, &mut rng);
                 time(min_time, || {
-                    std::hint::black_box(ops::pool::max_pool_forward(&x, &p, false));
+                    std::hint::black_box(kernels::pool::max_pool_forward(&x, &p, false));
                 })
             }
             "infer" => {

@@ -2,9 +2,9 @@
 
 use super::{init, join, Module};
 use crate::autograd::{functions as F, Var};
-use crate::gemm::Act;
-use crate::ops::blocked::{self, BlockedConv, Feat};
-use crate::ops::{self, activation::Activation, conv::ConvParams, conv::PackedConvWeights, pool::PoolParams};
+use crate::kernels::gemm::Act;
+use crate::kernels::blocked::{self, BlockedConv, Feat};
+use crate::kernels::{self, activation::Activation, conv::ConvParams, conv::PackedConvWeights, pool::PoolParams};
 use crate::tensor::Tensor;
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +85,7 @@ impl FusedConv {
     }
 
     pub fn run(&self, x: &Tensor, residual: Option<&Tensor>) -> Tensor {
-        ops::conv::conv_forward_fused(x, &self.weight, Some(&self.bias), residual, &self.params, self.act, self.packed.as_ref())
+        kernels::conv::conv_forward_fused(x, &self.weight, Some(&self.bias), residual, &self.params, self.act, self.packed.as_ref())
     }
 }
 
@@ -155,7 +155,7 @@ impl Module for Conv {
         let cached = self.cache.lock().unwrap().clone();
         match cached {
             Some(fc) => fc.run(x, None),
-            None => ops::conv::conv_forward(x, &self.weight.value(), self.bias.as_ref().map(|b| b.value()).as_ref(), &self.params),
+            None => kernels::conv::conv_forward(x, &self.weight.value(), self.bias.as_ref().map(|b| b.value()).as_ref(), &self.params),
         }
     }
     fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
@@ -197,7 +197,7 @@ impl Module for Linear {
         F::linear(x, &self.weight, self.bias.as_ref())
     }
     fn infer(&self, x: &Tensor) -> Tensor {
-        ops::linalg::linear(x, &self.weight.value(), self.bias.as_ref().map(|b| b.value()).as_ref(), Act::None)
+        kernels::linalg::linear(x, &self.weight.value(), self.bias.as_ref().map(|b| b.value()).as_ref(), Act::None)
     }
     fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
         f(&join(prefix, "weight"), &self.weight);
@@ -272,7 +272,7 @@ impl Module for BatchNorm {
         }
         let g = self.weight.as_ref().map(|v| v.value());
         let b = self.bias.as_ref().map(|v| v.value());
-        ops::norm::batch_norm_eval(x, g.as_ref(), b.as_ref(), &self.running_mean.lock().unwrap(), &self.running_var.lock().unwrap(), self.eps, self.fused_relu)
+        kernels::norm::batch_norm_eval(x, g.as_ref(), b.as_ref(), &self.running_mean.lock().unwrap(), &self.running_var.lock().unwrap(), self.eps, self.fused_relu)
     }
     fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
         if let Some(w) = &self.weight {
@@ -362,7 +362,7 @@ impl Module for Act_ {
         F::activation(x, self.0)
     }
     fn infer(&self, x: &Tensor) -> Tensor {
-        ops::activation::activation(x, self.0)
+        kernels::activation::activation(x, self.0)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -391,7 +391,7 @@ impl Module for MaxPool {
         F::max_pool(x, self.0)
     }
     fn infer(&self, x: &Tensor) -> Tensor {
-        ops::pool::max_pool_forward(x, &self.0, false).0
+        kernels::pool::max_pool_forward(x, &self.0, false).0
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -405,7 +405,7 @@ impl Module for AvgPool {
         F::avg_pool(x, self.0)
     }
     fn infer(&self, x: &Tensor) -> Tensor {
-        ops::pool::avg_pool_forward(x, &self.0)
+        kernels::pool::avg_pool_forward(x, &self.0)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -420,7 +420,7 @@ impl Module for GlobalAvgPool {
         F::global_avg_pool(x)
     }
     fn infer(&self, x: &Tensor) -> Tensor {
-        ops::pool::global_avg_pool(x)
+        kernels::pool::global_avg_pool(x)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -486,7 +486,7 @@ impl Module for Identity {
 // ---------------------------------------------------------------------------
 
 enum Step {
-    Fused(FusedConv),
+    Fused(Box<FusedConv>),
     Layer(usize),
 }
 
@@ -577,7 +577,7 @@ impl Module for Sequential {
                     act = a;
                     j += 1;
                 }
-                steps.push(Step::Fused(FusedConv::new(conv, bn, act)));
+                steps.push(Step::Fused(Box::new(FusedConv::new(conv, bn, act))));
                 i = j;
                 continue;
             }

@@ -1,7 +1,7 @@
 //! Pooling (1-d/2-d/3-d max & average, global average), forward and backward.
 //! Semantics match PyTorch (`-inf` padding for max, `ceil_mode`, `count_include_pad`).
 
-use crate::parallel::{parallel_for, SyncPtr};
+use crate::runtime::parallel::{parallel_for, SyncPtr};
 use crate::tensor::Tensor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,7 +317,7 @@ pub fn global_avg_pool(x: &Tensor) -> Tensor {
     let xd = x.data();
     let inv = 1.0 / plane as f64;
     parallel_for(n * c, |i| unsafe {
-        *yp.get().add(i) = (crate::ops::reduce::sum_f64(&xd[i * plane..(i + 1) * plane]) * inv) as f32;
+        *yp.get().add(i) = (crate::kernels::reduce::sum_f64(&xd[i * plane..(i + 1) * plane]) * inv) as f32;
     });
     y
 }
@@ -339,7 +339,7 @@ pub fn global_avg_pool_backward(x_dims: &[usize], dy: &Tensor) -> Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     #[test]
     fn maxpool_2d_basic() {

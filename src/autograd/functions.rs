@@ -1,16 +1,16 @@
 //! Differentiable operations on [`Var`]s.
 
 use super::{FnBackward, Var};
-use crate::gemm::Act;
-use crate::ops::{self, activation::Activation, conv::ConvParams, pool::PoolParams};
-use crate::shape::Shape;
+use crate::kernels::gemm::Act;
+use crate::kernels::{self, activation::Activation, conv::ConvParams, pool::PoolParams};
+use crate::tensor::shape::Shape;
 use crate::tensor::Tensor;
 
 fn reduce_to(g: &Tensor, s: &Shape) -> Tensor {
     if g.dims() == s.dims() {
         g.clone()
     } else {
-        ops::reduce::sum_to_shape(g, s)
+        kernels::reduce::sum_to_shape(g, s)
     }
 }
 
@@ -21,33 +21,33 @@ fn reduce_to(g: &Tensor, s: &Shape) -> Tensor {
 pub fn add(a: &Var, b: &Var) -> Var {
     let (av, bv) = (a.value(), b.value());
     let (sa, sb) = (av.shape(), bv.shape());
-    let out = ops::add(&av, &bv);
+    let out = kernels::add(&av, &bv);
     Var::from_op(out, vec![a.clone(), b.clone()], FnBackward("add", move |g: &Tensor, n: &[bool]| vec![n[0].then(|| reduce_to(g, &sa)), n[1].then(|| reduce_to(g, &sb))]))
 }
 
 pub fn sub(a: &Var, b: &Var) -> Var {
     let (av, bv) = (a.value(), b.value());
     let (sa, sb) = (av.shape(), bv.shape());
-    let out = ops::sub(&av, &bv);
+    let out = kernels::sub(&av, &bv);
     Var::from_op(out, vec![a.clone(), b.clone()], FnBackward("sub", move |g: &Tensor, n: &[bool]| {
-        vec![n[0].then(|| reduce_to(g, &sa)), n[1].then(|| ops::elementwise::scale(&reduce_to(g, &sb), -1.0))]
+        vec![n[0].then(|| reduce_to(g, &sa)), n[1].then(|| kernels::elementwise::scale(&reduce_to(g, &sb), -1.0))]
     }))
 }
 
 pub fn mul(a: &Var, b: &Var) -> Var {
     let (av, bv) = (a.value(), b.value());
-    let out = ops::mul(&av, &bv);
+    let out = kernels::mul(&av, &bv);
     let rg = Var::any_requires_grad(&[a, b]);
     let saved = rg.then(|| (av, bv));
     Var::from_op(out, vec![a.clone(), b.clone()], FnBackward("mul", move |g: &Tensor, n: &[bool]| {
         let (av, bv) = saved.as_ref().unwrap();
-        vec![n[0].then(|| reduce_to(&ops::mul(g, bv), &av.shape())), n[1].then(|| reduce_to(&ops::mul(g, av), &bv.shape()))]
+        vec![n[0].then(|| reduce_to(&kernels::mul(g, bv), &av.shape())), n[1].then(|| reduce_to(&kernels::mul(g, av), &bv.shape()))]
     }))
 }
 
 pub fn scale(a: &Var, s: f32) -> Var {
-    let out = ops::elementwise::scale(&a.value(), s);
-    Var::from_op(out, vec![a.clone()], FnBackward("scale", move |g: &Tensor, _n: &[bool]| vec![Some(ops::elementwise::scale(g, s))]))
+    let out = kernels::elementwise::scale(&a.value(), s);
+    Var::from_op(out, vec![a.clone()], FnBackward("scale", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::elementwise::scale(g, s))]))
 }
 
 // ---------------------------------------------------------------------------
@@ -57,19 +57,19 @@ pub fn scale(a: &Var, s: f32) -> Var {
 /// `a @ b` (2-d, or batched `a` with shared 2-d `b`).
 pub fn matmul(a: &Var, b: &Var) -> Var {
     let (av, bv) = (a.value(), b.value());
-    let out = ops::linalg::matmul(&av, &bv);
+    let out = kernels::linalg::matmul(&av, &bv);
     Var::from_op(out, vec![a.clone(), b.clone()], FnBackward("matmul", move |g: &Tensor, n: &[bool]| {
-        let da = n[0].then(|| ops::linalg::matmul_t(g, &bv, false, true));
+        let da = n[0].then(|| kernels::linalg::matmul_t(g, &bv, false, true));
         let db = n[1].then(|| {
             if bv.ndim() > 2 {
-                return ops::linalg::matmul_t(&av, g, true, false);
+                return kernels::linalg::matmul_t(&av, g, true, false);
             }
             // shared 2-d b: flatten the batch of a into rows
             let k = av.dim(-1);
             let m = av.numel() / k;
             let a2 = av.reshape(&[m, k]);
             let g2 = g.reshape(&[m, g.dim(-1)]);
-            ops::linalg::matmul_t(&a2, &g2, true, false)
+            kernels::linalg::matmul_t(&a2, &g2, true, false)
         });
         vec![da, db]
     }))
@@ -79,14 +79,14 @@ pub fn matmul(a: &Var, b: &Var) -> Var {
 pub fn linear(x: &Var, w: &Var, b: Option<&Var>) -> Var {
     let (xv, wv) = (x.value(), w.value());
     let bv = b.map(|b| b.value());
-    let out = ops::linalg::linear(&xv, &wv, bv.as_ref(), Act::None);
+    let out = kernels::linalg::linear(&xv, &wv, bv.as_ref(), Act::None);
     let mut inputs = vec![x.clone(), w.clone()];
     if let Some(b) = b {
         inputs.push(b.clone());
     }
     Var::from_op(out, inputs, FnBackward("linear", move |g: &Tensor, n: &[bool]| {
         let nb = n.get(2).copied().unwrap_or(false);
-        let (dx, dw, db) = ops::linalg::linear_backward(&xv, &wv, g, n[0], n[1], nb);
+        let (dx, dw, db) = kernels::linalg::linear_backward(&xv, &wv, g, n[0], n[1], nb);
         let mut v = vec![dx, dw];
         if n.len() > 2 {
             v.push(db);
@@ -103,14 +103,14 @@ pub fn linear(x: &Var, w: &Var, b: Option<&Var>) -> Var {
 pub fn conv(x: &Var, w: &Var, b: Option<&Var>, p: ConvParams) -> Var {
     let (xv, wv) = (x.value(), w.value());
     let bv = b.map(|b| b.value());
-    let out = ops::conv::conv_forward(&xv, &wv, bv.as_ref(), &p);
+    let out = kernels::conv::conv_forward(&xv, &wv, bv.as_ref(), &p);
     let mut inputs = vec![x.clone(), w.clone()];
     if let Some(b) = b {
         inputs.push(b.clone());
     }
     Var::from_op(out, inputs, FnBackward("conv", move |g: &Tensor, n: &[bool]| {
         let nb = n.get(2).copied().unwrap_or(false);
-        let gr = ops::conv::conv_backward(&xv, &wv, g, &p, n[0], n[1], nb);
+        let gr = kernels::conv::conv_backward(&xv, &wv, g, &p, n[0], n[1], nb);
         let mut v = vec![gr.dx, gr.dw];
         if n.len() > 2 {
             v.push(gr.db);
@@ -125,9 +125,9 @@ pub fn conv(x: &Var, w: &Var, b: Option<&Var>, p: ConvParams) -> Var {
 
 pub fn activation(x: &Var, a: Activation) -> Var {
     let xv = x.value();
-    let y = ops::activation::activation(&xv, a);
+    let y = kernels::activation::activation(&xv, a);
     let saved = if a.backward_uses_output() { y.clone() } else { xv };
-    Var::from_op(y, vec![x.clone()], FnBackward("activation", move |g: &Tensor, _n: &[bool]| vec![Some(ops::activation::activation_backward(a, &saved, g))]))
+    Var::from_op(y, vec![x.clone()], FnBackward("activation", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::activation::activation_backward(a, &saved, g))]))
 }
 
 pub fn relu(x: &Var) -> Var {
@@ -135,15 +135,15 @@ pub fn relu(x: &Var) -> Var {
 }
 
 pub fn softmax(x: &Var) -> Var {
-    let y = ops::softmax(&x.value());
+    let y = kernels::softmax(&x.value());
     let ys = y.clone();
-    Var::from_op(y, vec![x.clone()], FnBackward("softmax", move |g: &Tensor, _n: &[bool]| vec![Some(ops::activation::softmax_backward(&ys, g))]))
+    Var::from_op(y, vec![x.clone()], FnBackward("softmax", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::activation::softmax_backward(&ys, g))]))
 }
 
 pub fn log_softmax(x: &Var) -> Var {
-    let y = ops::log_softmax(&x.value());
+    let y = kernels::log_softmax(&x.value());
     let ys = y.clone();
-    Var::from_op(y, vec![x.clone()], FnBackward("log_softmax", move |g: &Tensor, _n: &[bool]| vec![Some(ops::activation::log_softmax_backward(&ys, g))]))
+    Var::from_op(y, vec![x.clone()], FnBackward("log_softmax", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::activation::log_softmax_backward(&ys, g))]))
 }
 
 // ---------------------------------------------------------------------------
@@ -164,17 +164,17 @@ pub fn batch_norm(x: &Var, gamma: Option<&Var>, beta: Option<&Var>, running_mean
         inputs.push(beta.unwrap().clone());
     }
     if !training {
-        let y = ops::norm::batch_norm_eval(&xv, gv.as_ref(), bv.as_ref(), running_mean, running_var, eps, relu);
-        let (scale, _) = ops::norm::bn_fold(gv.as_ref(), bv.as_ref(), running_mean, running_var, eps, xv.dim(1));
+        let y = kernels::norm::batch_norm_eval(&xv, gv.as_ref(), bv.as_ref(), running_mean, running_var, eps, relu);
+        let (scale, _) = kernels::norm::bn_fold(gv.as_ref(), bv.as_ref(), running_mean, running_var, eps, xv.dim(1));
         let yr = relu.then(|| y.clone());
         return Var::from_op(y, inputs, FnBackward("batch_norm_eval", move |g: &Tensor, n: &[bool]| {
             // eval-mode BN is an affine map: dx = g * scale (masked by relu)
             let gm = match &yr {
-                Some(y) => ops::activation::activation_backward(Activation::Relu, y, g),
+                Some(y) => kernels::activation::activation_backward(Activation::Relu, y, g),
                 None => g.clone(),
             };
             let zero = vec![0.0; scale.len()];
-            let dx = n[0].then(|| ops::norm::channel_affine(&gm, &scale, &zero, false));
+            let dx = n[0].then(|| kernels::norm::channel_affine(&gm, &scale, &zero, false));
             let mut v = vec![dx];
             if n.len() > 1 {
                 v.push(None);
@@ -183,10 +183,10 @@ pub fn batch_norm(x: &Var, gamma: Option<&Var>, beta: Option<&Var>, running_mean
             v
         }));
     }
-    let (y, stats) = ops::norm::batch_norm_train(&xv, gv.as_ref(), bv.as_ref(), eps, momentum, Some((running_mean, running_var)), relu);
+    let (y, stats) = kernels::norm::batch_norm_train(&xv, gv.as_ref(), bv.as_ref(), eps, momentum, Some((running_mean, running_var)), relu);
     let yr = relu.then(|| y.clone());
     Var::from_op(y, inputs, FnBackward("batch_norm", move |g: &Tensor, n: &[bool]| {
-        let (dx, dg, db) = ops::norm::batch_norm_backward(&xv, g, gv.as_ref(), &stats, yr.as_ref(), n[0]);
+        let (dx, dg, db) = kernels::norm::batch_norm_backward(&xv, g, gv.as_ref(), &stats, yr.as_ref(), n[0]);
         let mut v = vec![dx];
         if n.len() > 1 {
             v.push(n[1].then_some(dg));
@@ -200,7 +200,7 @@ pub fn layer_norm(x: &Var, normalized: usize, gamma: Option<&Var>, beta: Option<
     let xv = x.value();
     let gv = gamma.map(|g| g.value());
     let bv = beta.map(|b| b.value());
-    let (y, st) = ops::norm::layer_norm(&xv, normalized, gv.as_ref(), bv.as_ref(), eps);
+    let (y, st) = kernels::norm::layer_norm(&xv, normalized, gv.as_ref(), bv.as_ref(), eps);
     let mut inputs = vec![x.clone()];
     let affine = gamma.is_some() && beta.is_some();
     if affine {
@@ -208,7 +208,7 @@ pub fn layer_norm(x: &Var, normalized: usize, gamma: Option<&Var>, beta: Option<
         inputs.push(beta.unwrap().clone());
     }
     Var::from_op(y, inputs, FnBackward("layer_norm", move |g: &Tensor, n: &[bool]| {
-        let (dx, dg, db) = ops::norm::layer_norm_backward(&xv, g, normalized, gv.as_ref(), &st);
+        let (dx, dg, db) = kernels::norm::layer_norm_backward(&xv, g, normalized, gv.as_ref(), &st);
         let mut v = vec![n[0].then_some(dx)];
         if n.len() > 1 {
             v.push(n[1].then_some(dg));
@@ -222,7 +222,7 @@ pub fn group_norm(x: &Var, groups: usize, gamma: Option<&Var>, beta: Option<&Var
     let xv = x.value();
     let gv = gamma.map(|g| g.value());
     let bv = beta.map(|b| b.value());
-    let (y, st) = ops::norm::group_norm(&xv, groups, gv.as_ref(), bv.as_ref(), eps);
+    let (y, st) = kernels::norm::group_norm(&xv, groups, gv.as_ref(), bv.as_ref(), eps);
     let mut inputs = vec![x.clone()];
     let affine = gamma.is_some() && beta.is_some();
     if affine {
@@ -230,7 +230,7 @@ pub fn group_norm(x: &Var, groups: usize, gamma: Option<&Var>, beta: Option<&Var
         inputs.push(beta.unwrap().clone());
     }
     Var::from_op(y, inputs, FnBackward("group_norm", move |g: &Tensor, n: &[bool]| {
-        let (dx, dg, db) = ops::norm::group_norm_backward(&xv, g, groups, gv.as_ref(), &st);
+        let (dx, dg, db) = kernels::norm::group_norm_backward(&xv, g, groups, gv.as_ref(), &st);
         let mut v = vec![n[0].then_some(dx)];
         if n.len() > 1 {
             v.push(n[1].then_some(dg));
@@ -247,23 +247,23 @@ pub fn group_norm(x: &Var, groups: usize, gamma: Option<&Var>, beta: Option<&Var
 pub fn max_pool(x: &Var, p: PoolParams) -> Var {
     let xv = x.value();
     let rg = Var::any_requires_grad(&[x]);
-    let (y, idx) = ops::pool::max_pool_forward(&xv, &p, rg);
+    let (y, idx) = kernels::pool::max_pool_forward(&xv, &p, rg);
     let xd = xv.dims().to_vec();
-    Var::from_op(y, vec![x.clone()], FnBackward("max_pool", move |g: &Tensor, _n: &[bool]| vec![Some(ops::pool::max_pool_backward(&xd, idx.as_ref().unwrap(), g))]))
+    Var::from_op(y, vec![x.clone()], FnBackward("max_pool", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::pool::max_pool_backward(&xd, idx.as_ref().unwrap(), g))]))
 }
 
 pub fn avg_pool(x: &Var, p: PoolParams) -> Var {
     let xv = x.value();
-    let y = ops::pool::avg_pool_forward(&xv, &p);
+    let y = kernels::pool::avg_pool_forward(&xv, &p);
     let xd = xv.dims().to_vec();
-    Var::from_op(y, vec![x.clone()], FnBackward("avg_pool", move |g: &Tensor, _n: &[bool]| vec![Some(ops::pool::avg_pool_backward(&xd, &p, g))]))
+    Var::from_op(y, vec![x.clone()], FnBackward("avg_pool", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::pool::avg_pool_backward(&xd, &p, g))]))
 }
 
 pub fn global_avg_pool(x: &Var) -> Var {
     let xv = x.value();
-    let y = ops::pool::global_avg_pool(&xv);
+    let y = kernels::pool::global_avg_pool(&xv);
     let xd = xv.dims().to_vec();
-    Var::from_op(y, vec![x.clone()], FnBackward("global_avg_pool", move |g: &Tensor, _n: &[bool]| vec![Some(ops::pool::global_avg_pool_backward(&xd, g))]))
+    Var::from_op(y, vec![x.clone()], FnBackward("global_avg_pool", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::pool::global_avg_pool_backward(&xd, g))]))
 }
 
 pub fn reshape(x: &Var, dims: &[usize]) -> Var {
@@ -287,13 +287,13 @@ pub fn dropout(x: &Var, p: f32, training: bool) -> Var {
     let xv = x.value();
     let keep = 1.0 - p;
     let mut mask = Tensor::empty(xv.shape());
-    crate::rng::with_rng(|r| {
+    crate::tensor::rng::with_rng(|r| {
         for m in mask.data_mut() {
             *m = if r.uniform() < keep { 1.0 / keep } else { 0.0 };
         }
     });
-    let y = ops::mul(&xv, &mask);
-    Var::from_op(y, vec![x.clone()], FnBackward("dropout", move |g: &Tensor, _n: &[bool]| vec![Some(ops::mul(g, &mask))]))
+    let y = kernels::mul(&xv, &mask);
+    Var::from_op(y, vec![x.clone()], FnBackward("dropout", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::mul(g, &mask))]))
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +302,7 @@ pub fn dropout(x: &Var, p: f32, training: bool) -> Var {
 
 pub fn sum(x: &Var) -> Var {
     let xv = x.value();
-    let s = ops::reduce::sum_all(&xv);
+    let s = kernels::reduce::sum_all(&xv);
     let shape = xv.shape();
     Var::from_op(Tensor::scalar(s), vec![x.clone()], FnBackward("sum", move |g: &Tensor, _n: &[bool]| vec![Some(Tensor::full(shape, g.item()))]))
 }
@@ -310,25 +310,25 @@ pub fn sum(x: &Var) -> Var {
 pub fn mean(x: &Var) -> Var {
     let xv = x.value();
     let n = xv.numel() as f32;
-    let s = ops::reduce::mean_all(&xv);
+    let s = kernels::reduce::mean_all(&xv);
     let shape = xv.shape();
     Var::from_op(Tensor::scalar(s), vec![x.clone()], FnBackward("mean", move |g: &Tensor, _n: &[bool]| vec![Some(Tensor::full(shape, g.item() / n))]))
 }
 
 /// Mean cross-entropy of logits `[N, C]` against class indices.
 pub fn cross_entropy(logits: &Var, targets: &[usize], label_smoothing: f32) -> Var {
-    let (l, probs) = ops::loss::cross_entropy(&logits.value(), targets, label_smoothing);
+    let (l, probs) = kernels::loss::cross_entropy(&logits.value(), targets, label_smoothing);
     let t = targets.to_vec();
     Var::from_op(Tensor::scalar(l), vec![logits.clone()], FnBackward("cross_entropy", move |g: &Tensor, _n: &[bool]| {
-        vec![Some(ops::loss::cross_entropy_backward(&probs, &t, label_smoothing, g.item()))]
+        vec![Some(kernels::loss::cross_entropy_backward(&probs, &t, label_smoothing, g.item()))]
     }))
 }
 
 pub fn mse(pred: &Var, target: &Tensor) -> Var {
     let pv = pred.value();
-    let l = ops::loss::mse(&pv, target);
+    let l = kernels::loss::mse(&pv, target);
     let t = target.clone();
-    Var::from_op(Tensor::scalar(l), vec![pred.clone()], FnBackward("mse", move |g: &Tensor, _n: &[bool]| vec![Some(ops::loss::mse_backward(&pv, &t, g.item()))]))
+    Var::from_op(Tensor::scalar(l), vec![pred.clone()], FnBackward("mse", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::loss::mse_backward(&pv, &t, g.item()))]))
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +378,7 @@ impl Var {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     /// Central-difference gradient check of a scalar function of one input.
     fn gradcheck(f: &dyn Fn(&Var) -> Var, x: &Tensor, tol: f64) {

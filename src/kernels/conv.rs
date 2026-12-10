@@ -16,9 +16,9 @@
 //!   transposed kernel (so it reuses the fast forward path); otherwise `W^T * dY`
 //!   followed by a parallel col2im, chunked to bound memory.
 
-use crate::gemm::{gemm, Act, ASrc, BSrc, ConvGeom, Epilogue, Mat, PackedA, PhaseGeom};
-use crate::memory::Workspace;
-use crate::parallel::{parallel_for, SyncConstPtr, SyncPtr};
+use crate::kernels::gemm::{gemm, Act, ASrc, BSrc, ConvGeom, Epilogue, Mat, PackedA, PhaseGeom};
+use crate::tensor::memory::Workspace;
+use crate::runtime::parallel::{parallel_for, SyncConstPtr, SyncPtr};
 use crate::tensor::Tensor;
 
 /// Convolution hyper-parameters, stored in 3-d form (unused leading dims are 1/0).
@@ -278,7 +278,7 @@ fn use_direct(cs: &ConvShape) -> bool {
         _ => {
             let k = cs.cin_g * cs.g.kvol();
             let strided_ok = cs.g.s == [1, 1, 1] || k <= 256;
-            cs.cout_g <= 64 && strided_ok && crate::gemm::direct_conv_efficiency(&cs.g) >= if crate::simd::isa() == crate::simd::Isa::Avx2Fma { 0.75 } else { 0.85 }
+            cs.cout_g <= 64 && strided_ok && crate::kernels::gemm::direct_conv_efficiency(&cs.g) >= if crate::runtime::simd::isa() == crate::runtime::simd::Isa::Avx2Fma { 0.75 } else { 0.85 }
         }
     }
 }
@@ -303,7 +303,7 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
     let op = cs.out_plane();
     let k = cs.cin_g * cs.g.kvol();
     let yp = y.data_mut().as_mut_ptr();
-    if use_direct(&cs) && cs.n >= crate::parallel::num_threads() && !crate::parallel::in_worker() {
+    if use_direct(&cs) && cs.n >= crate::runtime::parallel::num_threads() && !crate::runtime::parallel::in_worker() {
         // Enough images to go round: each task pads one image into a buffer that stays in
         // cache and convolves it straight away (no padded copy of the batch through memory).
         let pg = PhaseGeom::new(&cs.g);
@@ -316,12 +316,12 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
             }
         };
         let img_len = cs.cin * pg.chan;
-        let slack = crate::gemm::kernels::MAX_NR;
+        let slack = crate::kernels::gemm::microkernels::MAX_NR;
         let ypp = SyncPtr(yp);
         let xd = x.data();
         let ip = cs.in_plane();
         parallel_for(cs.n, |b| {
-            let mut buf = crate::memory::AlignedBuf::new_uninit(img_len + slack);
+            let mut buf = crate::tensor::memory::AlignedBuf::new_uninit(img_len + slack);
             // SAFETY: buf has img_len + slack floats; each task owns image b of the output.
             unsafe {
                 let bp = buf.as_mut_ptr();
@@ -336,14 +336,14 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
                     let bias_slice = bias.map(|bb| &bb.data()[gi * cs.cout_g..(gi + 1) * cs.cout_g]);
                     let res = residual.map(|r| SyncConstPtr(r.as_ptr().add(o)));
                     let epi = Epilogue { bias: bias_slice, bias_per_row: true, residual: res, act };
-                    crate::gemm::conv_direct(cs.cout_g, ASrc::Packed(&packs[gi]), bp.add(gi * cs.cin_g * pg.chan), &cs.g, cs.cin_g, img_len, 1, c, epi);
+                    crate::kernels::gemm::conv_direct(cs.cout_g, ASrc::Packed(&packs[gi]), bp.add(gi * cs.cin_g * pg.chan), &cs.g, cs.cin_g, img_len, 1, c, epi);
                 }
             }
         });
         return y;
     }
     if use_direct(&cs) {
-        let (xp, pg) = phase_split(x, &cs, crate::gemm::kernels::MAX_NR);
+        let (xp, pg) = phase_split(x, &cs, crate::kernels::gemm::microkernels::MAX_NR);
         for gi in 0..cs.groups {
             let c = Mat::grouped(unsafe { yp.add(gi * cs.cout_g * op) }, op, op, cs.cout * op);
             let bias_slice = bias.map(|b| &b.data()[gi * cs.cout_g..(gi + 1) * cs.cout_g]);
@@ -354,7 +354,7 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
                 None => ASrc::Mat(Mat::rowmajor(unsafe { w.as_ptr().add(gi * cs.cout_g * k) }, k)),
             };
             let xg = unsafe { xp.as_ptr().add(gi * cs.cin_g * pg.chan) };
-            crate::gemm::conv_direct(cs.cout_g, a, xg, &cs.g, cs.cin_g, cs.cin * pg.chan, cs.n, c, epi);
+            crate::kernels::gemm::conv_direct(cs.cout_g, a, xg, &cs.g, cs.cin_g, cs.cin * pg.chan, cs.n, c, epi);
         }
         return y;
     }
@@ -607,7 +607,7 @@ pub struct ConvGrads {
 pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_dx: bool, need_dw: bool, need_db: bool) -> ConvGrads {
     let cs = ConvShape::new(x.dims(), w.dims(), p);
     assert_eq!(dy.dims(), &cs.out_dims()[..], "dy shape mismatch");
-    let db = need_db.then(|| crate::ops::reduce::channel_sum(dy));
+    let db = need_db.then(|| crate::kernels::reduce::channel_sum(dy));
     if cs.is_depthwise() {
         let (dx, dw) = depthwise_backward(x, w, dy, &cs, need_dx, need_dw);
         return ConvGrads { dx, dw, db };
@@ -631,13 +631,13 @@ pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_d
             // Small outputs: per-thread partials are cheap and im2col packing would dominate.
             // Not on AMX: its A operand must be a contiguous column, so the direct kernel has
             // to gather it, which measured ~2x slower than packing (M2).
-            _ => k * cs.cout_g <= 128 * 1024 && crate::simd::isa() != crate::simd::Isa::Amx,
+            _ => k * cs.cout_g <= 128 * 1024 && crate::runtime::simd::isa() != crate::runtime::simd::Isa::Amx,
         };
         for gi in 0..cs.groups {
             let a = Mat::grouped(unsafe { dy.as_ptr().add(gi * cs.cout_g * op) }, op, op, cs.cout * op);
             if direct {
                 let xg = unsafe { src.add(gi * cs.cin_g * sip) };
-                crate::gemm::conv_weight_grad_direct(cs.cout_g, a, xg, &sg, cs.cin_g, cs.n, unsafe { dwp.add(gi * cs.cout_g * k) });
+                crate::kernels::gemm::conv_weight_grad_direct(cs.cout_g, a, xg, &sg, cs.cin_g, cs.n, unsafe { dwp.add(gi * cs.cout_g * k) });
                 continue;
             }
             let b = BSrc::Im2colT { ptr: unsafe { src.add(gi * cs.cin_g * sip) }, g: sg };
@@ -757,7 +757,7 @@ fn col2im_backward(w: &Tensor, dy: &Tensor, cs: &ConvShape, k: usize) -> Tensor 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     /// Direct f64 reference convolution (generic 3-d form).
     fn naive(x: &Tensor, w: &Tensor, b: Option<&Tensor>, p: &ConvParams) -> Tensor {
@@ -887,7 +887,7 @@ mod tests {
 #[cfg(test)]
 mod shape_regressions {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     fn dw_naive(x: &Tensor, dy: &Tensor, wd: &[usize], p: &ConvParams) -> Vec<f64> {
         let cs = ConvShape::new(x.dims(), wd, p);

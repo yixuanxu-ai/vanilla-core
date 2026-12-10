@@ -95,10 +95,10 @@ macro_rules! multiversion {
                 unsafe fn v_avx2($($arg: $ty),*) $(-> $ret)? { inner($($arg),*) }
                 #[target_feature(enable = "avx")]
                 unsafe fn v_avx($($arg: $ty),*) $(-> $ret)? { inner($($arg),*) }
-                match $crate::simd::isa() {
+                match $crate::runtime::simd::isa() {
                     // SAFETY: the feature was detected at runtime.
-                    $crate::simd::Isa::Avx2Fma => return unsafe { v_avx2($($arg),*) },
-                    $crate::simd::Isa::Avx => return unsafe { v_avx($($arg),*) },
+                    $crate::runtime::simd::Isa::Avx2Fma => return unsafe { v_avx2($($arg),*) },
+                    $crate::runtime::simd::Isa::Avx => return unsafe { v_avx($($arg),*) },
                     _ => {}
                 }
             }

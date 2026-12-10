@@ -198,7 +198,7 @@ impl Var {
                     // leaf: accumulate
                     let mut slot = v.0.grad.lock().unwrap_or_else(|e| e.into_inner());
                     *slot = Some(match slot.take() {
-                        Some(old) => crate::ops::elementwise::add_into(old, &g),
+                        Some(old) => crate::kernels::elementwise::add_into(old, &g),
                         None => g,
                     });
                 }
@@ -212,7 +212,7 @@ impl Var {
                             debug_assert_eq!(og.dims(), &inp.dims()[..], "gradient shape mismatch in backward");
                             let k = inp.key();
                             let ng = match grads.remove(&k) {
-                                Some(old) => crate::ops::elementwise::add_into(old, &og),
+                                Some(old) => crate::kernels::elementwise::add_into(old, &og),
                                 None => og,
                             };
                             grads.insert(k, ng);

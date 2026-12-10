@@ -1,7 +1,7 @@
 //! Loss functions (numerically stable, fused).
 
 use super::activation::exp_f32;
-use crate::parallel::{parallel_for, SyncPtr};
+use crate::runtime::parallel::{parallel_for, SyncPtr};
 use crate::tensor::Tensor;
 
 /// Cross-entropy over logits `[N, C]` with integer targets, mean reduction,

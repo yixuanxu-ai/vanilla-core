@@ -1,7 +1,7 @@
 //! Parameter initialisers (PyTorch defaults).
 
-use crate::rng::with_rng;
-use crate::shape::Shape;
+use crate::tensor::rng::with_rng;
+use crate::tensor::shape::Shape;
 use crate::tensor::Tensor;
 
 /// `U(-bound, bound)` from the thread RNG.

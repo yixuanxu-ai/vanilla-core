@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use vanilla_core::autograd::functions as F;
 use vanilla_core::nn::{self, Module};
-use vanilla_core::ops::{self, conv::ConvParams, pool::PoolParams};
-use vanilla_core::optim::{Optimizer, Sgd};
-use vanilla_core::{io, Tensor, Var};
+use vanilla_core::kernels::{self, conv::ConvParams, pool::PoolParams};
+use vanilla_core::nn::optim::{Optimizer, Sgd};
+use vanilla_core::{tensor::io, Tensor, Var};
 
 struct Report {
     worst: f64,
@@ -67,9 +67,9 @@ fn main() {
             let c = t["cfg"].data().to_vec();
             let nd = c[0] as usize;
             let p = ConvParams::uniform(nd, c[1] as usize, c[2] as usize, c[3] as usize, c[4] as usize);
-            let y = ops::conv::conv_forward(&t["x"], &t["w"], Some(&t["b"]), &p);
+            let y = kernels::conv::conv_forward(&t["x"], &t["w"], Some(&t["b"]), &p);
             r.cmp(case, "forward", &y, &t["y"], 2e-6);
-            let g = ops::conv::conv_backward(&t["x"], &t["w"], &t["dy"], &p, true, true, true);
+            let g = kernels::conv::conv_backward(&t["x"], &t["w"], &t["dy"], &p, true, true, true);
             r.cmp(case, "grad input", g.dx.as_ref().unwrap(), &t["dx"], 2e-6);
             r.cmp(case, "grad weight", g.dw.as_ref().unwrap(), &t["dw"], 2e-6);
             r.cmp(case, "grad bias", g.db.as_ref().unwrap(), &t["db"], 2e-6);
@@ -79,11 +79,11 @@ fn main() {
             p.ceil_mode = c[5] != 0.0;
             let x = &t["x"];
             let (y, dx) = if c[0] == 0.0 {
-                let (y, idx) = ops::pool::max_pool_forward(x, &p, true);
-                let dx = ops::pool::max_pool_backward(x.dims(), idx.as_ref().unwrap(), &t["dy"]);
+                let (y, idx) = kernels::pool::max_pool_forward(x, &p, true);
+                let dx = kernels::pool::max_pool_backward(x.dims(), idx.as_ref().unwrap(), &t["dy"]);
                 (y, dx)
             } else {
-                (ops::pool::avg_pool_forward(x, &p), ops::pool::avg_pool_backward(x.dims(), &p, &t["dy"]))
+                (kernels::pool::avg_pool_forward(x, &p), kernels::pool::avg_pool_backward(x.dims(), &p, &t["dy"]))
             };
             r.cmp(case, "forward", &y, &t["y"], 1e-6);
             r.cmp(case, "grad input", &dx, &t["dx"], 1e-6);

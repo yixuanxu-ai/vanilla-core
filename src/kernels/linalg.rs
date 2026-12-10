@@ -1,6 +1,6 @@
 //! Matrix products: `matmul` (2-d and batched) and fused `linear`.
 
-use crate::gemm::{gemm, Act, ASrc, BSrc, Epilogue, Mat};
+use crate::kernels::gemm::{gemm, Act, ASrc, BSrc, Epilogue, Mat};
 use crate::tensor::Tensor;
 
 /// `a[.., m, k] @ b[.., k, n]` (batched over leading dims of `a`; `b` may be 2-d and shared).
@@ -64,14 +64,14 @@ pub fn linear_backward(x: &Tensor, w: &Tensor, dy: &Tensor, need_dx: bool, need_
         gemm(outf, inf, n, ASrc::Mat(Mat::new(dy.as_ptr(), 1, outf)), BSrc::Mat(Mat::rowmajor(x.as_ptr(), inf)), Mat::rowmajor(dw.data_mut().as_mut_ptr(), inf), false, Epilogue::none());
         dw
     });
-    let db = need_db.then(|| crate::ops::reduce::sum_to_shape(&dy.reshape(&[n, outf]), &crate::Shape::new(&[outf])));
+    let db = need_db.then(|| crate::kernels::reduce::sum_to_shape(&dy.reshape(&[n, outf]), &crate::Shape::new(&[outf])));
     (dx, dw, db)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
     #[test]
     fn linear_and_matmul() {
         let mut rng = Rng::new(4);
@@ -79,7 +79,7 @@ mod tests {
         let w = Tensor::randn([3, 7], &mut rng);
         let b = Tensor::randn([3], &mut rng);
         let y = linear(&x, &w, Some(&b), Act::None);
-        let y2 = crate::ops::elementwise::add(&matmul(&x, &w.t()), &b);
+        let y2 = crate::kernels::elementwise::add(&matmul(&x, &w.t()), &b);
         assert!(y.allclose(&y2, 1e-5, 1e-5));
         let dy = Tensor::randn([5, 3], &mut rng);
         let (dx, dw, db) = linear_backward(&x, &w, &dy, true, true, true);

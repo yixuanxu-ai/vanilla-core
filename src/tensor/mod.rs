@@ -4,10 +4,17 @@
 //! kernel simple and fast; views like `reshape` are free (they share storage),
 //! layout changes like `permute` materialise. Mutation is copy-on-write.
 
-use crate::device::{DType, Device};
-use crate::memory::AlignedBuf;
-use crate::rng::Rng;
-use crate::shape::Shape;
+
+pub mod device;
+pub mod io;
+pub mod memory;
+pub mod rng;
+pub mod shape;
+
+use crate::tensor::device::{DType, Device};
+use crate::tensor::memory::AlignedBuf;
+use crate::tensor::rng::Rng;
+use crate::tensor::shape::Shape;
 use std::fmt;
 use std::sync::Arc;
 

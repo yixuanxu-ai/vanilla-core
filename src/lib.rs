@@ -7,20 +7,12 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::excessive_precision, clippy::missing_safety_doc)]
 
 pub mod autograd;
-pub mod device;
-pub mod gemm;
-pub mod io;
+pub mod kernels;
 pub mod nn;
-pub mod ops;
-pub mod optim;
-pub mod memory;
-pub mod parallel;
-pub mod rng;
-pub mod shape;
-pub mod simd;
+pub mod runtime;
 pub mod tensor;
 
 pub use autograd::{no_grad, Var};
-pub use device::{DType, Device};
-pub use shape::Shape;
+pub use tensor::device::{DType, Device};
+pub use tensor::shape::Shape;
 pub use tensor::Tensor;

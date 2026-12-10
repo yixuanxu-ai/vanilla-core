@@ -11,12 +11,12 @@
 //!   buffer is never materialised;
 //! * [`PackedA`] — weights packed once ahead of time for inference.
 
-pub mod kernels;
+pub mod microkernels;
 
-use crate::memory::Workspace;
-use crate::parallel::{num_threads, parallel_for, SyncConstPtr, SyncPtr};
-use crate::simd::{isa, Isa};
-use kernels::*;
+use crate::tensor::memory::Workspace;
+use crate::runtime::parallel::{num_threads, parallel_for, SyncConstPtr, SyncPtr};
+use crate::runtime::simd::{isa, Isa};
+use microkernels::*;
 
 // ---------------------------------------------------------------------------
 // Kernel selection & blocking parameters
@@ -214,7 +214,7 @@ impl<'a> Epilogue<'a> {
 
 /// `A` packed into micro-panels once, reused across calls (inference weights).
 pub struct PackedA {
-    data: crate::memory::AlignedBuf,
+    data: crate::tensor::memory::AlignedBuf,
     pub m: usize,
     pub k: usize,
     kid: u8,
@@ -226,7 +226,7 @@ impl PackedA {
     pub fn pack(m: usize, k: usize, a: Mat) -> PackedA {
         let kern = kernel();
         let mpad = m.div_ceil(kern.mr) * kern.mr;
-        let mut data = crate::memory::AlignedBuf::new_uninit(mpad * k.max(1));
+        let mut data = crate::tensor::memory::AlignedBuf::new_uninit(mpad * k.max(1));
         let dst = SyncPtr(data.as_mut_ptr());
         let panels = mpad / kern.mr;
         let kc = k_block(&kern, k);
@@ -755,7 +755,7 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
     // thread then computes a partial product over its own K range, and the partials are summed.
     let threads = num_threads();
     let splits = threads.min(k / 1024);
-    if splits > 1 && m * n <= 128 * 1024 && k >= 4096 && matches!(a, ASrc::Mat(_)) && !crate::parallel::in_worker() {
+    if splits > 1 && m * n <= 128 * 1024 && k >= 4096 && matches!(a, ASrc::Mat(_)) && !crate::runtime::parallel::in_worker() {
         let mut ws = Workspace::new(splits * m * n);
         let wp = SyncPtr(ws.ptr());
         let chunk = k.div_ceil(splits).div_ceil(16) * 16;
@@ -924,7 +924,7 @@ fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c:
             let i_start = mb * mc;
             let i_end = (i_start + mc).min(m);
             let rows_pad = (i_end - i_start).div_ceil(mr) * mr;
-            let mut abuf = if a_mat.is_some() { Some(crate::memory::AlignedBuf::new_uninit(rows_pad * kcb)) } else { None };
+            let mut abuf = if a_mat.is_some() { Some(crate::tensor::memory::AlignedBuf::new_uninit(rows_pad * kcb)) } else { None };
             for pc in (k_lo..k).step_by(kcb) {
                 let kcur = kcb.min(k - pc);
                 let acc = accumulate || pc > k_lo;
@@ -1259,7 +1259,7 @@ pub fn conv_weight_grad_direct(cout: usize, dy: Mat, inp: *const f32, g: &ConvGe
         unsafe {
             let part = wp.get().add(sidx * part_len);
             std::ptr::write_bytes(part, 0, part_len);
-            let mut bbuf = crate::memory::AlignedBuf::new_uninit(blk_rows * ow * cpad);
+            let mut bbuf = crate::tensor::memory::AlignedBuf::new_uninit(blk_rows * ow * cpad);
             let bpk = bbuf.as_mut_ptr();
             let mut row_offs = vec![0isize; blk_rows];
             let mut tile = Tile([0.0; MAX_MR * MAX_NR]);
@@ -1347,7 +1347,7 @@ pub fn sgemm(trans_a: bool, trans_b: bool, m: usize, n: usize, k: usize, a: &[f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     fn naive(trans_a: bool, trans_b: bool, m: usize, n: usize, k: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
         let mut c = vec![0.0f64; m * n];

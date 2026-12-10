@@ -1,7 +1,7 @@
 //! Neural-network building blocks.
 //!
 //! Parameter and buffer names follow PyTorch's `state_dict` naming, so weights
-//! exported from an equivalent PyTorch model load directly (see [`crate::io`]).
+//! exported from an equivalent PyTorch model load directly (see [`crate::tensor::io`]).
 //!
 //! Two execution modes:
 //! * `forward(&Var)` records a graph for training;
@@ -13,6 +13,7 @@
 pub mod init;
 pub mod layers;
 pub mod models;
+pub mod optim;
 
 pub use layers::*;
 

@@ -1,7 +1,7 @@
 //! Optimisers with PyTorch-identical update rules (so training curves can be compared 1:1).
 
 use crate::autograd::Var;
-use crate::parallel::{parallel_chunks, SyncConstPtr, SyncPtr};
+use crate::runtime::parallel::{parallel_chunks, SyncConstPtr, SyncPtr};
 use crate::tensor::Tensor;
 
 pub trait Optimizer {

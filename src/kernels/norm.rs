@@ -2,7 +2,7 @@
 //! GroupNorm. Statistics use shifted moments accumulated in f64, which avoids the
 //! catastrophic cancellation of the textbook `E[x²] - E[x]²` while staying single-pass.
 
-use crate::parallel::{parallel_for, SyncPtr};
+use crate::runtime::parallel::{parallel_for, SyncPtr};
 use crate::tensor::Tensor;
 
 /// Saved state from a training-mode normalisation, needed by backward.
@@ -22,7 +22,7 @@ fn channel_stats(x: &[f32], n: usize, c: usize, plane: usize) -> (Vec<f64>, Vec<
         let k = x[ch * plane]; // shift: any sample of the channel
         let (mut s, mut q) = (0.0f64, 0.0f64);
         for b in 0..n {
-            let (a, d) = crate::ops::reduce::shifted_moments(&x[(b * c + ch) * plane..][..plane], k);
+            let (a, d) = crate::kernels::reduce::shifted_moments(&x[(b * c + ch) * plane..][..plane], k);
             s += a;
             q += d;
         }
@@ -249,7 +249,7 @@ fn row_stats(x: &[f32], rows: usize, len: usize, eps: f32) -> (Vec<f32>, Vec<f32
     parallel_for(rows, |r| {
         let row = &x[r * len..(r + 1) * len];
         let k = row[0];
-        let (s, q) = crate::ops::reduce::shifted_moments(row, k);
+        let (s, q) = crate::kernels::reduce::shifted_moments(row, k);
         let mu_s = s / len as f64;
         let var = (q / len as f64 - mu_s * mu_s).max(0.0);
         unsafe {
@@ -310,7 +310,7 @@ pub fn layer_norm_backward(x: &Tensor, dy: &Tensor, normalized: usize, gamma: Op
     let mut dgamma = Tensor::empty([normalized]);
     let mut dbeta = Tensor::empty([normalized]);
     let (dgp, dbp) = (SyncPtr(dgamma.data_mut().as_mut_ptr()), SyncPtr(dbeta.data_mut().as_mut_ptr()));
-    crate::parallel::parallel_chunks(normalized, 64, |cols| {
+    crate::runtime::parallel::parallel_chunks(normalized, 64, |cols| {
         let mut sg = vec![0.0f64; cols.len()];
         let mut sb = vec![0.0f64; cols.len()];
         for r in 0..rows {
@@ -420,7 +420,7 @@ pub fn group_norm_backward(x: &Tensor, dy: &Tensor, groups: usize, gamma: Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     fn num_grad(f: &dyn Fn(&Tensor) -> f64, x: &Tensor, i: usize) -> f64 {
         let h = 1e-2f32;

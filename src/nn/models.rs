@@ -8,8 +8,8 @@
 use super::layers::*;
 use super::{join, Module};
 use crate::autograd::{functions as F, Var};
-use crate::gemm::Act;
-use crate::ops::blocked::{self, Feat};
+use crate::kernels::gemm::Act;
+use crate::kernels::blocked::{self, Feat};
 use crate::tensor::Tensor;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -194,7 +194,7 @@ impl Module for ResNet {
         }
         let h = match h {
             Feat::Blocked(b) => blocked::global_avg_pool(&b),
-            Feat::Plain(t) => crate::ops::pool::global_avg_pool(&t).flatten_from(1),
+            Feat::Plain(t) => crate::kernels::pool::global_avg_pool(&t).flatten_from(1),
         };
         self.fc.infer(&h)
     }
@@ -270,7 +270,7 @@ pub fn simple_cnn(in_ch: usize, classes: usize, spatial: usize) -> Sequential {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     fn randomize_bn(m: &dyn Module, seed: u64) {
         let mut rng = Rng::new(seed);
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn fused_inference_matches_eval_forward() {
-        crate::rng::manual_seed(1);
+        crate::tensor::rng::manual_seed(1);
         let m = ResNet::cifar(1, 10);
         randomize_bn(&m, 2);
         m.set_training(false);

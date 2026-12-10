@@ -1,7 +1,7 @@
 //! Element-wise arithmetic with NumPy broadcasting.
 
-use crate::parallel::{parallel_chunks, SyncConstPtr, SyncPtr};
-use crate::shape::{Shape, MAX_DIMS};
+use crate::runtime::parallel::{parallel_chunks, SyncConstPtr, SyncPtr};
+use crate::tensor::shape::{Shape, MAX_DIMS};
 use crate::tensor::Tensor;
 
 /// Elements per parallel task for cheap element-wise kernels.

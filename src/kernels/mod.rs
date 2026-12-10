@@ -4,6 +4,7 @@ pub mod activation;
 pub mod blocked;
 pub mod conv;
 pub mod elementwise;
+pub mod gemm;
 pub mod linalg;
 pub mod loss;
 pub mod norm;

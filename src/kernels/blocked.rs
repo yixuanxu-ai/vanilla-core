@@ -18,11 +18,11 @@
 //! The same idea drives ONNX Runtime's x86 CPU convolutions; this is an independent
 //! implementation.
 
-use crate::gemm::Act;
-use crate::ops::conv::ConvParams;
-use crate::ops::pool::PoolParams;
-use crate::parallel::{num_threads, parallel_for, SyncPtr};
-use crate::simd::Isa;
+use crate::kernels::gemm::Act;
+use crate::kernels::conv::ConvParams;
+use crate::kernels::pool::PoolParams;
+use crate::runtime::parallel::{num_threads, parallel_for, SyncPtr};
+use crate::runtime::simd::Isa;
 use crate::tensor::Tensor;
 
 /// Channels per block.
@@ -35,7 +35,7 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| match std::env::var("VANILLA_BLOCKED").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => matches!(crate::simd::isa(), Isa::Avx2Fma | Isa::Avx),
+        _ => matches!(crate::runtime::simd::isa(), Isa::Avx2Fma | Isa::Avx),
     })
 }
 
@@ -264,7 +264,7 @@ macro_rules! isa_entry {
 
 /// The ISA the blocked kernels run with (scalar where no 256-bit path exists).
 fn kernel_isa() -> Isa {
-    match crate::simd::isa() {
+    match crate::runtime::simd::isa() {
         i @ (Isa::Avx2Fma | Isa::Avx) => i,
         _ => Isa::Scalar,
     }
@@ -282,7 +282,7 @@ pub fn to_blocked(x: &Tensor) -> Blocked {
     let cb = c.div_ceil(CB);
     let hw = h * w;
     let mut out = Tensor::empty([n, cb, h, w, CB]);
-    let xp = crate::parallel::SyncConstPtr(x.as_ptr());
+    let xp = crate::runtime::parallel::SyncConstPtr(x.as_ptr());
     let op = SyncPtr(out.data_mut().as_mut_ptr());
     parallel_for(n * cb, |t| {
         let (img, b) = (t / cb, t % cb);
@@ -311,7 +311,7 @@ pub fn from_blocked(b: &Blocked) -> Tensor {
     let cb = b.cb();
     let hw = h * w;
     let mut out = Tensor::empty([n, c, h, w]);
-    let xp = crate::parallel::SyncConstPtr(b.t.as_ptr());
+    let xp = crate::runtime::parallel::SyncConstPtr(b.t.as_ptr());
     let op = SyncPtr(out.data_mut().as_mut_ptr());
     parallel_for(n * cb, |t| {
         let (img, blk) = (t / cb, t % cb);
@@ -452,10 +452,10 @@ impl BlockedConv {
         }
         let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
         let g = Geo { cinb: x.cb(), h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
-        let xp = crate::parallel::SyncConstPtr(x.t.as_ptr());
-        let rp = crate::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
+        let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
+        let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
         let op = SyncPtr(out.data_mut().as_mut_ptr());
-        let (wp, bp, act) = (crate::parallel::SyncConstPtr(self.w.as_ptr()), crate::parallel::SyncConstPtr(self.bias.as_ptr()), self.act);
+        let (wp, bp, act) = (crate::runtime::parallel::SyncConstPtr(self.w.as_ptr()), crate::runtime::parallel::SyncConstPtr(self.bias.as_ptr()), self.act);
         if self.depthwise {
             let rpt = rows_per_task(n * coutb * oh, oh);
             let chunks = oh.div_ceil(rpt);
@@ -750,7 +750,7 @@ pub(crate) fn max_pool_isa(isa: Isa, x: &Blocked, p: &PoolParams) -> Blocked {
     let oh = (h + 2 * pd[0] - k[0]) / s[0] + 1;
     let ow = (w + 2 * pd[1] - k[1]) / s[1] + 1;
     let mut out = Tensor::empty([n, cb, oh, ow, CB]);
-    let xp = crate::parallel::SyncConstPtr(x.t.as_ptr());
+    let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
     let op = SyncPtr(out.data_mut().as_mut_ptr());
     let rpt = rows_per_task(n * cb * oh, oh);
     let chunks = oh.div_ceil(rpt);
@@ -811,7 +811,7 @@ pub fn global_avg_pool(x: &Blocked) -> Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rng::Rng;
+    use crate::tensor::rng::Rng;
 
     fn isas() -> Vec<Isa> {
         let mut v = vec![Isa::Scalar];
@@ -838,6 +838,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn conv_matches_plain() {
         let mut rng = Rng::new(7);
         // (x dims, w dims, stride, pad, dilation, groups, residual, act)
@@ -859,9 +860,9 @@ mod tests {
             let x = Tensor::randn(xd, &mut rng);
             let w = Tensor::randn(wd, &mut rng);
             let b = Tensor::randn([wd[0]], &mut rng);
-            let plain0 = crate::ops::conv::conv_forward_fused(&x, &w, Some(&b), None, &prm, Act::None, None);
+            let plain0 = crate::kernels::conv::conv_forward_fused(&x, &w, Some(&b), None, &prm, Act::None, None);
             let res = use_res.then(|| Tensor::randn(plain0.dims(), &mut rng));
-            let want = crate::ops::conv::conv_forward_fused(&x, &w, Some(&b), res.as_ref(), &prm, act, None);
+            let want = crate::kernels::conv::conv_forward_fused(&x, &w, Some(&b), res.as_ref(), &prm, act, None);
             let bc = BlockedConv::new(&w, &b, &prm, act).unwrap();
             let xb = to_blocked(&x);
             let rb = res.as_ref().map(to_blocked);
@@ -894,7 +895,7 @@ mod tests {
             let mut x = Tensor::randn(xd, &mut rng);
             x.data_mut()[5] = f32::NAN;
             let prm = PoolParams::uniform(2, k, s, p);
-            let want = crate::ops::pool::max_pool_forward(&x, &prm, false).0;
+            let want = crate::kernels::pool::max_pool_forward(&x, &prm, false).0;
             for isa in isas() {
                 let got = from_blocked(&max_pool_isa(isa, &to_blocked(&x), &prm));
                 assert_eq!(got.dims(), want.dims());
@@ -903,7 +904,7 @@ mod tests {
                 }
             }
             let x = Tensor::randn(xd, &mut rng);
-            let want = crate::ops::pool::global_avg_pool(&x).flatten_from(1);
+            let want = crate::kernels::pool::global_avg_pool(&x).flatten_from(1);
             let got = global_avg_pool(&to_blocked(&x));
             assert!(got.allclose(&want, 1e-6, 1e-6));
         }

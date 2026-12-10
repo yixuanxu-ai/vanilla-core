@@ -6,7 +6,7 @@
 //! GELU) uses a Chebyshev erfc fit with < 1.2e-7 relative error.
 
 use super::elementwise::EW_GRAIN;
-use crate::parallel::{parallel_chunks, parallel_for, SyncConstPtr, SyncPtr};
+use crate::runtime::parallel::{parallel_chunks, parallel_for, SyncConstPtr, SyncPtr};
 use crate::tensor::Tensor;
 
 // ---------------------------------------------------------------------------

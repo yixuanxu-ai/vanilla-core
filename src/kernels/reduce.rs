@@ -2,8 +2,8 @@
 //! blocks, and the block results are combined in f64, so error stays near one
 //! rounding regardless of length (naive left-to-right summation grows as O(n)).
 
-use crate::parallel::{parallel_chunks, parallel_for, SyncPtr};
-use crate::shape::Shape;
+use crate::runtime::parallel::{parallel_chunks, parallel_for, SyncPtr};
+use crate::tensor::shape::Shape;
 use crate::tensor::Tensor;
 
 const BLOCK: usize = 2048;
