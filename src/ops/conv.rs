@@ -270,14 +270,15 @@ fn use_direct(cs: &ConvShape) -> bool {
         Ok("im2col") => false,
         // Measured on Zen 2: direct wins for small M (packing dominates im2col there) and loses
         // from M = 128 on, where the packed panel's reuse across row tiles pays for itself.
-        // Below ~85% useful lanes (e.g. 8x8 maps: 64 of 80 in flat mode) im2col over the whole
-        // batch wins (ResNet-20's 8x8 stage: 6.3 vs 7.4 ms on Ivy Bridge).
+        // How many wasted lanes direct conv can afford before im2col over the whole batch wins
+        // depends on the core: ResNet-20's 8x8 stage (80% useful lanes in flat mode) is faster
+        // with im2col on Ivy Bridge AVX (6.3 vs 7.4 ms) but not on Zen 2 AVX2 (1.77 vs 1.59 ms).
         // Strided convs go direct only for short K (e.g. a 7x7 stem on RGB: K = 147); with
         // K = 576 (3x3s2, 64 channels) im2col was ~25% faster.
         _ => {
             let k = cs.cin_g * cs.g.kvol();
             let strided_ok = cs.g.s == [1, 1, 1] || k <= 256;
-            cs.cout_g <= 64 && strided_ok && crate::gemm::direct_conv_efficiency(&cs.g) >= 0.85
+            cs.cout_g <= 64 && strided_ok && crate::gemm::direct_conv_efficiency(&cs.g) >= if crate::simd::isa() == crate::simd::Isa::Avx2Fma { 0.75 } else { 0.85 }
         }
     }
 }
