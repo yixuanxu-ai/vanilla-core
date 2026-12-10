@@ -1,6 +1,7 @@
 //! Tensor kernels (no autograd). Everything here is multithreaded and SIMD-dispatched.
 
 pub mod activation;
+pub mod blocked;
 pub mod conv;
 pub mod elementwise;
 pub mod linalg;

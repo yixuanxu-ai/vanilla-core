@@ -3,6 +3,7 @@
 use super::{init, join, Module};
 use crate::autograd::{functions as F, Var};
 use crate::gemm::Act;
+use crate::ops::blocked::{self, BlockedConv, Feat};
 use crate::ops::{self, activation::Activation, conv::ConvParams, conv::PackedConvWeights, pool::PoolParams};
 use crate::tensor::Tensor;
 use std::any::Any;
@@ -20,6 +21,8 @@ pub struct FusedConv {
     pub params: ConvParams,
     pub act: Act,
     packed: Option<PackedConvWeights>,
+    /// The same conv for the channel-blocked inference path (x86), when it applies.
+    blocked: Option<BlockedConv>,
 }
 
 impl FusedConv {
@@ -55,7 +58,30 @@ impl FusedConv {
         // Depthwise convs run a direct kernel and never use packed weights.
         let depthwise = conv.params.groups > 1 && weight.dim(1) == 1 && (weight.ndim() < 5 || weight.dim(2) == 1);
         let packed = (!depthwise).then(|| PackedConvWeights::new(&weight, conv.params.groups));
-        FusedConv { weight, bias, params: conv.params, act, packed }
+        let blocked = if blocked::enabled() { BlockedConv::new(&weight, &bias, &conv.params, act) } else { None };
+        FusedConv { weight, bias, params: conv.params, act, packed, blocked }
+    }
+
+    /// Run on either layout. Blocked input stays blocked; plain input switches to the blocked
+    /// layout when there are enough input channels to fill a block (a 3-channel stem runs on
+    /// the plain path and hands a plain result to the next layer, which converts it once).
+    pub fn run_feat(&self, x: Feat, residual: Option<Feat>) -> Feat {
+        if let Some(bc) = &self.blocked {
+            if x.is_blocked() || bc.cin >= blocked::CB {
+                let as_blocked = |f: Feat| match f.into_blocked() {
+                    Feat::Blocked(b) => b,
+                    Feat::Plain(_) => unreachable!("blocked conv input is 4-d"),
+                };
+                let r = residual.map(as_blocked);
+                return Feat::Blocked(bc.run(&as_blocked(x), r.as_ref()));
+            }
+        }
+        Feat::Plain(self.run(&x.into_plain(), residual.map(Feat::into_plain).as_ref()))
+    }
+
+    /// Does [`FusedConv::run_feat`] run this conv in the blocked layout for blocked input?
+    pub fn has_blocked(&self) -> bool {
+        self.blocked.is_some()
     }
 
     pub fn run(&self, x: &Tensor, residual: Option<&Tensor>) -> Tensor {
@@ -345,6 +371,16 @@ impl Module for Act_ {
 
 pub struct MaxPool(pub PoolParams);
 
+impl MaxPool {
+    /// Max-pool in whichever layout `x` is in.
+    pub fn infer_feat(&self, x: Feat) -> Feat {
+        match x {
+            Feat::Blocked(b) if blocked::pool_supported(&self.0) => Feat::Blocked(blocked::max_pool(&b, &self.0)),
+            x => Feat::Plain(self.infer(&x.into_plain())),
+        }
+    }
+}
+
 #[allow(non_snake_case)]
 pub fn MaxPool2d(k: usize, s: usize, p: usize) -> MaxPool {
     MaxPool(PoolParams::uniform(2, k, s, p))
@@ -483,23 +519,29 @@ impl Module for Sequential {
     }
     fn infer(&self, x: &Tensor) -> Tensor {
         let plan = self.plan.lock().unwrap().clone();
-        let mut h = x.clone();
         match plan {
             Some(plan) => {
+                // Activations stay in the channel-blocked layout between layers that support it.
+                let mut h = Feat::Plain(x.clone());
                 for s in plan.iter() {
                     h = match s {
-                        Step::Fused(fc) => fc.run(&h, None),
-                        Step::Layer(i) => self.layers[*i].infer(&h),
+                        Step::Fused(fc) => fc.run_feat(h, None),
+                        Step::Layer(i) => match self.layers[*i].as_any().downcast_ref::<MaxPool>() {
+                            Some(mp) => mp.infer_feat(h),
+                            None => Feat::Plain(self.layers[*i].infer(&h.into_plain())),
+                        },
                     };
                 }
+                h.into_plain()
             }
             None => {
+                let mut h = x.clone();
                 for l in &self.layers {
                     h = l.infer(&h);
                 }
+                h
             }
         }
-        h
     }
     fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
         for (i, l) in self.layers.iter().enumerate() {

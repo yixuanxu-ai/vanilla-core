@@ -1,6 +1,7 @@
 //! # vanilla-core 🍦
 //!
-//! A zero-dependency, high-performance CNN training and inference engine in pure Rust.
+//! The underlying tensor and ML engine for the vanilla ML framework: zero-dependency,
+//! high-performance CNN training and inference in pure Rust.
 
 // Numeric kernels index several arrays in lockstep and take many raw arguments.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments, clippy::excessive_precision, clippy::missing_safety_doc)]

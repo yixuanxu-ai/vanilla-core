@@ -9,6 +9,7 @@ use super::layers::*;
 use super::{join, Module};
 use crate::autograd::{functions as F, Var};
 use crate::gemm::Act;
+use crate::ops::blocked::{self, Feat};
 use crate::tensor::Tensor;
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,22 @@ impl BasicBlock {
     }
 }
 
+impl BasicBlock {
+    /// Prepared inference in either layout (`None` before `prepare_inference`).
+    pub fn infer_feat(&self, x: Feat) -> Option<Feat> {
+        let f = self.fused.lock().unwrap().clone()?;
+        // Convert once up front, so the shortcut and conv1 share the blocked copy.
+        let x = if f.c1.has_blocked() { x.into_blocked() } else { x };
+        let h = f.c1.run_feat(x.clone(), None);
+        let sc = match &f.ds {
+            Some(d) => d.run_feat(x, None),
+            None => x,
+        };
+        // conv2 + folded bn2 + residual add + ReLU in one epilogue
+        Some(f.c2.run_feat(h, Some(sc)))
+    }
+}
+
 impl Module for BasicBlock {
     fn forward(&self, x: &Var) -> Var {
         let h = self.bn1.forward_act(&self.conv1.forward(x), true);
@@ -57,17 +74,8 @@ impl Module for BasicBlock {
         F::relu(&F::add(&h, &sc))
     }
     fn infer(&self, x: &Tensor) -> Tensor {
-        let fused = self.fused.lock().unwrap().clone();
-        match fused {
-            Some(f) => {
-                let h = f.c1.run(x, None);
-                let sc = match &f.ds {
-                    Some(d) => d.run(x, None),
-                    None => x.clone(),
-                };
-                // conv2 + folded bn2 + residual add + ReLU in one GEMM epilogue
-                f.c2.run(&h, Some(&sc))
-            }
+        match self.infer_feat(Feat::Plain(x.clone())) {
+            Some(y) => y.into_plain(),
             None => crate::autograd::no_grad(|| self.forward(&Var::constant(x.clone())).value()),
         }
     }
@@ -175,16 +183,19 @@ impl Module for ResNet {
         let Some(stem) = stem else {
             return crate::autograd::no_grad(|| self.forward(&Var::constant(x.clone())).value());
         };
-        let mut h = stem.run(x, None);
+        let mut h = stem.run_feat(Feat::Plain(x.clone()), None);
         if let Some(mp) = &self.maxpool {
-            h = mp.infer(&h);
+            h = mp.infer_feat(h);
         }
         for stage in &self.layers {
             for b in stage {
-                h = b.infer(&h);
+                h = b.infer_feat(h).expect("prepared");
             }
         }
-        let h = crate::ops::pool::global_avg_pool(&h).flatten_from(1);
+        let h = match h {
+            Feat::Blocked(b) => blocked::global_avg_pool(&b),
+            Feat::Plain(t) => crate::ops::pool::global_avg_pool(&t).flatten_from(1),
+        };
         self.fc.infer(&h)
     }
     fn visit_params(&self, p: &str, f: &mut dyn FnMut(&str, &Var)) {
