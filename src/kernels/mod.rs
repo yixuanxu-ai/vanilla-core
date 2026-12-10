@@ -3,6 +3,7 @@
 pub mod activation;
 pub mod blocked;
 pub mod conv;
+pub mod cuda;
 pub mod elementwise;
 pub mod gemm;
 pub mod linalg;
