@@ -652,7 +652,7 @@ struct PanelBuf([f32; PANEL_CAP]);
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn compute_panel(
-    kern: &Kernel, c: &Mat, cptr: *mut f32, a_block: *const f32, bp: *const f32, m: usize, n: usize, j0: usize,
+    kern: &Kernel, c: &Mat, cptr: *mut f32, a_block: *const f32, a_row0: usize, bp: *const f32, m: usize, n: usize, j0: usize,
     i_start: usize, i_end: usize, kcur: usize, acc: bool, last: bool, epi: &Epilogue,
 ) {
     let (mr, nr) = (kern.mr, kern.nr);
@@ -662,7 +662,7 @@ unsafe fn compute_panel(
     let mut i0 = i_start;
     while i0 < i_end {
         let rows = mr.min(m - i0);
-        let ap = a_block.add((i0 / mr) * mr * kcur);
+        let ap = a_block.add(((i0 - a_row0) / mr) * mr * kcur);
         if rows == mr && cols == nr && contiguous_cols {
             let off0 = c.off(i0, j0);
             let cp = cptr.add(off0);
@@ -875,11 +875,78 @@ fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c:
                     // SAFETY: each task owns the C columns of its panels; buffers are local.
                     unsafe {
                         pack_b_panel(&b, n, j0, pc, kcur, nr, buf.0.as_mut_ptr());
-                        compute_panel(&kern, &c, cptr.get(), a_block.get(), buf.0.as_ptr(), m, n, j0, 0, m, kcur, acc, last, &epi);
+                        compute_panel(&kern, &c, cptr.get(), a_block.get(), 0, buf.0.as_ptr(), m, n, j0, 0, m, kcur, acc, last, &epi);
                     }
                 }
             });
         }
+        return;
+    }
+
+    // Whole-B mode: few columns, long K (e.g. late conv layers at batch 1). Pack all of B
+    // once, then let every task run the full K loop for its own C block, so there is one
+    // barrier instead of one per K-block. Tasks pack their own A panels when A is not packed.
+    let npad = n.div_ceil(nr) * nr;
+    let kblocks = klen.div_ceil(kcb);
+    if n <= nc && kblocks >= 2 && klen * npad <= 512 * 1024 {
+        let b_panels = npad / nr;
+        let mut wbb = Workspace::new(klen * npad);
+        let bfull = SyncPtr(wbb.ptr());
+        // Block pc starts at offset (pc - k_lo) * npad; panel q of it at + q * nr * kcur.
+        let jobs = kblocks * b_panels;
+        let grain = if jobs * kcb * nr < 64 * 1024 { jobs } else { 1 };
+        parallel_for(jobs.div_ceil(grain), |g| {
+            for t in g * grain..((g + 1) * grain).min(jobs) {
+                let (bi, q) = (t / b_panels, t % b_panels);
+                let pc = k_lo + bi * kcb;
+                let kcur = kcb.min(k - pc);
+                // SAFETY: disjoint destination panels inside the workspace.
+                unsafe { pack_b_panel(&b, n, q * nr, pc, kcur, nr, bfull.get().add((pc - k_lo) * npad + q * nr * kcur)) };
+            }
+        });
+        // Split by rows, so A (often large weights here) is streamed from memory once; split
+        // columns too only when there are too few rows to go round.
+        let want = threads * 3;
+        let mc = m.div_ceil(want).div_ceil(mr).clamp(1, kern.mc / mr) * mr;
+        let m_blocks = m.div_ceil(mc);
+        let n_chunks = if m_blocks >= threads { 1 } else { want.div_ceil(m_blocks).clamp(1, b_panels) };
+        let per = b_panels.div_ceil(n_chunks);
+        let n_chunks = b_panels.div_ceil(per);
+        let a_mat = if let ASrc::Mat(am) = a { Some(am) } else { None };
+        parallel_for(m_blocks * n_chunks, |t| {
+            let (mb, nch) = (t % m_blocks, t / m_blocks);
+            let i_start = mb * mc;
+            let i_end = (i_start + mc).min(m);
+            let rows_pad = (i_end - i_start).div_ceil(mr) * mr;
+            let mut abuf = if a_mat.is_some() { Some(crate::memory::AlignedBuf::new_uninit(rows_pad * kcb)) } else { None };
+            for pc in (k_lo..k).step_by(kcb) {
+                let kcur = kcb.min(k - pc);
+                let acc = accumulate || pc > k_lo;
+                let last = pc + kcur >= k;
+                // A block for rows i_start.., laid out like the packed A (panel p at p*mr*kcur).
+                let ablk: *const f32 = match (&a, abuf.as_mut()) {
+                    (ASrc::Packed(p), _) => unsafe { p.block(pc).add((i_start / mr) * mr * kcur) },
+                    (ASrc::Mat(am), Some(buf)) => {
+                        let d = buf.as_mut_ptr();
+                        let mut i0 = i_start;
+                        while i0 < i_end {
+                            // SAFETY: buf holds rows_pad x kcb floats.
+                            unsafe { pack_a_panel(am, m, i0, pc, kcur, mr, d.add((i0 - i_start) * kcur)) };
+                            i0 += mr;
+                        }
+                        d as *const f32
+                    }
+                    _ => unreachable!(),
+                };
+                for q in nch * per..((nch + 1) * per).min(b_panels) {
+                    // SAFETY: B panel inside the workspace; C tiles owned by this task.
+                    unsafe {
+                        let bp = bfull.get().add((pc - k_lo) * npad + q * nr * kcur) as *const f32;
+                        compute_panel(&kern, &c, cptr.get(), ablk, i_start, bp, m, n, q * nr, i_start, i_end, kcur, acc, last, &epi);
+                    }
+                }
+            }
+        });
         return;
     }
 
@@ -935,7 +1002,7 @@ fn gemm_range(m: usize, n: usize, k_lo: usize, k_hi: usize, a: ASrc, b: BSrc, c:
                     let j0 = jc + q * nr;
                     let bp = unsafe { bpk.get().add(q * nr * kcur) } as *const f32;
                     // SAFETY: tiles are disjoint across tasks; panels are valid.
-                    unsafe { compute_panel(&kern, &c, cptr.get(), a_block.get(), bp, m, n, j0, i_start, i_end, kcur, acc, last, &epi) };
+                    unsafe { compute_panel(&kern, &c, cptr.get(), a_block.get(), 0, bp, m, n, j0, i_start, i_end, kcur, acc, last, &epi) };
                 }
             });
         }
