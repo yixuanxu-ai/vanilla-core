@@ -5,7 +5,10 @@
 pub mod autograd;
 pub mod device;
 pub mod gemm;
+pub mod io;
+pub mod nn;
 pub mod ops;
+pub mod optim;
 pub mod memory;
 pub mod parallel;
 pub mod rng;

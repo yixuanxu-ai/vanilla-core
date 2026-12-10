@@ -1,0 +1,551 @@
+//! Standard layers.
+
+use super::{init, join, Module};
+use crate::autograd::{functions as F, Var};
+use crate::gemm::Act;
+use crate::ops::{self, activation::Activation, conv::ConvParams, conv::PackedConvWeights, pool::PoolParams};
+use crate::tensor::Tensor;
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+// ---------------------------------------------------------------------------
+// Fused inference convolution (Conv [+ folded BN] [+ act])
+// ---------------------------------------------------------------------------
+
+/// A convolution ready for inference: BN folded in, weights pre-packed, activation fused.
+pub struct FusedConv {
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub params: ConvParams,
+    pub act: Act,
+    packed: Option<PackedConvWeights>,
+}
+
+impl FusedConv {
+    pub fn new(conv: &Conv, bn: Option<&BatchNorm>, act: Act) -> FusedConv {
+        let w = conv.weight.value();
+        let cout = w.dim(0);
+        let per = w.numel() / cout;
+        let b0 = conv.bias.as_ref().map(|b| b.value());
+        let (weight, bias) = match bn {
+            None => (w.clone(), b0.unwrap_or_else(|| Tensor::zeros([cout]))),
+            Some(bn) => {
+                let g = bn.weight.as_ref().map(|v| v.value());
+                let be = bn.bias.as_ref().map(|v| v.value());
+                let rm = bn.running_mean.lock().unwrap().clone();
+                let rv = bn.running_var.lock().unwrap().clone();
+                let mut wf = Tensor::empty(w.shape());
+                let mut bf = Tensor::empty([cout]);
+                {
+                    let (wd, wo, bo) = (w.data(), wf.data_mut(), bf.data_mut());
+                    for c in 0..cout {
+                        // y = (conv + b0 - mean) * gamma/sqrt(var+eps) + beta, in f64
+                        let s = g.as_ref().map(|g| g.data()[c] as f64).unwrap_or(1.0) / (rv.data()[c] as f64 + bn.eps as f64).sqrt();
+                        for k in 0..per {
+                            wo[c * per + k] = (wd[c * per + k] as f64 * s) as f32;
+                        }
+                        let b = b0.as_ref().map(|b| b.data()[c] as f64).unwrap_or(0.0);
+                        bo[c] = ((b - rm.data()[c] as f64) * s + be.as_ref().map(|b| b.data()[c] as f64).unwrap_or(0.0)) as f32;
+                    }
+                }
+                (wf, bf)
+            }
+        };
+        // Depthwise convs run a direct kernel and never use packed weights.
+        let depthwise = conv.params.groups > 1 && weight.dim(1) == 1 && (weight.ndim() < 5 || weight.dim(2) == 1);
+        let packed = (!depthwise).then(|| PackedConvWeights::new(&weight, conv.params.groups));
+        FusedConv { weight, bias, params: conv.params, act, packed }
+    }
+
+    pub fn run(&self, x: &Tensor, residual: Option<&Tensor>) -> Tensor {
+        ops::conv::conv_forward_fused(x, &self.weight, Some(&self.bias), residual, &self.params, self.act, self.packed.as_ref())
+    }
+}
+
+/// Map a layer activation to a GEMM-epilogue activation when possible.
+pub fn fusable(a: Activation) -> Option<Act> {
+    match a {
+        Activation::Relu => Some(Act::Relu),
+        Activation::Relu6 => Some(Act::Relu6),
+        Activation::LeakyRelu(s) => Some(Act::LeakyRelu(s)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conv
+// ---------------------------------------------------------------------------
+
+/// N-d convolution layer (`Conv1d`/`Conv2d`/`Conv3d` are constructors of this type).
+pub struct Conv {
+    pub weight: Var,
+    pub bias: Option<Var>,
+    pub params: ConvParams,
+    cache: Mutex<Option<Arc<FusedConv>>>,
+}
+
+impl Conv {
+    /// `nd`-dimensional conv with square kernels and PyTorch default init.
+    pub fn new(nd: usize, cin: usize, cout: usize, k: usize, stride: usize, padding: usize) -> Conv {
+        Conv::with(nd, cin, cout, k, stride, padding, 1, 1, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with(nd: usize, cin: usize, cout: usize, k: usize, stride: usize, padding: usize, dilation: usize, groups: usize, bias: bool) -> Conv {
+        assert!(cin % groups == 0 && cout % groups == 0);
+        let mut wd = vec![cout, cin / groups];
+        wd.extend(std::iter::repeat_n(k, nd));
+        let fan_in = (cin / groups) * k.pow(nd as u32);
+        let weight = Var::param(init::default_weight(wd, fan_in));
+        let bias = bias.then(|| Var::param(init::uniform([cout], 1.0 / (fan_in as f32).sqrt())));
+        Conv { weight, bias, params: ConvParams::uniform(nd, stride, padding, dilation, groups), cache: Mutex::new(None) }
+    }
+
+    pub fn no_bias(mut self) -> Conv {
+        self.bias = None;
+        self
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn Conv1d(cin: usize, cout: usize, k: usize, stride: usize, padding: usize) -> Conv {
+    Conv::new(1, cin, cout, k, stride, padding)
+}
+#[allow(non_snake_case)]
+pub fn Conv2d(cin: usize, cout: usize, k: usize, stride: usize, padding: usize) -> Conv {
+    Conv::new(2, cin, cout, k, stride, padding)
+}
+#[allow(non_snake_case)]
+pub fn Conv3d(cin: usize, cout: usize, k: usize, stride: usize, padding: usize) -> Conv {
+    Conv::new(3, cin, cout, k, stride, padding)
+}
+
+impl Module for Conv {
+    fn forward(&self, x: &Var) -> Var {
+        F::conv(x, &self.weight, self.bias.as_ref(), self.params)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        let cached = self.cache.lock().unwrap().clone();
+        match cached {
+            Some(fc) => fc.run(x, None),
+            None => ops::conv::conv_forward(x, &self.weight.value(), self.bias.as_ref().map(|b| b.value()).as_ref(), &self.params),
+        }
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        f(&join(prefix, "weight"), &self.weight);
+        if let Some(b) = &self.bias {
+            f(&join(prefix, "bias"), b);
+        }
+    }
+    fn set_training(&self, training: bool) {
+        if training {
+            *self.cache.lock().unwrap() = None;
+        }
+    }
+    fn prepare_inference(&self) {
+        *self.cache.lock().unwrap() = Some(Arc::new(FusedConv::new(self, None, Act::None)));
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear
+// ---------------------------------------------------------------------------
+
+pub struct Linear {
+    pub weight: Var,
+    pub bias: Option<Var>,
+}
+
+impl Linear {
+    pub fn new(inf: usize, outf: usize) -> Linear {
+        Linear { weight: Var::param(init::default_weight([outf, inf], inf)), bias: Some(Var::param(init::uniform([outf], 1.0 / (inf as f32).sqrt()))) }
+    }
+}
+
+impl Module for Linear {
+    fn forward(&self, x: &Var) -> Var {
+        F::linear(x, &self.weight, self.bias.as_ref())
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        ops::linalg::linear(x, &self.weight.value(), self.bias.as_ref().map(|b| b.value()).as_ref(), Act::None)
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        f(&join(prefix, "weight"), &self.weight);
+        if let Some(b) = &self.bias {
+            f(&join(prefix, "bias"), b);
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalisation layers
+// ---------------------------------------------------------------------------
+
+/// BatchNorm over channel axis 1 (works as BatchNorm1d/2d/3d).
+pub struct BatchNorm {
+    pub weight: Option<Var>,
+    pub bias: Option<Var>,
+    pub running_mean: Mutex<Tensor>,
+    pub running_var: Mutex<Tensor>,
+    pub num_batches_tracked: Mutex<Tensor>,
+    pub eps: f32,
+    pub momentum: f32,
+    training: AtomicBool,
+    /// Fuse a ReLU into this BN (used by composite blocks).
+    pub fused_relu: bool,
+}
+
+impl BatchNorm {
+    pub fn new(c: usize) -> BatchNorm {
+        BatchNorm {
+            weight: Some(Var::param(Tensor::ones([c]))),
+            bias: Some(Var::param(Tensor::zeros([c]))),
+            running_mean: Mutex::new(Tensor::zeros([c])),
+            running_var: Mutex::new(Tensor::ones([c])),
+            num_batches_tracked: Mutex::new(Tensor::zeros([1])),
+            eps: 1e-5,
+            momentum: 0.1,
+            training: AtomicBool::new(true),
+            fused_relu: false,
+        }
+    }
+    pub fn is_training(&self) -> bool {
+        self.training.load(Ordering::Relaxed)
+    }
+    pub(crate) fn forward_act(&self, x: &Var, relu: bool) -> Var {
+        let mut rm = self.running_mean.lock().unwrap();
+        let mut rv = self.running_var.lock().unwrap();
+        let training = self.is_training();
+        if training && crate::autograd::is_grad_enabled() {
+            let mut nb = self.num_batches_tracked.lock().unwrap();
+            nb.data_mut()[0] += 1.0;
+        }
+        F::batch_norm(x, self.weight.as_ref(), self.bias.as_ref(), &mut rm, &mut rv, training, self.momentum, self.eps, relu)
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn BatchNorm2d(c: usize) -> BatchNorm {
+    BatchNorm::new(c)
+}
+
+impl Module for BatchNorm {
+    fn forward(&self, x: &Var) -> Var {
+        self.forward_act(x, self.fused_relu)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        if self.is_training() {
+            return crate::autograd::no_grad(|| self.forward(&Var::constant(x.clone())).value());
+        }
+        let g = self.weight.as_ref().map(|v| v.value());
+        let b = self.bias.as_ref().map(|v| v.value());
+        ops::norm::batch_norm_eval(x, g.as_ref(), b.as_ref(), &self.running_mean.lock().unwrap(), &self.running_var.lock().unwrap(), self.eps, self.fused_relu)
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        if let Some(w) = &self.weight {
+            f(&join(prefix, "weight"), w);
+        }
+        if let Some(b) = &self.bias {
+            f(&join(prefix, "bias"), b);
+        }
+    }
+    fn visit_buffers(&self, prefix: &str, f: &mut dyn FnMut(&str, &Mutex<Tensor>)) {
+        f(&join(prefix, "running_mean"), &self.running_mean);
+        f(&join(prefix, "running_var"), &self.running_var);
+    }
+    fn set_training(&self, t: bool) {
+        self.training.store(t, Ordering::Relaxed);
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct LayerNorm {
+    pub weight: Var,
+    pub bias: Var,
+    pub normalized: usize,
+    pub eps: f32,
+}
+
+impl LayerNorm {
+    pub fn new(normalized: usize) -> LayerNorm {
+        LayerNorm { weight: Var::param(Tensor::ones([normalized])), bias: Var::param(Tensor::zeros([normalized])), normalized, eps: 1e-5 }
+    }
+}
+
+impl Module for LayerNorm {
+    fn forward(&self, x: &Var) -> Var {
+        F::layer_norm(x, self.normalized, Some(&self.weight), Some(&self.bias), self.eps)
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        f(&join(prefix, "weight"), &self.weight);
+        f(&join(prefix, "bias"), &self.bias);
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct GroupNorm {
+    pub weight: Var,
+    pub bias: Var,
+    pub groups: usize,
+    pub eps: f32,
+}
+
+impl GroupNorm {
+    pub fn new(groups: usize, c: usize) -> GroupNorm {
+        GroupNorm { weight: Var::param(Tensor::ones([c])), bias: Var::param(Tensor::zeros([c])), groups, eps: 1e-5 }
+    }
+}
+
+impl Module for GroupNorm {
+    fn forward(&self, x: &Var) -> Var {
+        F::group_norm(x, self.groups, Some(&self.weight), Some(&self.bias), self.eps)
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        f(&join(prefix, "weight"), &self.weight);
+        f(&join(prefix, "bias"), &self.bias);
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter-free layers
+// ---------------------------------------------------------------------------
+
+pub struct Act_(pub Activation);
+
+#[allow(non_snake_case)]
+pub fn ReLU() -> Act_ {
+    Act_(Activation::Relu)
+}
+
+impl Module for Act_ {
+    fn forward(&self, x: &Var) -> Var {
+        F::activation(x, self.0)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        ops::activation::activation(x, self.0)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct MaxPool(pub PoolParams);
+
+#[allow(non_snake_case)]
+pub fn MaxPool2d(k: usize, s: usize, p: usize) -> MaxPool {
+    MaxPool(PoolParams::uniform(2, k, s, p))
+}
+
+impl Module for MaxPool {
+    fn forward(&self, x: &Var) -> Var {
+        F::max_pool(x, self.0)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        ops::pool::max_pool_forward(x, &self.0, false).0
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct AvgPool(pub PoolParams);
+
+impl Module for AvgPool {
+    fn forward(&self, x: &Var) -> Var {
+        F::avg_pool(x, self.0)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        ops::pool::avg_pool_forward(x, &self.0)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// `AdaptiveAvgPool(1)`.
+pub struct GlobalAvgPool;
+
+impl Module for GlobalAvgPool {
+    fn forward(&self, x: &Var) -> Var {
+        F::global_avg_pool(x)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        ops::pool::global_avg_pool(x)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct Flatten;
+
+impl Module for Flatten {
+    fn forward(&self, x: &Var) -> Var {
+        F::flatten(x)
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        x.flatten_from(1)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct Dropout {
+    pub p: f32,
+    training: AtomicBool,
+}
+
+impl Dropout {
+    pub fn new(p: f32) -> Dropout {
+        Dropout { p, training: AtomicBool::new(true) }
+    }
+}
+
+impl Module for Dropout {
+    fn forward(&self, x: &Var) -> Var {
+        F::dropout(x, self.p, self.training.load(Ordering::Relaxed))
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        x.clone()
+    }
+    fn set_training(&self, t: bool) {
+        self.training.store(t, Ordering::Relaxed);
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct Identity;
+
+impl Module for Identity {
+    fn forward(&self, x: &Var) -> Var {
+        x.clone()
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        x.clone()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sequential (with automatic Conv-BN-ReLU fusion for inference)
+// ---------------------------------------------------------------------------
+
+enum Step {
+    Fused(FusedConv),
+    Layer(usize),
+}
+
+pub struct Sequential {
+    pub layers: Vec<Box<dyn Module>>,
+    plan: Mutex<Option<Arc<Vec<Step>>>>,
+}
+
+impl Sequential {
+    pub fn new(layers: Vec<Box<dyn Module>>) -> Sequential {
+        Sequential { layers, plan: Mutex::new(None) }
+    }
+}
+
+/// `seq![a, b, c]` builds a [`Sequential`].
+#[macro_export]
+macro_rules! seq {
+    ($($m:expr),* $(,)?) => {
+        $crate::nn::Sequential::new(vec![$(Box::new($m) as Box<dyn $crate::nn::Module>),*])
+    };
+}
+
+impl Module for Sequential {
+    fn forward(&self, x: &Var) -> Var {
+        let mut h = x.clone();
+        for l in &self.layers {
+            h = l.forward(&h);
+        }
+        h
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        let plan = self.plan.lock().unwrap().clone();
+        let mut h = x.clone();
+        match plan {
+            Some(plan) => {
+                for s in plan.iter() {
+                    h = match s {
+                        Step::Fused(fc) => fc.run(&h, None),
+                        Step::Layer(i) => self.layers[*i].infer(&h),
+                    };
+                }
+            }
+            None => {
+                for l in &self.layers {
+                    h = l.infer(&h);
+                }
+            }
+        }
+        h
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        for (i, l) in self.layers.iter().enumerate() {
+            l.visit_params(&join(prefix, &i.to_string()), f);
+        }
+    }
+    fn visit_buffers(&self, prefix: &str, f: &mut dyn FnMut(&str, &Mutex<Tensor>)) {
+        for (i, l) in self.layers.iter().enumerate() {
+            l.visit_buffers(&join(prefix, &i.to_string()), f);
+        }
+    }
+    fn set_training(&self, t: bool) {
+        for l in &self.layers {
+            l.set_training(t);
+        }
+        if t {
+            *self.plan.lock().unwrap() = None;
+        }
+    }
+    fn prepare_inference(&self) {
+        self.set_training(false);
+        let mut steps = Vec::new();
+        let mut i = 0;
+        while i < self.layers.len() {
+            if let Some(conv) = self.layers[i].as_any().downcast_ref::<Conv>() {
+                let mut j = i + 1;
+                let bn = self.layers.get(j).and_then(|l| l.as_any().downcast_ref::<BatchNorm>()).filter(|b| !b.fused_relu);
+                if bn.is_some() {
+                    j += 1;
+                }
+                let mut act = Act::None;
+                if let Some(a) = self.layers.get(j).and_then(|l| l.as_any().downcast_ref::<Act_>()).and_then(|a| fusable(a.0)) {
+                    act = a;
+                    j += 1;
+                }
+                steps.push(Step::Fused(FusedConv::new(conv, bn, act)));
+                i = j;
+                continue;
+            }
+            self.layers[i].prepare_inference();
+            steps.push(Step::Layer(i));
+            i += 1;
+        }
+        *self.plan.lock().unwrap() = Some(Arc::new(steps));
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
