@@ -1,0 +1,32 @@
+[package]
+name = "vanilla-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A zero-dependency, high-performance CNN training & inference engine in pure Rust."
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/yixuanxu-ai/vanilla-core"
+readme = "README.md"
+keywords = ["machine-learning", "cnn", "autograd", "gemm", "convolution"]
+categories = ["science", "mathematics"]
+
+[lib]
+name = "vanilla_core"
+
+# Zero external dependencies. Keep it that way. 🍦
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+
+[profile.bench]
+inherits = "release"
+
+# Tests exercise big numeric kernels; keep them reasonably fast.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
