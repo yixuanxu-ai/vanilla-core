@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>vanilla-core</b> 🍦 the underlying tensor &amp; ML engine of the <b>vanilla</b> ML framework.<br>
-  zero dependencies · training + inference · x86-64 & ARM · Linux, Windows, macOS
+  zero dependencies · training + inference · CPU (x86-64 & ARM) + NVIDIA GPU · Linux, Windows, macOS
 </p>
 
 ---
@@ -13,10 +13,10 @@ vanilla-core is the engine inside the vanilla ML framework: tensors, kernels, au
 layers and the threading runtime that everything else is built on. This repo is the
 engine's source; it is not meant to be used as an ML framework on its own.
 
-Its job is to run **convolutional networks on the CPU**, for training and inference, as
-fast as possible without losing accuracy. There are no BLAS bindings, no C++ and no crates:
-just Rust `std`, hand-written SIMD (and hand-encoded Apple AMX instructions), and a lot of
-benchmarking. 🧁
+Its job is to run **convolutional networks on CPUs and GPUs**, for training and inference, as
+fast as possible without losing accuracy. There are no BLAS bindings, no C++, no CUDA toolkit
+and no crates: just Rust `std`, hand-written SIMD (and hand-encoded Apple AMX instructions),
+GPU kernels the engine writes itself in PTX, and a lot of benchmarking. 🧁
 
 ## ⚡ speed
 
@@ -36,6 +36,22 @@ thread count and workloads, in interleaved rounds.
   alternating A/B runs takes ResNet-20 from 0.90 to 0.49 ms (batch 1) and 35 to ~21 ms
   (batch 64), and ResNet-18 from ~20 to ~17 ms (batch 1): ahead of ONNX Runtime's numbers
   in that run. A fresh interleaved run will replace the table.
+
+* 🟩 **NVIDIA GPU (Tesla T4)**, new and early: whole-model inference runs on the GPU and
+  matches the CPU to 6e-8. Single-image inference is already competitive with PyTorch + cuDNN
+  (ResNet-20 **4.0x faster**, ResNet-18 0.88x), but cuDNN is 2.2–3.6x faster at larger batches:
+
+  | T4, host → host (ms) | vanilla-core | PyTorch 2.15 + cuDNN | speedup |
+  |---|---:|---:|---:|
+  | ResNet-20, batch 1 | 0.44 | 1.77 | **4.02x** |
+  | ResNet-18, batch 1 | 2.94 | 2.58 | 0.88x |
+  | ResNet-18, batch 8 | 20.9 | 9.01 | 0.43x |
+  | ResNet-20, batch 64 | 10.2 | 2.87 | 0.28x |
+  | SimpleCNN, batch 64 | 4.75 | 1.66 | 0.35x |
+  | SGEMM 4096³ | 3.79 TFLOP/s | 5.80 TFLOP/s | 0.65x |
+
+  Both sides upload the input, run the model in fp32 (TF32 off; cuDNN autotuning on) and copy
+  the logits back; median of ≥5 runs, one session on a Modal T4 (`bench/gpu_modal.py`).
 
 **No quality loss.** Every kernel and both training models are cross-checked against PyTorch,
 and training-step gradients against a **float64** run of the same step (comparing two float32
@@ -76,6 +92,7 @@ cargo build --release --example bench --example xcheck
 pip install torch onnxruntime tensorflow numpy
 python bench/run_all.py --threads 6 1 --rounds 3 --min-time 0.5 --out bench/out/results
 python bench/xcheck.py bench/out/xcheck && cargo run --release --example xcheck -- bench/out/xcheck
+# GPU (on a Modal GPU, PyTorch on the same GPU): see bench/gpu_modal.py
 ```
 
 </details>
@@ -234,11 +251,14 @@ flowchart TD
     K["kernels/<br/>conv, blocked inference kernels, pooling,<br/>norm, activations, elementwise, reductions, losses"]
     G["kernels/gemm/<br/>packed GEMM driver + microkernels<br/>(AVX2+FMA, AVX, NEON, Apple AMX, scalar)"]
     T["tensor/<br/>Tensor, shapes, aligned memory pool,<br/>RNG, .vt file I/O"]
-    R["runtime/<br/>thread pool, CPU feature detection,<br/>per-ISA dispatch"]
+    R["runtime/<br/>thread pool, CPU feature detection,<br/>per-ISA dispatch, CUDA driver (loaded at run time)"]
+    CU["kernels/cuda.rs<br/>engine-written PTX: SGEMM (tiled, split-K),<br/>im2col, pooling; GPU tensors and convs"]
     NN --> AG
     NN --> K
     AG --> K
     K --> G
+    K --> CU
+    CU --> R
     K --> T
     G --> R
     T --> R
@@ -252,6 +272,7 @@ flowchart TD
 | 🔁 **autograd** | Dynamic graph, gradients only where needed, saved tensors freed as soon as backward has used them. Conv weight gradients use their own packing-free kernel. |
 | 🧱 **layers** | Conv, Linear, BatchNorm, LayerNorm, GroupNorm, Max/Avg/GlobalAvg pooling, Dropout, ReLU, GELU, SiLU, Sigmoid, Tanh, softmax, cross-entropy (with label smoothing), MSE. ResNet-18 and CIFAR ResNets. |
 | 🏋️ **optimizers** | SGD (momentum, Nesterov, weight decay), Adam, AdamW, with PyTorch semantics. |
+| 🟩 **CUDA** | The NVIDIA driver library is opened at run time (nothing linked at build time, no toolkit, no cuBLAS/cuDNN). The engine generates its own PTX, which the driver compiles for the installed GPU: a register-tiled, double-buffered SGEMM with deterministic split-K and a fused bias + residual + ReLU epilogue, im2col, NaN-propagating max-pool and global pooling. ResNets and sequential CNNs run inference on the GPU via `infer_cuda`. |
 | 🧵 **runtime** | A persistent thread pool (spin-then-park) defaulting to physical cores; CPU features detected once, kernels dispatched per ISA. |
 | 🧠 **memory** | 64-byte-aligned buffers recycled through a size-class pool; copy-on-write tensors. |
 | 💾 **interop** | PyTorch-compatible parameter names (`layer1.0.bn1.running_mean`, ...) and a simple `.vt` tensor file format (Python reader/writer in `bench/vt.py`). |
@@ -322,11 +343,13 @@ flowchart TD
 
 Engine knobs (environment variables, for benchmarking and debugging): `VANILLA_NUM_THREADS`,
 `VANILLA_ISA=scalar|avx|neon`, `VANILLA_BLOCKED=0|1`, `VANILLA_CONV_ALGO=direct|im2col`,
-`VANILLA_DW_ALGO=direct|gemm`, `VANILLA_SPIN_US`.
+`VANILLA_DW_ALGO=direct|gemm`, `VANILLA_SPIN_US`, `VANILLA_CUDA_JIT_LOG=1`.
 
 ## 🗺️ roadmap
 
-* CUDA backend on the NVIDIA driver API (PTX kernels, no cuBLAS/cuDNN).
+* CUDA: implicit-GEMM convs (no im2col buffer) and larger GEMM tiles to close the batch gap
+  to cuDNN; GPU training.
+* Apple GPU (Metal) backend.
 * Plan-ahead `prepare_inference()`: per-layer kernel and tile choices for the exact shapes,
   optionally autotuned, with every buffer preallocated.
 * Faster max-pool, 1×1 convs and small GEMMs on Apple silicon; the blocked layout for NEON.
