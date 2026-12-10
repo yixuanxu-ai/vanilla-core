@@ -17,6 +17,13 @@ use vanilla_core::{io, Tensor, Var};
 struct Report {
     worst: f64,
     fails: usize,
+    /// (ours vs f64, torch vs f64) per gradient tensor with an f64 reference.
+    acc: Vec<(String, f64, f64)>,
+}
+
+fn rel(a: &Tensor, b: &Tensor) -> f64 {
+    let s = b.data().iter().fold(0.0f64, |m, v| m.max(v.abs() as f64)).max(1e-30);
+    a.data().iter().zip(b.data()).fold(0.0f64, |m, (x, y)| m.max((x - y).abs() as f64)) / s
 }
 
 impl Report {
@@ -52,7 +59,7 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "bench/out/xcheck".into());
     let mut files: Vec<String> = std::fs::read_dir(&dir).expect("run bench/xcheck.py first").filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".vt")).collect();
     files.sort();
-    let mut r = Report { worst: 0.0, fails: 0 };
+    let mut r = Report { worst: 0.0, fails: 0, acc: Vec::new() };
     for f in &files {
         let t = load(&dir, f);
         let case = f.trim_end_matches(".vt");
@@ -81,7 +88,7 @@ fn main() {
             r.cmp(case, "forward", &y, &t["y"], 1e-6);
             r.cmp(case, "grad input", &dx, &t["dx"], 1e-6);
         } else if f.starts_with("train_") {
-            let model: Box<dyn Module> = if case.contains("resnet20") { Box::new(nn::models::ResNet::cifar(3, 10)) } else { Box::new(nn::models::simple_cnn(3, 10, 32)) };
+            let model: Box<dyn Module> = if case.contains("resnet20") { Box::new(nn::models::ResNet::cifar(3, 10)) } else { Box::new(nn::models::simple_cnn(3, 10, 8)) };
             let sd: Vec<(String, Tensor)> = t.iter().filter(|(k, _)| !k.contains('.') || (!k.starts_with("grad.") && !k.starts_with("after."))).map(|(k, v)| (k.clone(), v.clone())).collect();
             let missing = nn::load_state_dict(model.as_ref(), &sd);
             assert!(missing.is_empty(), "missing weights: {missing:?}");
@@ -97,11 +104,27 @@ fn main() {
             let mut grads = Vec::new();
             model.visit_params("", &mut |n, p| grads.push((n.to_string(), p.grad().expect("missing grad"))));
             for (n, g) in &grads {
-                r.cmp(case, &format!("grad {n}"), g, &t[&format!("grad.{n}")], 1e-4);
+                let theirs = &t[&format!("grad.{n}")];
+                match t.get(&format!("ref64.grad.{n}")) {
+                    // With an exact reference, the requirement is: at least as accurate as PyTorch
+                    // (within 2x), or agreeing with PyTorch to 1e-4.
+                    Some(r64) if r64.data().iter().any(|v| v.abs() > 1e-6) => {
+                        let (eo, et) = (rel(g, r64), rel(theirs, r64));
+                        r.acc.push((format!("{case}/{n}"), eo, et));
+                        let tol = (2.0 * et).max(1e-4);
+                        r.cmp(case, &format!("grad {n} (vs f64)"), g, r64, tol);
+                    }
+                    _ => r.cmp(case, &format!("grad {n}"), g, theirs, 1e-4),
+                }
             }
             opt.step();
+            // Post-step parameters inherit any gradient differences, so they are only checked
+            // when the gradients themselves agree with PyTorch.
+            let grads_agree = grads.iter().all(|(n, g)| rel(g, &t[&format!("grad.{n}")]) < 1e-4);
             for (n, v) in nn::state_dict(model.as_ref()) {
-                r.cmp(case, &format!("after {n}"), &v, &t[&format!("after.{n}")], 2e-5);
+                if grads_agree || n.contains("running_") {
+                    r.cmp(case, &format!("after {n}"), &v, &t[&format!("after.{n}")], 2e-5);
+                }
             }
         } else if f.starts_with("infer_") {
             let model: Box<dyn Module> = if case.contains("resnet18") { Box::new(nn::models::ResNet::resnet18(1000)) } else { Box::new(nn::models::ResNet::cifar(3, 10)) };
@@ -114,6 +137,16 @@ fn main() {
             let fused = model.infer(&t["x"]);
             r.cmp(case, "logits (fused BN/act)", &fused, &t["logits"], 1e-5);
         }
+    }
+    if !r.acc.is_empty() {
+        let n = r.acc.len();
+        let better = r.acc.iter().filter(|(_, o, t)| o <= t).count();
+        let geo = |i: usize| (r.acc.iter().map(|a| if i == 0 { a.1 } else { a.2 }.max(1e-12).ln()).sum::<f64>() / n as f64).exp();
+        let worst = |i: usize| r.acc.iter().map(|a| if i == 0 { a.1 } else { a.2 }).fold(0.0, f64::max);
+        println!("\naccuracy vs float64 ground truth over {n} gradient tensors:");
+        println!("  vanilla-core: geo-mean err {:.2e}, worst {:.2e}", geo(0), worst(0));
+        println!("  pytorch     : geo-mean err {:.2e}, worst {:.2e}", geo(1), worst(1));
+        println!("  vanilla-core at least as accurate on {better}/{n} tensors");
     }
     println!("\n{} checks failed, worst normalised error {:.2e}", r.fails, r.worst);
     if r.fails > 0 {

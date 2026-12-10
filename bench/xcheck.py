@@ -62,7 +62,58 @@ for i, (kind, xd, k, s, p, ceil) in enumerate(pools):
     })
 
 # ---- one SGD training step of a ResNet-20 and the SimpleCNN (train-mode BN) ----
+def relu_margin(model, x):
+    """Smallest |pre-ReLU activation| / max|activation| over the whole net, computed in float64.
+
+    If some activation lies within float32 rounding error of 0, any two correct float32
+    implementations may legitimately disagree on that ReLU, which changes one pixel's gradient
+    contribution by O(1/sqrt(pixels)). Rounding error accumulates with depth (both PyTorch and
+    vanilla-core reach ~2e-6 relative error by ResNet-20's last stage), so the margin must be
+    ~10x that. That is only attainable with few activations, hence small inputs for these
+    end-to-end checks; per-op correctness at full size is covered by the conv/pool cases.
+    """
+    import copy
+
+    m = copy.deepcopy(model).double().train()
+    margins = []
+    orig = F.relu
+
+    def spy(t, *a, **k):
+        margins.append((t.abs().min() / t.abs().max()).item())
+        return orig(t, *a, **k)
+
+    def pre_hook(mod, inp):
+        spy(inp[0])
+
+    hooks = [mod.register_forward_pre_hook(pre_hook) for mod in m.modules() if isinstance(mod, torch.nn.ReLU)]
+    F.relu = spy
+    try:
+        with torch.no_grad():
+            m(x.double())
+    finally:
+        F.relu = orig
+        for h in hooks:
+            h.remove()
+    return min(margins)
+
+
+def well_conditioned_input(model, shape, seed):
+    g = torch.Generator().manual_seed(seed)
+    for _ in range(5000):
+        x = torch.randn(shape, generator=g)
+        if relu_margin(model, x) > 2e-5:
+            return x
+    raise RuntimeError("could not find a tie-free input")
+
+
 def train_case(name, model, x, t, lr=0.1, momentum=0.9, wd=5e-4):
+    import copy
+
+    # float64 ground truth of the same step (to judge which float32 result is closer to exact)
+    m64 = copy.deepcopy(model).double().train()
+    l64 = F.cross_entropy(m64(x.double()), t)
+    l64.backward()
+    ref64 = {f"ref64.grad.{n}": p.grad for n, p in m64.named_parameters()}
     model.train()
     sd = state(model)
     init = {k: v.clone() for k, v in sd.items()}
@@ -74,10 +125,10 @@ def train_case(name, model, x, t, lr=0.1, momentum=0.9, wd=5e-4):
     grads = {f"grad.{n}": p.grad for n, p in model.named_parameters()}
     opt.step()
     after = {f"after.{k}": v for k, v in state(model).items()}
-    write_vt(f"{out}/{name}.vt", {**init, "x": x, "targets": t.float(), "logits": logits, "loss": loss.reshape(1), **grads, **after})
+    write_vt(f"{out}/{name}.vt", {**init, "x": x, "targets": t.float(), "logits": logits, "loss": loss.reshape(1), **grads, **after, **ref64})
 
-train_case("train_resnet20", resnet_cifar(3, 10), torch.randn(16, 3, 32, 32), torch.randint(0, 10, (16,)))
-train_case("train_simplecnn", simple_cnn(3, 10, 32), torch.randn(16, 3, 32, 32), torch.randint(0, 10, (16,)))
+for case, net in (("train_resnet20", resnet_cifar(3, 10)), ("train_simplecnn", simple_cnn(3, 10, 8))):
+    train_case(case, net, well_conditioned_input(net, (2, 3, 8, 8), seed=1), torch.randint(0, 10, (2,)))
 
 # ---- eval-mode inference ----
 for name, model, xshape in [("infer_resnet18", resnet18(1000), [2, 3, 224, 224]), ("infer_resnet20", resnet_cifar(3, 10), [8, 3, 32, 32])]:

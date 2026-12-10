@@ -671,3 +671,55 @@ mod tests {
         assert!(y.allclose(&Tensor::from_vec(want, base.dims()), 1e-4, 1e-3));
     }
 }
+
+#[cfg(test)]
+mod shape_regressions {
+    use super::*;
+    use crate::rng::Rng;
+
+    fn dw_naive(x: &Tensor, dy: &Tensor, wd: &[usize], p: &ConvParams) -> Vec<f64> {
+        let cs = ConvShape::new(x.dims(), wd, p);
+        let g = cs.g;
+        let mut out = vec![0.0f64; wd.iter().product()];
+        let (xd, gd) = (x.data(), dy.data());
+        for n in 0..cs.n {
+            for co in 0..cs.cout {
+                for ci in 0..cs.cin_g {
+                    for ky in 0..g.k[1] {
+                        for kx in 0..g.k[2] {
+                            let mut s = 0.0f64;
+                            for oy in 0..g.oh {
+                                for ox in 0..g.ow {
+                                    let iy = (oy * g.s[1] + ky) as isize - g.p[1] as isize;
+                                    let ix = (ox * g.s[2] + kx) as isize - g.p[2] as isize;
+                                    if iy < 0 || ix < 0 || iy >= g.h as isize || ix >= g.w as isize {
+                                        continue;
+                                    }
+                                    s += gd[((n * cs.cout + co) * g.oh + oy) * g.ow + ox] as f64 * xd[((n * cs.cin + ci) * g.h + iy as usize) * g.w + ix as usize] as f64;
+                                }
+                            }
+                            out[((co * cs.cin_g + ci) * g.k[1] + ky) * g.k[2] + kx] += s;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dw_resnet20_layer3_shape() {
+        let mut rng = Rng::new(77);
+        for &(n, c, hw) in &[(8usize, 64usize, 8usize), (16, 64, 8), (8, 32, 16), (8, 16, 32)] {
+            let x = Tensor::randn([n, c, hw, hw], &mut rng);
+            let w = Tensor::randn([c, c, 3, 3], &mut rng);
+            let p = ConvParams::conv2d(1, 1);
+            let dy = Tensor::randn([n, c, hw, hw], &mut rng);
+            let gr = conv_backward(&x, &w, &dy, &p, false, true, false);
+            let r = dw_naive(&x, &dy, w.dims(), &p);
+            let scale = r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let err = gr.dw.unwrap().data().iter().zip(&r).fold(0.0f64, |m, (a, b)| m.max((*a as f64 - b).abs())) / scale;
+            assert!(err < 1e-5, "n={n} c={c} hw={hw}: rel err {err:.2e}");
+        }
+    }
+}
