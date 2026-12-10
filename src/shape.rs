@@ -100,6 +100,11 @@ impl<const N: usize> From<[usize; N]> for Shape {
         Shape::new(&d)
     }
 }
+impl From<Vec<usize>> for Shape {
+    fn from(d: Vec<usize>) -> Self {
+        Shape::new(&d)
+    }
+}
 impl From<&Vec<usize>> for Shape {
     fn from(d: &Vec<usize>) -> Self {
         Shape::new(d)

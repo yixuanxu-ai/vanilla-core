@@ -4,6 +4,7 @@
 
 pub mod device;
 pub mod gemm;
+pub mod ops;
 pub mod memory;
 pub mod parallel;
 pub mod rng;

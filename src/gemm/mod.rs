@@ -176,12 +176,14 @@ impl Act {
     }
 }
 
-/// Fused epilogue: `C = act(C + bias)`.
+/// Fused epilogue: `C = act(C + bias + residual)`.
 #[derive(Clone, Copy, Default)]
 pub struct Epilogue<'a> {
     pub bias: Option<&'a [f32]>,
     /// `true`: one bias per row of C (conv channels); `false`: per column (linear layers).
     pub bias_per_row: bool,
+    /// A tensor laid out exactly like C (same offsets from its base pointer) added before the activation.
+    pub residual: Option<SyncConstPtr<f32>>,
     pub act: Act,
 }
 
@@ -190,7 +192,7 @@ impl<'a> Epilogue<'a> {
         Epilogue::default()
     }
     fn is_noop(&self) -> bool {
-        self.bias.is_none() && self.act == Act::None
+        self.bias.is_none() && self.act == Act::None && self.residual.is_none()
     }
 }
 
@@ -502,8 +504,12 @@ unsafe fn epilogue_block(c: &Mat, cptr: *mut f32, i0: usize, j0: usize, rows: us
     for i in 0..rows {
         let rb = if epi.bias_per_row { epi.bias.map(|b| b[i0 + i]).unwrap_or(0.0) } else { 0.0 };
         for j in 0..cols {
-            let p = cptr.add(c.off(i0 + i, j0 + j));
+            let o = c.off(i0 + i, j0 + j);
+            let p = cptr.add(o);
             let mut v = *p + rb;
+            if let Some(r) = epi.residual {
+                v += *r.get().add(o);
+            }
             if !epi.bias_per_row {
                 if let Some(b) = epi.bias {
                     v += b[j0 + j];
@@ -516,9 +522,15 @@ unsafe fn epilogue_block(c: &Mat, cptr: *mut f32, i0: usize, j0: usize, rows: us
 
 /// Contiguous-row fast path of the epilogue.
 #[inline(always)]
-unsafe fn epilogue_rows(p: *mut f32, ldc: usize, i0: usize, j0: usize, rows: usize, cols: usize, epi: &Epilogue) {
+unsafe fn epilogue_rows(p: *mut f32, off0: usize, ldc: usize, i0: usize, j0: usize, rows: usize, cols: usize, epi: &Epilogue) {
     for i in 0..rows {
         let row = std::slice::from_raw_parts_mut(p.add(i * ldc), cols);
+        if let Some(r) = epi.residual {
+            let rr = std::slice::from_raw_parts(r.get().add(off0 + i * ldc), cols);
+            for (v, x) in row.iter_mut().zip(rr) {
+                *v += *x;
+            }
+        }
         match (epi.bias, epi.bias_per_row) {
             (Some(b), true) => {
                 let bv = b[i0 + i];
@@ -659,10 +671,11 @@ pub fn gemm(m: usize, n: usize, k: usize, a: ASrc, b: BSrc, c: Mat, accumulate: 
                         // SAFETY: tiles are disjoint across tasks; panels are valid.
                         unsafe {
                             if rows == mr && cols == nr && contiguous_cols {
-                                let cp = cptr.get().add(c.off(i0, j0));
+                                let off0 = c.off(i0, j0);
+                                let cp = cptr.get().add(off0);
                                 (kern.ukr)(kcur, ap, bp, cp, c.rs, acc);
                                 if last && !epi.is_noop() {
-                                    epilogue_rows(cp, c.rs, i0, j0, rows, cols, &epi);
+                                    epilogue_rows(cp, off0, c.rs, i0, j0, rows, cols, &epi);
                                 }
                             } else {
                                 (kern.ukr)(kcur, ap, bp, tile.0.as_mut_ptr(), nr, false);
@@ -749,7 +762,7 @@ mod tests {
         let bias: Vec<f32> = (0..m).map(|_| rng.normal()).collect();
         let pa = PackedA::pack(m, k, Mat::rowmajor(a.as_ptr(), k));
         let mut c = vec![0.0; m * n];
-        let epi = Epilogue { bias: Some(&bias), bias_per_row: true, act: Act::Relu };
+        let epi = Epilogue { bias: Some(&bias), bias_per_row: true, act: Act::Relu, residual: None };
         gemm(m, n, k, ASrc::Packed(&pa), BSrc::Mat(Mat::rowmajor(b.as_ptr(), n)), Mat::rowmajor(c.as_mut_ptr(), n), false, epi);
         let r = naive(false, false, m, n, k, &a, &b);
         for i in 0..m {

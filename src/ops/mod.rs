@@ -1,0 +1,16 @@
+//! Tensor kernels (no autograd). Everything here is multithreaded and SIMD-dispatched.
+
+pub mod activation;
+pub mod conv;
+pub mod elementwise;
+pub mod linalg;
+pub mod loss;
+pub mod norm;
+pub mod pool;
+pub mod reduce;
+
+pub use activation::{activation, log_softmax, relu, softmax, Activation};
+pub use conv::{conv_backward, conv_forward, conv_forward_fused, ConvParams, PackedConvWeights};
+pub use elementwise::{add, div, mul, sub};
+pub use linalg::{linear, matmul};
+pub use pool::PoolParams;
