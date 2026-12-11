@@ -3,6 +3,7 @@
 //! ```text
 //! vn convert MODEL.onnx OUT.vn
 //! vn to-onnx MODEL.vn OUT.onnx
+//! vn quantize MODEL.vn OUT.vn f16|q8|q4|q2|q1 [--calib IMAGES.vt]
 //! vn plan    MODEL.(vn|onnx)                      # the fused execution plan
 //! vn check   MODEL.(vn|onnx) REF.vt               # accuracy vs float64 PyTorch (bench/zoo.py)
 //! vn bench   MODEL.(vn|onnx) N,C,H,W [--threads T] [--min-time S]
@@ -61,6 +62,29 @@ fn main() {
             let params: usize = g.weights.iter().map(|(_, t)| t.numel()).sum();
             println!("{} -> {}: {} nodes, {} weights ({params} values), {:.1} ms", args[1], args[2], g.nodes.len(), g.weights.len(), t0.elapsed().as_secs_f64() * 1e3);
         }
+        Some("quantize") => {
+            let g = graph(&args[1]);
+            let qt = vanilla_core::kernels::quant::QType::parse(&args[3]).unwrap_or_else(|| {
+                eprintln!("format must be one of f16 q8 q4 q2 q1");
+                std::process::exit(2)
+            });
+            let t = std::time::Instant::now();
+            let q = match args.iter().position(|a| a == "--calib") {
+                Some(i) => {
+                    let c = io::load(&args[i + 1]).unwrap();
+                    let x = c.iter().find(|(k, _)| k == "input").expect("calibration file needs \"input\"").1.clone();
+                    vanilla_core::graph::calib::quantize_calibrated(&g, qt, &x, |m| eprintln!("  {m}"))
+                }
+                None => g.quantized(qt),
+            };
+            let q = q.unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            vn::save(&args[2], &q).unwrap();
+            let (a, b) = (std::fs::metadata(&args[1]).unwrap().len(), std::fs::metadata(&args[2]).unwrap().len());
+            println!("{} -> {} ({}): {} weights quantized, {:.1} MB -> {:.1} MB, {:.1} ms", args[1], args[2], qt.name(), q.quant.len(), a as f64 / 1e6, b as f64 / 1e6, t.elapsed().as_secs_f64() * 1e3);
+        }
         Some("to-onnx") => {
             let g = graph(&args[1]);
             let b = onnx::export(&g).unwrap_or_else(|e| {
@@ -71,6 +95,38 @@ fn main() {
             println!("{} -> {}: {} bytes", args[1], args[2], b.len());
         }
         Some("plan") => print!("{}", model(&args[1]).summary()),
+        Some("eval") => {
+            // accuracy on labelled images, and agreement with PyTorch's logits for them
+            let m = model(&args[1]);
+            let data = io::load(&args[2]).unwrap();
+            let refr = io::load(&args[3]).unwrap();
+            let get = |r: &[(String, Tensor)], n: &str| r.iter().find(|(k, _)| k == n).unwrap().1.clone();
+            let (x, labels, tl) = (get(&data, "input"), get(&data, "label"), get(&refr, "logits"));
+            let (n, per) = (x.dim(0), x.numel() / x.dim(0));
+            let classes = tl.dim(1);
+            let argmax = |r: &[f32]| r.iter().enumerate().fold(0, |b, (i, &v)| if v > r[b] { i } else { b });
+            let (mut correct, mut agree, mut top5, mut worst) = (0, 0, 0, 0.0f64);
+            let bs = 50;
+            for b0 in (0..n).step_by(bs) {
+                let b1 = (b0 + bs).min(n);
+                let mut d = x.dims().to_vec();
+                d[0] = b1 - b0;
+                let xb = Tensor::from_vec(x.data()[b0 * per..b1 * per].to_vec(), d);
+                let y = m.run1(&xb).unwrap();
+                for i in 0..b1 - b0 {
+                    let (v, t) = (&y.data()[i * classes..(i + 1) * classes], &tl.data()[(b0 + i) * classes..(b0 + i + 1) * classes]);
+                    let (pv, pt) = (argmax(v), argmax(t));
+                    correct += (pv == labels.data()[b0 + i] as usize) as usize;
+                    agree += (pv == pt) as usize;
+                    let mut idx: Vec<usize> = (0..classes).collect();
+                    idx.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
+                    top5 += idx[..5].contains(&pt) as usize;
+                    let scale = t.iter().fold(0.0f64, |a, &q| a.max(q.abs() as f64));
+                    worst = worst.max(v.iter().zip(t).fold(0.0f64, |a, (&p, &q)| a.max((p - q).abs() as f64)) / scale);
+                }
+            }
+            println!(r#"{{"model": "{}", "images": {n}, "top1": {:.2}, "top1_agree_torch": {:.2}, "torch_top1_in_top5": {:.2}, "max_rel_logit_err": {worst:.3e}}}"#, args[1], 100.0 * correct as f64 / n as f64, 100.0 * agree as f64 / n as f64, 100.0 * top5 as f64 / n as f64);
+        }
         Some("check") => {
             let m = model(&args[1]);
             let r = io::load(&args[2]).unwrap();

@@ -30,6 +30,12 @@ thread count and workloads, in interleaved rounds.
   ResNet-18/20 even beat PyTorch on the M2's *GPU*. Still behind: max-pool (0.27x vs ONNX
   Runtime), and small GEMMs and 1×1 convs vs PyTorch, which calls Apple's Accelerate (that
   ignores the thread setting, so PyTorch's "1 thread" GEMM numbers use the AMX unit at full speed).
+* 🖥️ **x86, local Intel Ivy Bridge (4 cores, AVX without FMA)**, 12 torchvision models
+  through the new graph runtime vs ONNX Runtime 1.32, batch 1, interleaved: at 4 threads
+  vanilla-core **wins on ResNet-18 (1.04x), ResNet-50 (1.02x), VGG-11 (1.04x),
+  MobileNetV2 (1.02x) and RegNetY (1.09x)** and is 0.95–1.00x on AlexNet, EfficientNet-B0,
+  MnasNet and MobileNetV3; still behind on DenseNet-121 (0.85x) and SqueezeNet (0.79x).
+  Single-threaded it is 0.65–0.93x (`bench/results/zoo-local-ivybridge-t{1,4}.md`).
 * 💻 **x86 (Ryzen 5 PRO 4650U)**: vanilla-core wins GEMM (1.07–1.29x) and model *training*
   (1.20–1.21x) at 6 threads. In the run below ONNX Runtime was 1.3–1.5x faster at inference.
   Since then the **channel-blocked inference path** landed (see architecture), which in
@@ -52,6 +58,30 @@ thread count and workloads, in interleaved rounds.
 
   Both sides upload the input, run the model in fp32 (TF32 off; cuDNN autotuning on) and copy
   the logits back; median of ≥5 runs, one session on a Modal T4 (`bench/gpu_modal.py`).
+
+* 🏋️ **Fine-tuning** (pretrained ResNet-18 → 10 real Imagenette classes, 128×128 photos,
+  batch 16, SGD; identical init, data order and hyper-parameters, loss curves match step for
+  step): vanilla-core **1.17 s/step vs PyTorch 1.60 s (1.37x) at 4 threads**, 1.91 s vs
+  2.35 s (1.23x) at 1 thread, on the local Intel Ivy Bridge (`bench/finetune.py`,
+  `examples/finetune.rs`).
+* 🪶 **Low-precision weights** on real photos (1000 Imagenette validation images,
+  pretrained torchvision models, ImageNet top-1; calibrated = GPTQ on 128 *training* photos):
+
+  | top-1 % | fp32 | f16 | q8 | q4 calibrated | q2 calibrated | q1 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | ResNet-18 (47 MB → 7.6 MB at q4) | 64.8 | 64.8 | 64.9 | **64.9** | 59.9 | 0 |
+  | ResNet-50 | 79.4 | 79.4 | 79.2 | 78.2 | 51.5 | 0 |
+  | EfficientNet-B0 | 77.0 | 77.0 | 76.8 | 75.0 | 30.7 | 0 |
+  | RegNetY-400MF | 71.3 | 71.3 | 71.2 | 69.8 | 31.7 | 0 |
+  | MobileNetV3-L | 71.6 | 71.6 | 71.3 | 67.4 | 12.4 | 0 |
+  | MobileNetV2 | 64.7 | 64.7 | 64.6 | 58.5 | 2.1 | 0 |
+
+  f16 and q8 are lossless; q4 is lossless on ResNet-18 and costs 1–6 points elsewhere;
+  q2 and q1 are not usable without quantization-aware training (full table, including
+  plain rounding: `bench/results/formats-accuracy-imagenette.md`). Batch-1 linear layers
+  read the compact weights directly: **2.4–3.4x faster than fp32** for every format
+  (e.g. a 4096×25088 layer: 35.4 ms fp32 → 10.6 ms q8, 12.0 ms q4 at 4 threads). Convs run
+  on decoded weights at fp32 speed.
 
 **No quality loss.** Every kernel and both training models are cross-checked against PyTorch,
 and training-step gradients against a **float64** run of the same step (comparing two float32
@@ -246,13 +276,16 @@ Versions: onnxruntime 1.32.0, pytorch 2.12.0+cpu, tensorflow 2.22.0, vanilla-cor
 
 ```mermaid
 flowchart TD
+    GR["graph/ 🧁<br/>ONNX import + export, graph optimizer,<br/>.vn model files, runtime (exec), calibrated quantization"]
     NN["nn/<br/>layers, models (ResNet, CNNs), optimizers,<br/>inference plans (prepare_inference)"]
     AG["autograd/<br/>Var, dynamic graph, backward functions"]
-    K["kernels/<br/>conv, blocked inference kernels, pooling,<br/>norm, activations, elementwise, reductions, losses"]
+    K["kernels/<br/>conv, blocked inference kernels, pooling, norm,<br/>activations (SIMD exp/sigmoid/SiLU), low-precision<br/>weights (f16/q8/q4/q2/q1) + GPTQ, reductions, losses"]
     G["kernels/gemm/<br/>packed GEMM driver + microkernels<br/>(AVX2+FMA, AVX, NEON, Apple AMX, scalar)"]
     T["tensor/<br/>Tensor, shapes, aligned memory pool,<br/>RNG, .vt file I/O"]
     R["runtime/<br/>thread pool, CPU feature detection,<br/>per-ISA dispatch, CUDA driver (loaded at run time)"]
     CU["kernels/cuda.rs<br/>engine-written PTX: SGEMM (tiled, split-K),<br/>im2col, pooling; GPU tensors and convs"]
+    GR --> K
+    GR --> NN
     NN --> AG
     NN --> K
     AG --> K
@@ -269,6 +302,9 @@ flowchart TD
 | 🧮 **GEMM** | BLIS-style packed SGEMM with runtime-dispatched microkernels: AVX2+FMA 6×16, AVX 6×16, NEON 8×12, **Apple AMX 32×32** (the M1/M2/M3 matrix coprocessor, driven directly with hand-encoded instructions, no Accelerate), plus a portable fallback. Fused epilogues (bias, residual add, ReLU/ReLU6/LeakyReLU). |
 | 🌀 **convolutions** | 1D / 2D / 3D, stride, padding, dilation, groups, depthwise. Picks per layer between a **direct (packing-free) conv** (an indirect microkernel reads straight from the input; strided convs go through a space-to-depth split), implicit-im2col GEMM, and dedicated depthwise kernels. |
 | 🧊 **blocked inference** | On x86, inference keeps activations in a channel-blocked layout (8 channels per pixel side by side) from the first conv to global pooling: convs run as direct 6-pixel × 16-channel register tiles with no padding or im2col copies; depthwise convs, max-pool and pooling are plain 8-wide vector ops. |
+| 🧁 **graph runtime** | Any supported ONNX model (own protobuf reader, constant folding of shape subgraphs) is imported into a small graph IR, then **optimized**: BatchNorm folded into convs in float64, conv + residual add + ReLU/ReLU6/LeakyReLU fused into one kernel call, `x·sigmoid(x)` → SiLU, `x·hardsigmoid(x)` → HardSwish, `erf` GELU patterns → GELU, Gemm/MatMul with constant weights → Linear. The executor lowers the result one-to-one onto the kernels, keeps activations channel-blocked between convs, and works in place on a value's last use. Graphs export back to standard ONNX (fused ops expanded again), verified in ONNX Runtime. |
+| 💾 **.vn model files** | vanilla's own binary format, not a re-wrapped ONNX: a header and named chunks (meta, values, weight table, I/O map, program, data) holding the **already optimized** graph, so loading does no graph work. Every chunk and every weight carries a CRC-32 (any single flipped byte is caught), payloads are 64-byte aligned, and every count, rank, reference and size is bounds-checked on load. Weights are stored as f32 or as **f16 / q8 / q4 / q2 / q1** blocks. |
+| 🪶 **low-precision weights** | Blocks of 32 weights with half-precision scales (q8: `d·q`; q4/q2: `d·q + m` with an error-minimising range search; q1: `m ± d`). `vn quantize --calib` runs **GPTQ** on real calibration images: each layer's rounding error is pushed onto the weights not yet rounded, weighted by the inverse input covariance, using blocked Cholesky and triangular inverses on the engine's own GEMM. Below 8 bits, stems, classifiers and depthwise convs stay at q8. Batch-1 linear layers read the compact blocks directly with AVX/F16C kernels; convs run on decoded weights at full fp32 speed. |
 | 🔁 **autograd** | Dynamic graph, gradients only where needed, saved tensors freed as soon as backward has used them. Conv weight gradients use their own packing-free kernel. |
 | 🧱 **layers** | Conv, Linear, BatchNorm, LayerNorm, GroupNorm, Max/Avg/GlobalAvg pooling, Dropout, ReLU, GELU, SiLU, Sigmoid, Tanh, softmax, cross-entropy (with label smoothing), MSE. ResNet-18 and CIFAR ResNets. |
 | 🏋️ **optimizers** | SGD (momentum, Nesterov, weight decay), Adam, AdamW, with PyTorch semantics. |
@@ -346,6 +382,11 @@ Engine knobs (environment variables, for benchmarking and debugging): `VANILLA_N
 `VANILLA_DW_ALGO=direct|gemm`, `VANILLA_SPIN_US`, `VANILLA_CUDA_JIT_LOG=1`.
 
 ## 🗺️ roadmap
+
+* q1 (and better q2) through quantization-aware fine-tuning: post-training 1-bit is unusable
+  on every model tested. int8-activation conv kernels (VNNI / dot-product ISAs).
+* x86 inference: the remaining ONNX Runtime lead on this old Ivy Bridge box is mostly
+  1×1 convs, stem convs (3 input channels) and depthwise convs.
 
 * CUDA: implicit-GEMM convs (no im2col buffer) and larger GEMM tiles to close the batch gap
   to cuDNN; GPU training.

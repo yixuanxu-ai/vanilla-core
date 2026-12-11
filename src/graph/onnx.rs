@@ -1025,6 +1025,7 @@ mod tests {
             ],
             weights: vec![("w".into(), w), ("b".into(), Tensor::randn([8], &mut rng)), ("sc".into(), Tensor::randn([8], &mut rng)), ("sh".into(), Tensor::randn([8], &mut rng)), ("lw".into(), Tensor::randn([5, 8], &mut rng)), ("lb".into(), Tensor::randn([5], &mut rng))],
             meta: vec![],
+            quant: vec![],
         };
         let back = import(&export(&g).unwrap()).unwrap();
         let x = Tensor::randn([3, 4, 6, 6], &mut rng);

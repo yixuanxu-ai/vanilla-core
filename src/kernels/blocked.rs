@@ -526,6 +526,41 @@ impl BlockedConv {
             });
             return Blocked { t: out, c: self.cout };
         }
+        // Small feature maps (7x7): most columns are edge columns, which the row tiler
+        // runs one pixel at a time. Instead zero-pad the input once and tile the flattened
+        // output pixels across row boundaries, so almost every tile is 6 pixels wide.
+        if g.s == [1, 1] && g.p != [0, 0] && ow < 10 && self.groups == 1 {
+            let (hp, wpd) = (h + 2 * g.p[0], w + 2 * g.p[1]);
+            let planes = n * g.cinb;
+            let mut padded = vec![0.0f32; planes * hp * wpd * CB];
+            let src = x.t.data();
+            for pl in 0..planes {
+                for r in 0..h {
+                    let d = ((pl * hp + r + g.p[0]) * wpd + g.p[1]) * CB;
+                    let s0 = (pl * h + r) * w * CB;
+                    padded[d..d + w * CB].copy_from_slice(&src[s0..s0 + w * CB]);
+                }
+            }
+            let gp = Geo { h: hp, w: wpd, p: [0, 0], ..g };
+            let pp = crate::runtime::parallel::SyncConstPtr(padded.as_ptr());
+            let rpt = rows_per_task(n * nsets * oh, oh);
+            let chunks = oh.div_ceil(rpt);
+            parallel_for(n * nsets * chunks, |t| {
+                let ch = t % chunks;
+                let (img, si) = (t / chunks / nsets, t / chunks % nsets);
+                let (b0, b1, _) = sets[si];
+                let (r0, r1) = (ch * rpt, ((ch + 1) * rpt).min(oh));
+                let plane = oh * ow * CB;
+                // SAFETY: each task writes pixels of rows r0..r1 of output blocks b0..b1 of one image.
+                unsafe {
+                    let x_n = pp.get().add(img * g.cinb * hp * wpd * CB);
+                    let o = op.get().add((img * coutb + b0) * plane);
+                    let r = offset_or_null(rp.get(), (img * coutb + b0) * plane);
+                    flat_entry(isa, &gp, b1 - b0, x_n, wp.get().add(b0 * ws_f), ws_f, bp.get().add(b0 * CB), r, o, r0 * ow, r1 * ow, act);
+                }
+            });
+            return Blocked { t: out, c: self.cout };
+        }
         let rpt = rows_per_task(n * nsets * oh, oh);
         let chunks = oh.div_ceil(rpt);
         parallel_for(n * nsets * chunks, |t| {
@@ -572,6 +607,15 @@ unsafe fn pw_pixels<V: V8>(g: &Geo, fsz: usize, x: *const f32, w0: *const f32, w
         _ => pw_span::<V, 1, 8>(&a, x, 0, count, CB as isize),
     }
 }
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn flat_set<V: V8>(g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, p0: usize, p1: usize, act: Act) {
+    match fsz {
+        2 => conv_flat::<V, 2>(g, x_n, w0, ws_f, bias, res, out, p0, p1, act),
+        _ => conv_flat::<V, 1>(g, x_n, w0, ws_f, bias, res, out, p0, p1, act),
+    }
+}
+isa_entry!(flat_entry, flat_set, (g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, p0: usize, p1: usize, act: Act));
 isa_entry!(pw_entry, pw_pixels, (g: &Geo, fsz: usize, x: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, count: usize, act: Act));
 isa_entry!(conv_entry, conv_set, (g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act));
 isa_entry!(dw_entry, dw_rows, (g: &Geo, x: *const f32, w: *const f32, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act));
@@ -632,6 +676,90 @@ unsafe fn conv_rows<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const 
                 let x0 = xb.wrapping_offset(py(ra) * row_px + px(c) * CB as isize);
                 span(x0, (g.s[0] * g.w * CB) as isize, (ra * g.ow + c) * CB, g.ow * CB, rb - ra, kh, lo, hi, wb);
             }
+        }
+    }
+}
+
+/// Output pixels `p0..p1` (flattened over rows) of `F` output blocks, on an input that is
+/// already zero-padded (`g.p == 0`, stride 1), so every tap of every pixel is in bounds.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_flat<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, p0: usize, p1: usize, act: Act) {
+    let (kh, kw) = (g.k[0], g.k[1]);
+    let os_f = g.oh * g.ow * CB;
+    let xs_kw = (g.d[1] * CB) as isize;
+    let xs_kh = (g.d[0] * g.w * CB) as isize;
+    let in_off = |px: usize| (((px / g.ow) * g.w + px % g.ow) * CB) as isize;
+    for icb in 0..g.cinb {
+        let (first, last) = (icb == 0, icb + 1 == g.cinb);
+        let xb = x_n.add(icb * g.h * g.w * CB);
+        let wb = w0.add(icb * kh * kw * CB * CB);
+        let t = Taps { xs_kh, xs_kw, kw, ws_f, os_f, bias, res, out, first, last, act };
+        let mut i = p0;
+        while i + 6 <= p1 {
+            let offs: [isize; 6] = std::array::from_fn(|k| in_off(i + k) - in_off(i));
+            conv_tile_off::<V, F, 6, 1>(&t, xb.offset(in_off(i)), &offs, kh, wb, i * CB);
+            i += 6;
+        }
+        if i + 3 <= p1 {
+            let offs: [isize; 3] = std::array::from_fn(|k| in_off(i + k) - in_off(i));
+            conv_tile_off::<V, F, 3, 2>(&t, xb.offset(in_off(i)), &offs, kh, wb, i * CB);
+            i += 3;
+        }
+        while i < p1 {
+            conv_tile_off::<V, F, 1, 4>(&t, xb.offset(in_off(i)), &[0], kh, wb, i * CB);
+            i += 1;
+        }
+    }
+}
+
+/// Like [`conv_tile`] for contiguous output pixels whose inputs sit at arbitrary offsets
+/// `offs` from `x` (all taps in bounds).
+#[inline(always)]
+unsafe fn conv_tile_off<V: V8, const F: usize, const P: usize, const S: usize>(t: &Taps, x: *const f32, offs: &[isize; P], kh: usize, w: *const f32, o: usize) {
+    let out = t.out.add(o);
+    let mut acc = [[[V::zero(); F]; P]; S];
+    for (p, a) in acc[0].iter_mut().enumerate() {
+        for (f, v) in a.iter_mut().enumerate() {
+            *v = if t.first { V::ld(t.bias.add(f * CB)) } else { V::ld(out.add(f * t.os_f + p * CB)) };
+        }
+    }
+    let px: [*const f32; P] = std::array::from_fn(|p| x.offset(offs[p]));
+    for i in 0..kh {
+        for j in 0..t.kw {
+            let tap = i as isize * t.xs_kh + j as isize * t.xs_kw;
+            let wp = w.add((i * t.kw + j) * CB * CB);
+            for c0 in (0..CB).step_by(S) {
+                for (sidx, acs) in acc.iter_mut().enumerate() {
+                    let c = c0 + sidx;
+                    let mut wv = [V::zero(); F];
+                    for (f, v) in wv.iter_mut().enumerate() {
+                        *v = V::ld(wp.add(f * t.ws_f + c * CB));
+                    }
+                    for (p, a) in acs.iter_mut().enumerate() {
+                        let b = V::splat(px[p].offset(tap + c as isize));
+                        for (f, v) in a.iter_mut().enumerate() {
+                            *v = V::fma(b, wv[f], *v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for p in 0..P {
+        for f in 0..F {
+            let mut v = acc[0][p][f];
+            for sidx in 1..S {
+                v = V::add(v, acc[sidx][p][f]);
+            }
+            let off = f * t.os_f + p * CB;
+            if t.last {
+                if !t.res.is_null() {
+                    v = V::add(v, V::ld(t.res.add(o + off)));
+                }
+                v = v.act(t.act);
+            }
+            v.st(out.add(off));
         }
     }
 }

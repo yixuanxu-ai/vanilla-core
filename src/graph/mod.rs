@@ -9,6 +9,7 @@
 //! * [`onnx`]: ONNX import and export (protobuf handled here, no dependencies).
 //! * [`export`]: turns the engine's own `nn` models into graphs.
 
+pub mod calib;
 pub mod exec;
 pub mod export;
 pub mod onnx;
@@ -17,6 +18,7 @@ pub mod vn;
 
 pub use crate::kernels::gemm::Act;
 
+use std::collections::HashMap;
 use crate::tensor::Tensor;
 use std::fmt::Write as _;
 
@@ -81,9 +83,47 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub weights: Vec<(String, Tensor)>,
     pub meta: Vec<(String, String)>,
+    /// Weights stored in a low-precision format. `weights` then holds their decoded values
+    /// (exactly what the kernels compute with); this keeps the compact form for saving and
+    /// for kernels that read it directly.
+    pub quant: Vec<(String, std::sync::Arc<crate::kernels::quant::QTensor>)>,
 }
 
 impl Graph {
+    pub fn quant(&self, name: &str) -> Option<&std::sync::Arc<crate::kernels::quant::QTensor>> {
+        self.quant.iter().find(|(n, _)| n == name).map(|(_, q)| q)
+    }
+
+    /// Optimize, then store every conv and linear weight in `qt` (biases, scales and other
+    /// small tensors stay f32). The returned graph computes with the decoded weights.
+    ///
+    /// Below 8 bits, the layers that are most sensitive and hold few weights stay in Q8: convs
+    /// reading a graph input, layers producing a graph output, and depthwise convs (one
+    /// filter per channel, so no averaging of rounding errors).
+    pub fn quantized(&self, qt: crate::kernels::quant::QType) -> std::result::Result<Graph, String> {
+        use crate::kernels::quant::{QTensor, QType};
+        let mut g = opt::optimize(self)?;
+        let mut targets: HashMap<String, QType> = HashMap::new();
+        let low = matches!(qt, QType::Q4 | QType::Q2 | QType::Q1);
+        for n in &g.nodes {
+            let sensitive = match &n.op {
+                Op::Conv { groups, .. } => g.inputs.iter().any(|(i, _)| *i == n.inputs[0]) || g.outputs.contains(&n.outputs[0]) || (*groups > 1 && g.weight(&n.inputs[1]).is_some_and(|w| w.ndim() > 1 && w.dim(1) == 1)),
+                Op::Linear { .. } => g.inputs.iter().any(|(i, _)| *i == n.inputs[0]) || g.outputs.contains(&n.outputs[0]),
+                _ => continue,
+            };
+            targets.insert(n.inputs[1].clone(), if low && sensitive { QType::Q8 } else { qt });
+        }
+        g.quant.retain(|(n, _)| !targets.contains_key(n));
+        for (name, t) in g.weights.iter_mut() {
+            if let Some(&qt) = targets.get(name).filter(|_| t.ndim() >= 2) {
+                let q = QTensor::quantize(t, qt);
+                *t = q.dequantize();
+                g.quant.push((name.clone(), std::sync::Arc::new(q)));
+            }
+        }
+        Ok(g)
+    }
+
     pub fn weight(&self, name: &str) -> Option<&Tensor> {
         self.weights.iter().find(|(n, _)| n == name).map(|(_, t)| t)
     }

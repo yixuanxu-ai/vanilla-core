@@ -303,9 +303,16 @@ pub fn optimize(g: &Graph) -> Result<Graph> {
     // 3. keep only what is read
     let nodes: Vec<Node> = nodes.into_iter().flatten().collect();
     let used: HashSet<&String> = nodes.iter().flat_map(|n| n.inputs.iter()).chain(&g.outputs).collect();
-    let weights = w.order.iter().filter(|n| used.contains(n)).map(|n| (n.clone(), w.map[n].clone())).collect();
+    let weights: Vec<(String, Tensor)> = w.order.iter().filter(|n| used.contains(n)).map(|n| (n.clone(), w.map[n].clone())).collect();
     let inputs = g.inputs.iter().filter(|(n, _)| !w.map.contains_key(n)).cloned().collect();
-    let out = Graph { inputs, outputs: g.outputs.clone(), nodes, weights, meta: g.meta.clone() };
+    // a quantized weight stays quantized only if it came through unchanged
+    let quant = g
+        .quant
+        .iter()
+        .filter(|(n, _)| weights.iter().any(|(m, t): &(String, Tensor)| m == n && g.weight(n).is_some_and(|o| o.dims() == t.dims() && o.data() == t.data())))
+        .cloned()
+        .collect();
+    let out = Graph { inputs, outputs: g.outputs.clone(), nodes, weights, meta: g.meta.clone(), quant };
     out.validate().map_err(|e| format!("optimizer produced an invalid graph (engine bug): {e}"))?;
     Ok(out)
 }

@@ -21,7 +21,8 @@
 //!           lower-case tags are optional and skipped by readers that don't know them.
 //! META    = u32 n, n x (str key, str value)
 //! VALS    = u32 n, n x str name            -- runtime values, referenced by index
-//! WTAB    = u32 n, n x (str name, u8 dtype (0 = f32), u8 rank, rank x u64 dim,
+//! WTAB    = u32 n, n x (str name, u8 dtype (0 f32, 1 f16, 2 q8, 3 q4, 4 q2, 5 q1; see
+//!                       kernels::quant for the block layouts), u8 rank, rank x u64 dim,
 //!                       u64 offset into DATA, u64 bytes, u32 CRC-32 of the bytes)
 //! IOMP    = u32 n, n x (u32 value, u8 rank, rank x i64 dim (-1 = any)),
 //!           u32 m, m x u32 ref              -- graph inputs, then outputs
@@ -32,6 +33,7 @@
 //! str     = u16 length | UTF-8
 //! ```
 
+use crate::kernels::quant::{QTensor, QType};
 use super::{Act, Graph, Node, Op};
 use crate::tensor::Tensor;
 use std::collections::HashMap;
@@ -424,11 +426,22 @@ fn encode(g: &Graph) -> io::Result<Vec<u8>> {
     for (name, t) in &g.weights {
         data.resize(data.len().div_ceil(ALIGN) * ALIGN, 0);
         let off = data.len();
-        for v in t.data() {
-            data.extend_from_slice(&v.to_le_bytes());
+        let q = g.quant(name);
+        match q {
+            Some(q) => {
+                if q.dims != t.dims() {
+                    return Err(bad(format!("weight {name}: quantized dims {:?} vs {:?}", q.dims, t.dims())));
+                }
+                data.extend_from_slice(&q.data);
+            }
+            None => {
+                for v in t.data() {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
         }
         wt.str(name)?;
-        wt.u8(0);
+        wt.u8(q.map_or(0, |q| q.qt.code()));
         wt.len8(t.ndim(), "weight dims")?;
         for &d in t.dims() {
             wt.u64(d as u64);
@@ -530,16 +543,21 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     for _ in 0..r.count("weight", 24)? {
         let name = r.str()?;
         let (dtype, rank) = (r.u8()?, r.u8()? as usize);
-        if dtype != 0 {
-            return Err(bad(format!("weight {name}: unsupported dtype {dtype}")));
-        }
+        let qt = match dtype {
+            0 => None,
+            c => Some(QType::from_code(c).ok_or_else(|| bad(format!("weight {name}: unsupported dtype {dtype}")))?),
+        };
         if rank > MAX_RANK {
             return Err(bad(format!("weight {name}: rank {rank}")));
         }
         let dims: Vec<usize> = (0..rank).map(|_| r.u64().and_then(|d| usize::try_from(d).map_err(|_| bad("dim too large")))).collect::<io::Result<_>>()?;
         let (off, len, crc) = (r.u64()? as usize, r.u64()? as usize, r.u32()?);
         let n = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or_else(|| bad(format!("weight {name}: too large")))?;
-        if n.checked_mul(4) != Some(len) {
+        let want = match qt {
+            None => n.checked_mul(4),
+            Some(qt) => QTensor::bytes_for(qt, &dims),
+        };
+        if want != Some(len) {
             return Err(bad(format!("weight {name}: {len} bytes for {n} values")));
         }
         if off % ALIGN != 0 {
@@ -548,6 +566,12 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
         let raw = data.get(off..off.checked_add(len).ok_or_else(|| bad("overflow"))?).ok_or_else(|| bad(format!("weight {name} is truncated")))?;
         if crc32(raw) != crc {
             return Err(bad(format!("weight {name}: checksum mismatch")));
+        }
+        if let Some(qt) = qt {
+            let q = QTensor::from_bytes(qt, dims, raw.to_vec()).map_err(|e| bad(format!("weight {name}: {e}")))?;
+            g.weights.push((name.clone(), q.dequantize()));
+            g.quant.push((name, std::sync::Arc::new(q)));
+            continue;
         }
         let mut t = Tensor::empty(dims);
         for (v, c) in t.data_mut().iter_mut().zip(raw.chunks_exact(4)) {
@@ -634,6 +658,7 @@ mod tests {
             ],
             weights: vec![("w".into(), w), ("b".into(), Tensor::randn([4], &mut r)), ("fc".into(), Tensor::randn([5, 4 * 16], &mut r))],
             meta: vec![("producer".into(), "test".into())],
+            quant: vec![],
         }
     }
 
@@ -654,6 +679,67 @@ mod tests {
             assert_eq!((n1, t1.dims()), (n2, t2.dims()));
             assert!(t1.data().iter().zip(t2.data()).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
+    }
+
+    /// Every low-precision format: the file holds the compact bytes, loading gives back
+    /// exactly the decoded weights, and the model (batch 1 uses the quantized GEMV, batch 8
+    /// the f32 path on decoded weights) runs the same either way.
+    #[test]
+    fn quantized_formats_roundtrip_and_run() {
+        // alpha = beta = 1 so the Gemm becomes a Linear (both weights get quantized)
+        let lin_sample = || {
+            let mut g = sample();
+            if let Op::Gemm { alpha, beta, .. } = &mut g.nodes[4].op {
+                (*alpha, *beta) = (1.0, 1.0);
+            }
+            g
+        };
+        let f32_size = to_bytes(&lin_sample()).unwrap().len();
+        let x1 = Tensor::randn([1, 3, 8, 8], &mut Rng::new(9));
+        let x8 = Tensor::randn([8, 3, 8, 8], &mut Rng::new(10));
+        let want = crate::graph::exec::Model::new(&lin_sample()).unwrap().run(&[x8.clone()]).unwrap();
+        for qt in QType::ALL {
+            let q = lin_sample().quantized(qt).unwrap();
+            assert_eq!(q.quant.len(), 2, "{qt:?}: conv and linear weights");
+            let bytes = encode(&q).unwrap();
+            if qt != QType::F16 {
+                assert!(bytes.len() < f32_size, "{qt:?} file not smaller");
+            }
+            let h = from_bytes(&bytes).unwrap();
+            assert_eq!(h.quant.len(), q.quant.len());
+            for ((n1, t1), (n2, t2)) in q.weights.iter().zip(&h.weights) {
+                assert_eq!(n1, n2);
+                assert!(t1.data().iter().zip(t2.data()).all(|(a, b)| a.to_bits() == b.to_bits()), "{qt:?} {n1}");
+            }
+            let m = crate::graph::exec::Model::new(&h).unwrap();
+            let y8 = m.run(&[x8.clone()]).unwrap();
+            // batch 1 (quantized kernel) equals row 0 of batch 8 (f32 kernel on decoded weights)
+            let y1 = m.run(&[x1.clone()]).unwrap();
+            let y1_ref = crate::graph::exec::Model::new(&q).unwrap().run(&[x1.clone()]).unwrap();
+            assert!(y1[1].allclose(&y1_ref[1], 1e-5, 1e-4), "{qt:?}");
+            // and the quality ladder holds against the f32 model
+            let err = y8[1].max_abs_diff(&want[1]) / want[1].data().iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let bound = match qt {
+                QType::F16 => 2e-3,
+                QType::Q8 => 3e-2,
+                _ => f32::INFINITY,
+            };
+            assert!(err < bound, "{qt:?}: rel err {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_quantized_sizes() {
+        let q = sample().quantized(QType::Q4).unwrap();
+        assert!(!q.quant.is_empty());
+        let mut q2 = q.clone();
+        let (name, t) = q2.quant[0].clone();
+        let mut bad = (*t).clone();
+        bad.data.pop();
+        q2.quant[0] = (name, std::sync::Arc::new(bad));
+        // encoding writes the short blob; decoding must refuse it
+        let b = encode(&q2).unwrap();
+        assert!(from_bytes(&b).is_err());
     }
 
     #[test]

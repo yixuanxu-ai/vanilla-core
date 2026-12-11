@@ -11,6 +11,8 @@ pub mod loss;
 pub mod norm;
 pub mod pool;
 pub mod reduce;
+pub mod gptq;
+pub mod quant;
 pub mod vmath;
 
 pub use activation::{activation, log_softmax, relu, softmax, Activation};

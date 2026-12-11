@@ -87,7 +87,7 @@ enum Kern {
     Flatten(i64),
     Reshape(Vec<i64>),
     /// `act(x @ w^T + b)`, `w: [out, in]`
-    Linear { w: Tensor, b: Option<Tensor>, act: Act },
+    Linear { w: Tensor, q: Option<std::sync::Arc<crate::kernels::quant::QTensor>>, b: Option<Tensor>, act: Act },
     /// general Gemm: inputs a, b, [c]
     Gemm { alpha: f32, beta: f32, ta: bool, tb: bool },
     MatMul,
@@ -231,7 +231,7 @@ impl Model {
                     if wt.ndim() != 2 || b.as_ref().is_some_and(|b| b.numel() != wt.dim(0)) {
                         return Err(format!("{}: bad linear weight/bias", n.name));
                     }
-                    Kern::Linear { w: wt, b, act }
+                    Kern::Linear { w: wt, q: g.quant(&n.inputs[1]).cloned(), b, act }
                 }
                 Op::MaxPool { kernel, strides, pads, ceil } => {
                     let nd = kernel.len();
@@ -330,7 +330,7 @@ fn describe(k: &Kern) -> String {
                 Kern::Concat(a) => format!("Concat axis={a}"),
                 Kern::Flatten(a) => format!("Flatten axis={a}"),
                 Kern::Reshape(s) => format!("Reshape {s:?}"),
-                Kern::Linear { w, act, .. } => format!("Linear{:?} act={act:?}", w.dims()),
+                Kern::Linear { w, q, act, .. } => format!("Linear{:?} act={act:?}{}", w.dims(), q.as_ref().map_or(String::new(), |q| format!(" [{}]", q.qt.name()))),
                 Kern::Gemm { .. } => "Gemm".into(),
                 Kern::MatMul => "MatMul".into(),
                 Kern::Softmax(a) => format!("Softmax axis={a}"),
@@ -565,7 +565,9 @@ fn take(st: &Step, vals: &mut [Option<Feat>], k: usize) -> Feat {
 /// Per-channel scale vector if `t` is `[n|1, c, 1, ..]` for a `[n, c, ..]` activation.
 fn channel_vector(t: &Tensor, n: usize, c: usize, rank: usize) -> Option<&[f32]> {
     let d = t.dims();
-    let d: &[usize] = if d.len() == rank { d } else if d.len() + 1 == rank { d } else { return None };
+    if d.len() != rank && d.len() + 1 != rank {
+        return None;
+    }
     let full = d.len() == rank;
     let (lead, ch, rest) = if full { (d[0], d[1], &d[2..]) } else { (1, d[0], &d[1..]) };
     (ch == c && (lead == 1 || lead == n) && rest.iter().all(|&x| x == 1)).then(|| t.data())
@@ -702,12 +704,16 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             }
             Feat::Plain(x.reshape(&d))
         }
-        Kern::Linear { w, b, act } => {
+        Kern::Linear { w, q, b, act } => {
             let x = plain(vals, &ins[0]);
             if x.dim(-1) != w.dim(1) {
                 return Err(format!("linear: input {:?} vs weight {:?}", x.dims(), w.dims()));
             }
-            Feat::Plain(linalg::linear(&x, w, b.as_ref(), *act))
+            // a few rows are bound by weight bandwidth: read the compact form directly
+            match q {
+                Some(q) if x.numel() / w.dim(1) <= linalg::GEMV_MAX_ROWS => Feat::Plain(crate::kernels::quant::linear_q(&x, q, b.as_ref(), *act)),
+                _ => Feat::Plain(linalg::linear(&x, w, b.as_ref(), *act)),
+            }
         }
         Kern::Gemm { alpha, beta, ta, tb } => {
             let (a, b) = (plain(vals, &ins[0]), plain(vals, &ins[1]));
@@ -813,6 +819,7 @@ mod tests {
             ],
             weights: vec![("w".into(), Tensor::randn([16, 16, 3, 3], &mut rng)), ("b".into(), Tensor::randn([16], &mut rng))],
             meta: vec![],
+            quant: vec![],
         };
         let o = crate::graph::opt::optimize(&g).unwrap();
         let ops: Vec<&str> = o.nodes.iter().map(|n| n.op.name()).collect();
@@ -854,6 +861,7 @@ mod tests {
             ],
             weights: vec![("w".into(), w.clone()), ("w2".into(), w2.clone())],
             meta: vec![],
+            quant: vec![],
         };
         let outs = through_vn(&g).run(std::slice::from_ref(&x)).unwrap();
         // reference
