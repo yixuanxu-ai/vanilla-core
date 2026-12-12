@@ -1173,6 +1173,7 @@ mod tests {
     use crate::tensor::rng::Rng;
 
     fn isas() -> Vec<Isa> {
+        #[allow(unused_mut)] // only x86 adds entries
         let mut v = vec![Isa::Scalar];
         #[cfg(target_arch = "x86_64")]
         {

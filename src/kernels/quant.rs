@@ -656,6 +656,163 @@ mod x86 {
     }
 }
 
+/// AArch64 kernels, same scheme as the x86 ones: float codes built in NEON registers
+/// (`fcvtl` for half blocks; block scales use the exact `bits << 13` then `x 2^112`
+/// conversion, valid for every finite half, which is all a loaded tensor can hold), fused
+/// multiply-adds per block.
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{QType, BLOCK};
+    use std::arch::aarch64::*;
+
+    const fn bit_table() -> [[f32; 8]; 256] {
+        let mut t = [[0.0f32; 8]; 256];
+        let mut b = 0;
+        while b < 256 {
+            let mut j = 0;
+            while j < 8 {
+                if (b >> j) & 1 == 1 {
+                    t[b][j] = 1.0;
+                }
+                j += 1;
+            }
+            b += 1;
+        }
+        t
+    }
+    static BITS: [[f32; 8]; 256] = bit_table();
+    const TWO_112: f32 = 5.192_297e33; // 2^112
+
+    #[inline(always)]
+    fn half(h: u16) -> f32 {
+        let v = f32::from_bits(((h & 0x7FFF) as u32) << 13) * TWO_112;
+        if h & 0x8000 != 0 {
+            -v
+        } else {
+            v
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn u8x8_to_f32(v: uint8x8_t) -> [float32x4_t; 2] {
+        let w = vmovl_u8(v);
+        [vcvtq_f32_u32(vmovl_u16(vget_low_u16(w))), vcvtq_f32_u32(vmovl_u16(vget_high_u16(w)))]
+    }
+
+    #[inline(always)]
+    unsafe fn decode(qt: QType, b: *const u8, c: &mut [float32x4_t; 8]) -> (f32, f32) {
+        let hdr = || (half((b as *const u16).read_unaligned()), half((b.add(2) as *const u16).read_unaligned()));
+        match qt {
+            QType::F16 => {
+                // fcvtl / fcvtl2: hardware half -> single (AArch64 baseline FP)
+                for k in 0..4 {
+                    let v = vld1q_u16(b.add(16 * k) as *const u16);
+                    let (lo, hi): (float32x4_t, float32x4_t);
+                    std::arch::asm!("fcvtl {lo:v}.4s, {v:v}.4h", "fcvtl2 {hi:v}.4s, {v:v}.8h", v = in(vreg) v, lo = out(vreg) lo, hi = out(vreg) hi, options(pure, nomem, nostack));
+                    c[2 * k] = lo;
+                    c[2 * k + 1] = hi;
+                }
+                (1.0, 0.0)
+            }
+            QType::Q8 => {
+                let d = half((b as *const u16).read_unaligned());
+                for k in 0..2 {
+                    let v = vld1q_s8(b.add(2 + 16 * k) as *const i8);
+                    let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_s8(vget_high_s8(v)));
+                    c[4 * k] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)));
+                    c[4 * k + 1] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)));
+                    c[4 * k + 2] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)));
+                    c[4 * k + 3] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)));
+                }
+                (d, 0.0)
+            }
+            QType::Q4 => {
+                let v = vld1q_u8(b.add(4));
+                let lo = vandq_u8(v, vdupq_n_u8(15));
+                let hi = vshrq_n_u8::<4>(v);
+                [c[0], c[1]] = u8x8_to_f32(vget_low_u8(lo));
+                [c[2], c[3]] = u8x8_to_f32(vget_high_u8(lo));
+                [c[4], c[5]] = u8x8_to_f32(vget_low_u8(hi));
+                [c[6], c[7]] = u8x8_to_f32(vget_high_u8(hi));
+                hdr()
+            }
+            QType::Q2 => {
+                let v = vld1_u8(b.add(4));
+                let m = vdup_n_u8(3);
+                [c[0], c[1]] = u8x8_to_f32(vand_u8(v, m));
+                [c[2], c[3]] = u8x8_to_f32(vand_u8(vshr_n_u8::<2>(v), m));
+                [c[4], c[5]] = u8x8_to_f32(vand_u8(vshr_n_u8::<4>(v), m));
+                [c[6], c[7]] = u8x8_to_f32(vshr_n_u8::<6>(v));
+                hdr()
+            }
+            QType::Q1 => {
+                for k in 0..4 {
+                    let t = BITS[*b.add(4 + k) as usize].as_ptr();
+                    c[2 * k] = vld1q_f32(t);
+                    c[2 * k + 1] = vld1q_f32(t.add(4));
+                }
+                let (d, m) = hdr();
+                (2.0 * d, m - d)
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn row_dot<const R: usize>(qt: QType, q: *const u8, nblk: usize, x: *const f32, kp: usize, xsum: &[f32]) -> [f32; R] {
+        let bb = qt.block_bytes();
+        let mut acc = [vdupq_n_f32(0.0); R];
+        let mut msum = [0.0f32; R];
+        let mut c = [vdupq_n_f32(0.0); 8];
+        for b in 0..nblk {
+            let (d, m) = decode(qt, q.add(b * bb), &mut c);
+            for r in 0..R {
+                let xr = x.add(r * kp + b * BLOCK);
+                let mut s0 = vmulq_f32(c[0], vld1q_f32(xr));
+                let mut s1 = vmulq_f32(c[1], vld1q_f32(xr.add(4)));
+                for k in (2..8).step_by(2) {
+                    s0 = vfmaq_f32(s0, c[k], vld1q_f32(xr.add(4 * k)));
+                    s1 = vfmaq_f32(s1, c[k + 1], vld1q_f32(xr.add(4 * k + 4)));
+                }
+                acc[r] = vfmaq_n_f32(acc[r], vaddq_f32(s0, s1), d);
+                msum[r] += m * xsum[r * nblk + b];
+            }
+        }
+        let mut out = [0.0f32; R];
+        for r in 0..R {
+            out[r] = vaddvq_f32(acc[r]) + msum[r];
+        }
+        out
+    }
+
+    /// Output columns `o0..o1` for `rows` padded input rows; `out: [rows][o1 - o0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qgemv_range(qt: QType, q: &[u8], rb: usize, x: &[f32], xsum: &[f32], rows: usize, kp: usize, o0: usize, o1: usize, out: &mut [f32]) {
+        let nblk = kp / BLOCK;
+        let n = o1 - o0;
+        assert!(q.len() >= o1 * rb && x.len() >= rows * kp && xsum.len() >= rows * nblk);
+        for o in o0..o1 {
+            // SAFETY: bounds checked above; NEON is part of the AArch64 baseline.
+            unsafe {
+                let row = q.as_ptr().add(o * rb);
+                macro_rules! go {
+                    ($r:literal) => {{
+                        let v = row_dot::<$r>(qt, row, nblk, x.as_ptr(), kp, xsum);
+                        for r in 0..$r {
+                            out[r * n + o - o0] = v[r];
+                        }
+                    }};
+                }
+                match rows {
+                    1 => go!(1),
+                    2 => go!(2),
+                    3 => go!(3),
+                    _ => go!(4),
+                }
+            }
+        }
+    }
+}
+
 /// `y = act(x @ w^T + b)` with `x: [rows, k]` (rows <= 4) and a quantized `w: [out, k]`,
 /// reading the weights in their stored format.
 pub fn linear_q(x: &Tensor, w: &QTensor, b: Option<&Tensor>, act: Act) -> Tensor {
@@ -678,7 +835,9 @@ pub fn linear_q(x: &Tensor, w: &QTensor, b: Option<&Tensor>, act: Act) -> Tensor
     let xsum: Vec<f32> = xp.chunks_exact(BLOCK).map(|c| c.iter().sum()).collect();
     #[cfg(target_arch = "x86_64")]
     let simd = x86::available();
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let simd = true;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let simd = false;
     let _ = (&xsum, nblk);
     let per = ((64 * 1024) / rb.max(1)).clamp(1, 256);
@@ -693,6 +852,8 @@ pub fn linear_q(x: &Tensor, w: &QTensor, b: Option<&Tensor>, act: Act) -> Tensor
             unsafe {
                 x86::qgemv_range(w.qt, &w.data, rb, &xp, &xsum, rows, kp, o0, o1, &mut tmp)
             };
+            #[cfg(target_arch = "aarch64")]
+            arm::qgemv_range(w.qt, &w.data, rb, &xp, &xsum, rows, kp, o0, o1, &mut tmp);
         } else {
             qgemv_range(w.qt, &w.data, rb, &xp, rows, k, kp, o0, o1, &mut tmp);
         }

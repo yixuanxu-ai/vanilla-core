@@ -30,6 +30,19 @@ thread count and workloads, in interleaved rounds.
   ResNet-18/20 even beat PyTorch on the M2's *GPU*. Still behind: max-pool (0.27x vs ONNX
   Runtime), and small GEMMs and 1×1 convs vs PyTorch, which calls Apple's Accelerate (that
   ignores the thread setting, so PyTorch's "1 thread" GEMM numbers use the AMX unit at full speed).
+* 🧁 **Whole models through the `.vn` runtime vs ONNX Runtime 1.32** (12 torchvision
+  models, batch 1, interleaved; the same `.vn` files, made on x86, run unchanged everywhere):
+  * 🍎 **Apple M2: faster on 7 of 11 at 4 threads** (ResNet-18 **2.27x**, ResNet-50 2.02x,
+    DenseNet-121 1.54x, AlexNet 1.53x, SqueezeNet 1.51x; MobileNets/EfficientNet/RegNet
+    0.81–0.95x) and **9 of 11 at 1 thread** (ResNet-18 **4.39x**, DenseNet-121 3.68x).
+  * 💻 **Ryzen 5 4650U** (AVX2+FMA): behind, 0.60–1.08x at 6 threads and 0.46–0.94x at
+    1 thread. Convs reach only ~35–50 GFLOP/s per core there (of ~128 peak) and depthwise
+    convs ~6: the blocked tiles are tuned for AVX without FMA so far. Next on the list.
+  * Fine-tuning ResNet-18 is faster than PyTorch on all three machines: **1.81x on the M2**
+    (158 vs 286 ms/step), **1.28x on the Ryzen** (6 threads), 1.37x on the Ivy Bridge.
+  * Quantized batch-1 linear layers beat fp32 on every machine and format at full thread
+    count: 1.7–5.1x on the Ryzen, 1.9–2.6x on the M2 (NEON kernels), 2.0–3.4x on Ivy Bridge.
+    Tables: `bench/results/zoo-*.md`, `finetune-*.jsonl`, `qgemv-*.txt`.
 * 🖥️ **x86, local Intel Ivy Bridge (4 cores, AVX without FMA)**, 12 torchvision models
   through the new graph runtime vs ONNX Runtime 1.32, batch 1, interleaved: at 4 threads
   vanilla-core **wins on ResNet-18 (1.04x), ResNet-50 (1.02x), VGG-11 (1.04x),
@@ -79,7 +92,8 @@ thread count and workloads, in interleaved rounds.
   f16 and q8 are lossless; q4 is lossless on ResNet-18 and costs 1–6 points elsewhere;
   q2 and q1 are not usable without quantization-aware training (full table, including
   plain rounding: `bench/results/formats-accuracy-imagenette.md`). Batch-1 linear layers
-  read the compact weights directly: **2.4–3.4x faster than fp32** for every format
+  read the compact weights directly (AVX/F16C and NEON kernels): **2.4–3.4x faster than
+  fp32** on Ivy Bridge for every format
   (e.g. a 4096×25088 layer: 35.4 ms fp32 → 10.6 ms q8, 12.0 ms q4 at 4 threads). Convs run
   on decoded weights at fp32 speed.
 

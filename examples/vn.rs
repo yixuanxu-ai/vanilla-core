@@ -125,7 +125,7 @@ fn main() {
                     worst = worst.max(v.iter().zip(t).fold(0.0f64, |a, (&p, &q)| a.max((p - q).abs() as f64)) / scale);
                 }
             }
-            println!(r#"{{"model": "{}", "images": {n}, "top1": {:.2}, "top1_agree_torch": {:.2}, "torch_top1_in_top5": {:.2}, "max_rel_logit_err": {worst:.3e}}}"#, args[1], 100.0 * correct as f64 / n as f64, 100.0 * agree as f64 / n as f64, 100.0 * top5 as f64 / n as f64);
+            println!(r#"{{"model": {:?}, "images": {n}, "top1": {:.2}, "top1_agree_torch": {:.2}, "torch_top1_in_top5": {:.2}, "max_rel_logit_err": {worst:.3e}}}"#, args[1], 100.0 * correct as f64 / n as f64, 100.0 * agree as f64 / n as f64, 100.0 * top5 as f64 / n as f64);
         }
         Some("check") => {
             let m = model(&args[1]);
@@ -137,7 +137,7 @@ fn main() {
             let (ta, tr, tag, _) = compare(&t32, &t64);
             let (xa, _, xag, _) = compare(&y, &t32);
             println!(
-                r#"{{"model": "{}", "vanilla_max_abs_err": {va:.3e}, "vanilla_rel_err": {vr:.3e}, "torch32_max_abs_err": {ta:.3e}, "torch32_rel_err": {tr:.3e}, "vanilla_vs_torch32": {xa:.3e}, "top1_agree_vanilla": "{vag}/{rows}", "top1_agree_torch32": "{tag}/{rows}", "top1_vanilla_vs_torch32": "{xag}/{rows}"}}"#,
+                r#"{{"model": {:?}, "vanilla_max_abs_err": {va:.3e}, "vanilla_rel_err": {vr:.3e}, "torch32_max_abs_err": {ta:.3e}, "torch32_rel_err": {tr:.3e}, "vanilla_vs_torch32": {xa:.3e}, "top1_agree_vanilla": "{vag}/{rows}", "top1_agree_torch32": "{tag}/{rows}", "top1_vanilla_vs_torch32": "{xag}/{rows}"}}"#,
                 args[1]
             );
         }
@@ -198,7 +198,7 @@ fn main() {
                 ts.push(t.elapsed().as_secs_f64() * 1e3);
             }
             ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!(r#"{{"framework": "vanilla-core", "model": "{}", "shape": "{}", "threads": {}, "median_ms": {:.4}, "min_ms": {:.4}, "iters": {}}}"#, args[1], args[2], parallel::num_threads(), ts[ts.len() / 2], ts[0], ts.len());
+            println!(r#"{{"framework": "vanilla-core", "model": {:?}, "shape": {:?}, "threads": {}, "median_ms": {:.4}, "min_ms": {:.4}, "iters": {}}}"#, args[1], args[2], parallel::num_threads(), ts[ts.len() / 2], ts[0], ts.len());
         }
         _ => {
             eprintln!("usage: vn convert|plan|check|bench ... (see examples/vn.rs)");

@@ -1,0 +1,4 @@
+{"framework": "pytorch", "threads": 4, "batch": 16, "steps": 32, "median_step_ms": 285.7462500105612, "final_loss": 2.053165912628174, "val_top1": 30.799999833106995}
+{"framework": "pytorch", "threads": 4, "batch": 16, "steps": 32, "median_step_ms": 286.13741701701656, "final_loss": 2.053165912628174, "val_top1": 30.799999833106995}
+{"framework": "vanilla-core", "threads": 4, "batch": 16, "steps": 32, "median_step_ms": 158.60, "final_loss": 1.6626, "val_top1": 34.20}
+{"framework": "vanilla-core", "threads": 4, "batch": 16, "steps": 32, "median_step_ms": 157.87, "final_loss": 1.6626, "val_top1": 34.20}
