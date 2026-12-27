@@ -6,6 +6,7 @@
 //! vn quantize MODEL.vn OUT.vn f16|q8|q4|q2|q1 [--calib IMAGES.vt]
 //! vn plan    MODEL.(vn|onnx)                      # the fused execution plan
 //! vn check   MODEL.(vn|onnx) REF.vt               # accuracy vs float64 PyTorch (bench/zoo.py)
+//! vn profile MODEL.(vn|onnx) N,C,H,W [TOP] [--all] [--reps R]  # time per step (VANILLA_NUM_THREADS)
 //! vn bench   MODEL.(vn|onnx) N,C,H,W [--threads T] [--min-time S]
 //! ```
 
@@ -149,7 +150,7 @@ fn main() {
             for _ in 0..2 {
                 m.run1(&x).unwrap();
             }
-            let reps = 5;
+            let reps = args.iter().position(|a| a == "--reps").map(|i| args[i + 1].parse().unwrap()).unwrap_or(5);
             let mut per_step: Vec<(String, String, f64)> = Vec::new();
             for r in 0..reps {
                 let (_, p) = m.run_profiled(std::slice::from_ref(&x)).unwrap();
@@ -174,6 +175,13 @@ fn main() {
             println!("total {total:.2} ms per run");
             for (k, (t, n)) in kv {
                 println!("  {k:<16} {t:8.2} ms  {:5.1}%  ({n} steps)", 100.0 * t / total);
+            }
+            if args.iter().any(|a| a == "--all") {
+                // every step in order, tab-separated, for bench/profile_vs_ort.py
+                for (n, d, t) in &per_step {
+                    println!("STEP\t{n}\t{:.4}\t{d}", t / reps as f64);
+                }
+                return;
             }
             let mut steps: Vec<_> = per_step.iter().map(|(n, d, t)| (n, d, t / reps as f64)).collect();
             steps.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());

@@ -1,0 +1,21 @@
+# The gate's models: <name> <path> <hash of the file>. Paths under bench/out/ are not in git: gate/ is written by
+# vanilla (pedestrians: the trained detector of examples/pedestrians.py; every-layer: one of each engine layer),
+# zoo/ and real/ by bench/models.py and bench/real.py. A file whose hash differs is reported, never compared.
+pedestrians bench/out/gate/pedestrians.vn 111559bccebd5c1b6f5a1f8ad00b8f19
+quickstart bench/out/gate/quickstart.vn 9b67a123a69207e60139aa8b34a36844
+scoop-blocks bench/out/gate/scoop-blocks.vn 2b3e5b5431194939ccb4e2f1f8ad94d5
+every-layer bench/out/gate/every-layer.vn 9411e13c23bd8fbfcb2fd7fc127bebca
+resnet18 bench/out/zoo/resnet18.vn 6694f74c673b47770e9a303010b454a1
+mobilenet_v2 bench/out/zoo/mobilenet_v2.vn 4797f4eea763721844bc4913386328a0
+mobilenet_v3_small bench/out/zoo/mobilenet_v3_small.vn 0774bc37e37a5c1680355b07e47cd730
+efficientnet_b0 bench/out/zoo/efficientnet_b0.vn 2075d8f221d32a90f82f9fd17c032bda
+regnet_y_400mf bench/out/zoo/regnet_y_400mf.vn 8f369b9496fc4bd9feb245b17445b992
+squeezenet1_1 bench/out/zoo/squeezenet1_1.vn 4f4f4ece80fc894e865b7494b23a88b9
+mnasnet1_0 bench/out/zoo/mnasnet1_0.vn 10d6f222b87141c3ed1ac25a96991eab
+densenet121 bench/out/zoo/densenet121.vn baf2ad8ec97e7ebf4872059b85908092
+resnet18.f16 bench/out/real/q/resnet18.f16.vn 087870064c96787c05d38e9d327a8653
+resnet18.q8 bench/out/real/q/resnet18.q8.vn b785bda0f56f3f5053851862b2ef9080
+resnet18.q4g bench/out/real/q/resnet18.q4g.vn 206b285bfc0ba6e11d48dda5b6e16c8a
+mobilenet_v2.q4 bench/out/real/q/mobilenet_v2.q4.vn 24095bd144e256bfcbb1122409178377
+mobilenet_v2.q2 bench/out/real/q/mobilenet_v2.q2.vn 93e0844880ec7979ac0f7d18c285b9c3
+mobilenet_v2.q1g bench/out/real/q/mobilenet_v2.q1g.vn 683e49bce0b1f7fc76e201b27e56779a

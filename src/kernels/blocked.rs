@@ -1092,6 +1092,56 @@ pub fn channel_scale(mut x: Blocked, s: &[f32]) -> Blocked {
     x
 }
 
+/// `v * 1.0`, bit for bit, without the multiply: every value is itself, except that a signalling
+/// NaN comes out quiet (payload kept), as the multiply's would on x86 and Arm.
+#[inline(always)]
+pub fn times_one(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(v.to_bits() | 0x0040_0000)
+    } else {
+        v
+    }
+}
+
+/// Nearest-neighbour upsampling by whole factors (each pixel repeated `fh x fw` times), in either
+/// layout: `[n, c, h, w]` plain or `[n, cb, h, w, 8]` blocked (`lanes` = 1 or 8). The values are
+/// [`times_one`] of the input: the same bits as the `reshape * ones` form models are saved with.
+pub fn upsample_planes(src: &[f32], planes: usize, h: usize, w: usize, lanes: usize, fh: usize, fw: usize) -> Vec<f32> {
+    let (oh, ow) = (h * fh, w * fw);
+    let (ip, op) = (h * w * lanes, oh * ow * lanes);
+    let mut out = vec![0.0f32; planes * op];
+    let o = SyncPtr(out.as_mut_ptr());
+    parallel_for(planes, |p| {
+        // SAFETY: each task writes its own output plane.
+        let dst = unsafe { std::slice::from_raw_parts_mut(o.get().add(p * op), op) };
+        let plane = &src[p * ip..(p + 1) * ip];
+        let row = ow * lanes;
+        for y in 0..h {
+            let first = y * fh * row;
+            for x in 0..w {
+                let px = &plane[(y * w + x) * lanes..(y * w + x + 1) * lanes];
+                for r in 0..fw {
+                    let at = first + (x * fw + r) * lanes;
+                    for (d, v) in dst[at..at + lanes].iter_mut().zip(px) {
+                        *d = times_one(*v);
+                    }
+                }
+            }
+            for r in 1..fh {
+                dst.copy_within(first..first + row, first + r * row);
+            }
+        }
+    });
+    out
+}
+
+/// [`upsample_planes`] on a blocked tensor (padded lanes stay zero).
+pub fn upsample(x: &Blocked, fh: usize, fw: usize) -> Blocked {
+    let (n, cb, h, w) = (x.n(), x.cb(), x.h(), x.w());
+    let data = upsample_planes(x.t.data(), n * cb, h, w, CB, fh, fw);
+    Blocked { t: Tensor::from_vec(data, vec![n, cb, h * fh, w * fw, CB]), c: x.c }
+}
+
 /// Can [`max_pool`] run these parameters? (2-d, floor mode.)
 pub fn pool_supported(p: &PoolParams) -> bool {
     !p.ceil_mode && p.kernel[0] == 1 && p.padding[1] < p.kernel[1] && p.padding[2] < p.kernel[2]

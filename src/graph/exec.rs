@@ -93,6 +93,10 @@ enum Kern {
     MatMul,
     Softmax(i64),
     Identity,
+    /// `reshape(x, [-1, c, h, 1, w, 1]) * ones[1, 1, 1, fh, 1, fw]` reshaped to `[-1, c, h*fh, w*fw]` (how pyvanilla
+    /// writes nearest upsampling), as one copy that stays in the blocked layout. Same bits; an input of any other
+    /// shape runs the three original ops.
+    Upsample { c: usize, h: usize, w: usize, fh: usize, fw: usize, a: Vec<i64>, ones: Tensor, ones_first: bool, b: Vec<i64> },
 }
 
 struct Step {
@@ -271,6 +275,8 @@ impl Model {
             }
             steps.push(Step { name: n.name.clone(), kern, ins, out: s, free: vec![] });
         }
+        let graph_outputs: Vec<usize> = g.outputs.iter().filter_map(|o| slot.get(o).copied()).collect();
+        fuse_upsample(&mut steps, &graph_outputs);
         let mut outputs = Vec::new();
         for o in &g.outputs {
             outputs.push((
@@ -335,6 +341,7 @@ fn describe(k: &Kern) -> String {
                 Kern::MatMul => "MatMul".into(),
                 Kern::Softmax(a) => format!("Softmax axis={a}"),
                 Kern::Identity => "Identity".into(),
+                Kern::Upsample { fh, fw, .. } => format!("Upsample {fh}x{fw}"),
             }
         }
     }
@@ -417,6 +424,72 @@ impl Model {
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
+
+/// ONNX Reshape (`0` copies a dim, `-1` is inferred).
+fn reshape(x: Tensor, shape: &[i64]) -> Result<Tensor> {
+    let mut d = Vec::with_capacity(shape.len());
+    for (i, &s) in shape.iter().enumerate() {
+        d.push(match s {
+            0 => *x.dims().get(i).ok_or("reshape: 0 copies a missing dim")?,
+            -1 => usize::MAX,
+            s if s > 0 => s as usize,
+            _ => return Err(format!("reshape: bad dim {s}")),
+        });
+    }
+    let known: usize = d.iter().filter(|&&v| v != usize::MAX).product();
+    if (d.contains(&usize::MAX) && (known == 0 || x.numel() % known != 0)) || (!d.contains(&usize::MAX) && known != x.numel()) {
+        return Err(format!("cannot reshape {:?} to {shape:?}", x.dims()));
+    }
+    Ok(x.reshape(&d))
+}
+
+/// Find `Reshape [-1, c, h, 1, w, 1] -> Mul (a constant [1, 1, 1, fh, 1, fw], every value exactly 1.0) -> Reshape
+/// [-1, c, h*fh, w*fw]`, consecutive, with the two middle values used nowhere else, and make it one [`Kern::Upsample`].
+fn fuse_upsample(steps: &mut Vec<Step>, graph_outputs: &[usize]) {
+    let uses = |steps: &[Step], v: usize| steps.iter().map(|s| s.ins.iter().filter(|i| matches!(i, Src::Val(x) if *x == v)).count()).sum::<usize>() + graph_outputs.iter().filter(|&&o| o == v).count();
+    let mut i = 0;
+    while i + 2 < steps.len() {
+        let found = {
+            let (sa, sm, sb) = (&steps[i], &steps[i + 1], &steps[i + 2]);
+            match (&sa.kern, &sm.kern, &sb.kern) {
+                (Kern::Reshape(a), Kern::Binary(BinOp::Mul), Kern::Reshape(b)) if sa.ins.len() == 1 && sm.ins.len() == 2 && sb.ins.len() == 1 => {
+                    let ones = match (&sm.ins[0], &sm.ins[1]) {
+                        (Src::Val(v), Src::Const(t)) if *v == sa.out => Some((t, false)),
+                        (Src::Const(t), Src::Val(v)) if *v == sa.out => Some((t, true)),
+                        _ => None,
+                    };
+                    match (a.as_slice(), b.as_slice(), ones) {
+                        (&[-1, c, h, 1, w, 1], &[-1, c2, oh, ow], Some((t, ones_first))) if c > 0 && h > 0 && w > 0 && c2 == c => match *t.dims() {
+                            [1, 1, 1, fh, 1, fw]
+                                if fh > 0
+                                    && fw > 0
+                                    && oh == h * fh as i64
+                                    && ow == w * fw as i64
+                                    && t.data().iter().all(|v| v.to_bits() == 1.0f32.to_bits())
+                                    && matches!(sb.ins[0], Src::Val(v) if v == sm.out)
+                                    && uses(steps, sa.out) == 1
+                                    && uses(steps, sm.out) == 1 =>
+                            {
+                                Some(Kern::Upsample { c: c as usize, h: h as usize, w: w as usize, fh, fw, a: a.clone(), ones: t.clone(), ones_first, b: b.clone() })
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(kern) = found {
+            let x = steps[i].ins[0].clone();
+            let name = steps[i].name.strip_suffix('a').unwrap_or(&steps[i].name).to_string();
+            let out = steps[i + 2].out;
+            steps.drain(i..i + 3);
+            steps.insert(i, Step { name, kern, ins: vec![x], out, free: vec![] });
+        }
+        i += 1;
+    }
+}
 
 fn get<'a>(vals: &'a [Option<Feat>], s: &'a Src) -> std::borrow::Cow<'a, Feat> {
     match s {
@@ -687,22 +760,21 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             let outer: usize = x.dims()[..a].iter().product();
             Feat::Plain(x.reshape(&[outer, x.numel() / outer.max(1)]))
         }
-        Kern::Reshape(shape) => {
-            let x = plain(vals, &ins[0]);
-            let mut d = Vec::with_capacity(shape.len());
-            for (i, &s) in shape.iter().enumerate() {
-                d.push(match s {
-                    0 => *x.dims().get(i).ok_or("reshape: 0 copies a missing dim")?,
-                    -1 => usize::MAX,
-                    s if s > 0 => s as usize,
-                    _ => return Err(format!("reshape: bad dim {s}")),
-                });
+        Kern::Reshape(shape) => Feat::Plain(reshape(plain(vals, &ins[0]), shape)?),
+        Kern::Upsample { c, h, w, fh, fw, a, ones, ones_first, b } => {
+            let x = get(vals, &ins[0]);
+            let d = x.dims();
+            if d.len() == 4 && d[1..] == [*c, *h, *w] && d[0] > 0 {
+                match &*x {
+                    Feat::Blocked(bx) => Feat::Blocked(blocked::upsample(bx, *fh, *fw)),
+                    Feat::Plain(t) => Feat::Plain(Tensor::from_vec(blocked::upsample_planes(t.data(), d[0] * c, *h, *w, 1, *fh, *fw), vec![d[0], *c, h * fh, w * fw])),
+                }
+            } else {
+                // any other shape: the three original ops
+                let t = reshape(x.to_plain(), a)?;
+                let t = if *ones_first { binary(BinOp::Mul, ones, &t) } else { binary(BinOp::Mul, &t, ones) };
+                Feat::Plain(reshape(t, b)?)
             }
-            let known: usize = d.iter().filter(|&&v| v != usize::MAX).product();
-            if (d.contains(&usize::MAX) && (known == 0 || x.numel() % known != 0)) || (!d.contains(&usize::MAX) && known != x.numel()) {
-                return Err(format!("cannot reshape {:?} to {shape:?}", x.dims()));
-            }
-            Feat::Plain(x.reshape(&d))
         }
         Kern::Linear { w, q, b, act } => {
             let x = plain(vals, &ins[0]);
@@ -833,6 +905,81 @@ mod tests {
         let gate = map(&pool::global_avg_pool(&hsw), |v| 1.0 / (1.0 + (-v).exp()));
         let want = binary(BinOp::Mul, &hsw, &gate);
         assert!(got.allclose(&want, 1e-5, 1e-6), "max diff {}", got.max_abs_diff(&want));
+    }
+
+    /// The `reshape * ones -> reshape` upsampling pyvanilla writes becomes one step, and its output has the same
+    /// bits as the three ops: blocked and plain inputs, special values, and an input shape the fast path does not take.
+    #[test]
+    fn upsample_pattern_fuses_bit_identically() {
+        let nd = |name: &str, op: Op, ins: &[&str], out: &str| Node { name: name.into(), op, inputs: ins.iter().map(|s| s.to_string()).collect(), outputs: vec![out.into()] };
+        let conv = |pad: usize| Op::Conv { strides: vec![1, 1], pads: vec![pad; 4], dilations: vec![1, 1], groups: 1, act: Act::None };
+        let mut rng = Rng::new(9);
+        let (c, h, w) = (12, 5, 6);
+        let weights: Vec<(String, Tensor)> = vec![
+            ("w1".into(), Tensor::randn([c, c, 3, 3], &mut rng)),
+            ("b1".into(), Tensor::randn([c], &mut rng)),
+            ("w2".into(), Tensor::randn([c, c, 1, 1], &mut rng)),
+            ("b2".into(), Tensor::randn([c], &mut rng)),
+            ("w3".into(), Tensor::randn([5, c, 1, 1], &mut rng)),
+            ("b3".into(), Tensor::randn([5], &mut rng)),
+            ("ones".into(), Tensor::from_vec(vec![1.0; 6], vec![1, 1, 1, 2, 1, 3])),
+        ];
+        // blocked: conv -> conv -> upsample -> conv; plain: the graph input itself is upsampled
+        let graph = |up_in: &str, input: Vec<i64>, extra_out: bool| {
+            let mut outputs = vec!["y".to_string(), "u".to_string()];
+            if extra_out {
+                outputs.push("ua".into()); // the middle value is used elsewhere: nothing may be fused
+            }
+            Graph {
+                inputs: vec![("x".into(), input)],
+                outputs,
+                nodes: vec![
+                    nd("c1", conv(1), &["x", "w1", "b1"], "a"),
+                    nd("c2", conv(0), &["a", "w2", "b2"], "bb"),
+                    nd("upa", Op::Reshape { shape: vec![-1, c as i64, h as i64, 1, w as i64, 1] }, &[up_in], "ua"),
+                    nd("upb", Op::Mul, &["ua", "ones"], "ub"),
+                    nd("upc", Op::Reshape { shape: vec![-1, c as i64, 2 * h as i64, 3 * w as i64] }, &["ub"], "u"),
+                    nd("c3", conv(0), &["u", "w3", "b3"], "y"),
+                ],
+                weights: weights.clone(),
+                meta: vec![],
+                quant: vec![],
+            }
+        };
+        let bits = |t: &Tensor| t.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let mut x = Tensor::randn([2, c, h, w], &mut rng);
+        let specials = [f32::NAN, f32::from_bits(0x7f80_0001), f32::from_bits(0xff80_1234), -0.0, 1e-41, -1e-45, f32::INFINITY, f32::NEG_INFINITY, f32::MAX];
+        for (i, v) in specials.iter().enumerate() {
+            x.data_mut()[i * 37] = *v;
+        }
+        for (up_in, input) in [("bb", vec![-1, c as i64, h as i64, w as i64]), ("x", vec![-1, c as i64, h as i64, w as i64]), ("x", vec![])] {
+            let fused = Model::new(&graph(up_in, input.clone(), false)).unwrap();
+            let plain = Model::new(&graph(up_in, input.clone(), true)).unwrap();
+            assert!(fused.summary().contains("Upsample 2x3"), "{}", fused.summary());
+            assert!(!plain.summary().contains("Upsample"), "{}", plain.summary());
+            let xs = if input.is_empty() { x.reshape(&[2, c * h * w]) } else { x.clone() }; // [2, 360]: the fallback
+            if input.is_empty() {
+                // the convs cannot take a 2-d input, so only check the upsample's own output
+                let g = |extra| {
+                    let mut g = graph(up_in, input.clone(), extra);
+                    g.nodes.retain(|n| n.name.starts_with("up"));
+                    g.outputs = if extra { vec!["u".into(), "ua".into()] } else { vec!["u".into()] };
+                    Model::new(&g).unwrap()
+                };
+                let (a, b) = (g(false).run(&[xs.clone()]).unwrap(), g(true).run(&[xs.clone()]).unwrap());
+                assert_eq!(bits(&a[0]), bits(&b[0]), "fallback");
+                continue;
+            }
+            let (a, b) = (fused.run(&[xs.clone()]).unwrap(), plain.run(&[xs]).unwrap());
+            for k in 0..2 {
+                assert_eq!(a[k].dims(), b[k].dims());
+                assert_eq!(bits(&a[k]), bits(&b[k]), "{up_in}: output {k}");
+            }
+        }
+        // a constant that is not exactly 1.0 is never taken for ones
+        let mut g = graph("bb", vec![-1, c as i64, h as i64, w as i64], false);
+        g.weights.last_mut().unwrap().1 = Tensor::from_vec(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0000001], vec![1, 1, 1, 2, 1, 3]);
+        assert!(!Model::new(&g).unwrap().summary().contains("Upsample"));
     }
 
     /// Ops the exporter never produces, against straightforward references.
