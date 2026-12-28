@@ -550,6 +550,10 @@ impl GpuModel<'_> {
                     BinOp::Mul => 2,
                     BinOp::Div => 3,
                 };
+                if a.dims == b.dims && a.numel() % 4 == 0 {
+                    e(launch_n(&o.binary_same4, a.numel() / 4, &[Arg::Ptr(a.ptr()), Arg::Ptr(b.ptr()), Arg::Ptr(y.ptr()), Arg::U32(code), u(a.numel() / 4)]))?;
+                    return Ok(y);
+                }
                 e(launch_n(
                     &o.binary4,
                     y.numel(),
@@ -569,8 +573,14 @@ impl GpuModel<'_> {
                 let y = alloc(od.clone())?;
                 let inner_y: usize = od[a..].iter().product();
                 let mut off = 0;
+                let vec4 = inner_y % 4 == 0 && xs.iter().all(|x| x.dims[a..].iter().product::<usize>() % 4 == 0);
                 for x in xs {
                     let inner_x: usize = x.dims[a..].iter().product();
+                    if vec4 {
+                        e(launch_n(&o.concat_part4, x.numel() / 4, &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(x.numel() / 4), u(inner_x / 4), u(inner_y / 4), u(off / 4)]))?;
+                        off += inner_x;
+                        continue;
+                    }
                     e(launch_n(&o.concat_part, x.numel(), &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(x.numel()), u(inner_x), u(inner_y), u(off)]))?;
                     off += inner_x;
                 }
@@ -593,6 +603,10 @@ impl GpuModel<'_> {
                     return self.on_cpu(i, vals);
                 }
                 let y = alloc(vec![x.dims[0], *c, h * fh, w * fw])?;
+                if (w * fw) % 4 == 0 {
+                    e(launch_n(&o.upsample4, y.numel() / 4, &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel() / 4), u(*h), u(*w), u(*fh), u(*fw)]))?;
+                    return Ok(y);
+                }
                 e(launch_n(&o.upsample, y.numel(), &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel()), u(*h), u(*w), u(*fh), u(*fw)]))?;
                 y
             }
@@ -603,6 +617,10 @@ impl GpuModel<'_> {
                 let mut od = x.dims.clone();
                 od[a] = e2 - s;
                 let y = alloc(od)?;
+                if inner % 4 == 0 {
+                    e(launch_n(&o.slice4, y.numel() / 4, &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel() / 4), u(x.dims[a] * inner / 4), u((e2 - s) * inner / 4), u(s * inner / 4)]))?;
+                    return Ok(y);
+                }
                 e(launch_n(&o.slice, y.numel(), &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel()), u(x.dims[a] * inner), u((e2 - s) * inner), u(s * inner)]))?;
                 y
             }

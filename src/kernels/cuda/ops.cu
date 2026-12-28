@@ -918,3 +918,38 @@ extern "C" __global__ void vk_permute(const float* __restrict__ x, float* __rest
         y[i] = __ldg(x + (size_t)r * s0 + (size_t)i1 * s1 + (size_t)i2 * s2 + (size_t)i3 * s3 + (size_t)i4 * s4 + (size_t)i5 * s5);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 16-byte versions of the data-movement kernels (sizes and offsets in float4 units; the caller checks divisibility).
+// ---------------------------------------------------------------------------------------------------------------------
+extern "C" __global__ void vk_concat_part4(const float4* __restrict__ x, float4* y, unsigned n4, unsigned inner_x4, unsigned inner_y4, unsigned off4) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+        const unsigned o = i / inner_x4, j = i - o * inner_x4;
+        y[(size_t)o * inner_y4 + off4 + j] = __ldg(x + i);
+    }
+}
+
+extern "C" __global__ void vk_slice4(const float4* __restrict__ x, float4* __restrict__ y, unsigned total4, unsigned n4, unsigned m4, unsigned off4) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total4; i += gridDim.x * blockDim.x) {
+        const unsigned o = i / m4, r = i - o * m4;
+        y[i] = __ldg(x + (size_t)o * n4 + off4 + r);
+    }
+}
+
+// a op b, same shape
+extern "C" __global__ void vk_binary_same4(const float4* __restrict__ a, const float4* __restrict__ b, float4* y, int op, unsigned n4) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+        const float4 p = __ldg(a + i), q = __ldg(b + i);
+        y[i] = make_float4(binop(p.x, q.x, op), binop(p.y, q.y, op), binop(p.z, q.z, op), binop(p.w, q.w, op));
+    }
+}
+
+// nearest upsampling, 4 outputs of a row per thread (ow % 4 == 0)
+extern "C" __global__ void vk_upsample4(const float* __restrict__ x, float4* y, unsigned n4, unsigned h, unsigned w, unsigned fh, unsigned fw) {
+    const unsigned oh = h * fh, ow4 = w * fw / 4;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+        const unsigned ox = (i % ow4) * 4, r = i / ow4, oy = r % oh, p = r / oh;
+        const float* row = x + ((size_t)p * h + oy / fh) * w;
+        y[i] = make_float4(__ldg(row + ox / fw), __ldg(row + (ox + 1) / fw), __ldg(row + (ox + 2) / fw), __ldg(row + (ox + 3) / fw));
+    }
+}
