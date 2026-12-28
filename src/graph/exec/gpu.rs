@@ -893,6 +893,48 @@ mod tests {
         eprintln!("random_convs_match_cpu: {ran} cases");
     }
 
+    /// Every weight format (f16, q8, q4, q2, q1): the GPU runs the quantized model's values, as the CPU does.
+    #[test]
+    fn quantized_models_match_cpu() {
+        if Gpu::get().is_err() {
+            return;
+        }
+        let mut rng = Rng::new(9);
+        let conv = |s: usize| Op::Conv { strides: vec![s; 2], pads: vec![1; 4], dilations: vec![1; 2], groups: 1, act: Act::Relu };
+        let g = Graph {
+            inputs: vec![("x".into(), vec![-1, 3, 20, 20])],
+            outputs: vec!["y".into()],
+            nodes: vec![
+                nd("c1", conv(2), &["x", "w1", "b1"], "a"),
+                nd("c2", conv(1), &["a", "w2", "b2"], "b"),
+                nd("c3", conv(1), &["b", "w3", "b3"], "c"),
+                nd("gap", Op::GlobalAvgPool, &["c"], "d"),
+                nd("fl", Op::Flatten { axis: 1 }, &["d"], "e"),
+                nd("fc", Op::Linear { act: Act::None }, &["e", "wf", "bf"], "y"),
+            ],
+            weights: vec![
+                ("w1".into(), Tensor::randn([32, 3, 3, 3], &mut rng)),
+                ("b1".into(), Tensor::randn([32], &mut rng)),
+                ("w2".into(), Tensor::randn([64, 32, 3, 3], &mut rng)),
+                ("b2".into(), Tensor::randn([64], &mut rng)),
+                ("w3".into(), Tensor::randn([64, 64, 3, 3], &mut rng)),
+                ("b3".into(), Tensor::randn([64], &mut rng)),
+                ("wf".into(), Tensor::randn([10, 64], &mut rng)),
+                ("bf".into(), Tensor::randn([10], &mut rng)),
+            ],
+            meta: vec![],
+            quant: vec![],
+        };
+        for qt in crate::kernels::quant::QType::ALL {
+            let q = g.quantized(qt).unwrap();
+            assert!(!q.quant.is_empty());
+            for n in [1, 4] {
+                let x = Tensor::randn([n, 3, 20, 20], &mut rng);
+                check(&q, &[x], 2e-5, &format!("{} batch {n}", qt.name()));
+            }
+        }
+    }
+
     /// Random shapes for the data-movement and elementwise ops.
     #[test]
     fn random_data_ops_match_cpu() {
