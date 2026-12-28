@@ -348,11 +348,6 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
         xw = p.x + (size_t)b * p.CHW + (size_t)(k0 + bk) * p.H * p.W;
     }
     float la[LA], lb[ONE ? 1 : LB];
-    // A (weights [K][M], M contiguous) as float4 rows when the tile allows and M % 4 == 0 (only the loads differ)
-    constexpr int AF = BK * BM / 4 / NT;
-    constexpr bool AV = AF >= 1 && (BK * BM / 4) % NT == 0;
-    const bool a4 = AV && (p.M & 3) == 0 && ((size_t)p.wt & 15) == 0;
-    float4 la4[AV ? AF : 1];
     float4 lb4[ONE ? LB4 : 1];
     // 1x1: 4 columns per thread
     const unsigned bn4 = (tid % (BN / 4)) * 4, bk4 = tid / (BN / 4), n4 = n0 + bn4;
@@ -365,18 +360,10 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
     // predicated loads, no branches; a full tile needs no K check
     auto load = [&](unsigned kt) {
         const bool full = kt + BK <= kend;
-        if (AV && a4) {
-#pragma unroll
-            for (int i = 0; i < (AV ? AF : 1); i++) {
-                const unsigned f = tid + i * NT, r = f / (BM / 4), cc = (f % (BM / 4)) * 4, k = kt + r, m = m0 + cc;
-                la4[i] = (k < kend && m < p.M) ? __ldg(reinterpret_cast<const float4*>(p.wt + (size_t)k * p.M + m)) : make_float4(0.f, 0.f, 0.f, 0.f);
-            }
-        } else {
 #pragma unroll
         for (int j = 0; j < LA; j++) {
             unsigned ok = (unsigned)am_ok & (unsigned)(full | (kt + ak + j * RA < kend));
             la[j] = ldg_if(wp + j * wstep, ok);
-        }
         }
         if constexpr (WIN) {
             const size_t hw = (size_t)p.H * p.W;
@@ -438,16 +425,8 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
         }
     };
     auto store = [&](int buf) {
-        if (AV && a4) {
-#pragma unroll
-            for (int i = 0; i < (AV ? AF : 1); i++) {
-                const unsigned f = tid + i * NT;
-                *reinterpret_cast<float4*>(&As[buf][f / (BM / 4)][(f % (BM / 4)) * 4]) = la4[i];
-            }
-        } else {
 #pragma unroll
         for (int j = 0; j < LA; j++) As[buf][ak + j * RA][am] = la[j];
-        }
         if constexpr (ONE) {
 #pragma unroll
             for (int j = 0; j < LB4; j++) *(float4*)&Bs[buf][bk4 + j * RB4][bn4] = lb4[j];
