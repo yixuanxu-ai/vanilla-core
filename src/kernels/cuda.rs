@@ -731,10 +731,10 @@ pub struct Ops {
     pub igemm_reduce: Kernel,
     pub igemm1: [Kernel; 5],
     /// `igemm` with a fused input batch norm.
-    pub igemmp: [Kernel; 5],
+    pub igemmp: [Kernel; 9],
     /// The same three families for 1x1 convolutions (stride 1, no padding, plane % 4 == 0): 16-byte input loads.
     pub igemmo: [Kernel; 9],
-    pub igemmpo: [Kernel; 5],
+    pub igemmpo: [Kernel; 9],
     pub igemm1o: [Kernel; 5],
     pub dwconv: Kernel,
     /// Grouped 3x3 convolutions with 4, 8, 16 outputs per group.
@@ -899,6 +899,11 @@ impl WinoConv {
             }
             let v = gpu.alloc(16 * c * t)?;
             launch_n(&o.wino_in, c * t, &[Arg::Ptr(x), Arg::Ptr(v.ptr), u(c), u(h), u(w), u(th), u(tw), u(t), u(self.p[0]), u(self.p[1]), u(c * t), Arg::Ptr(ps), Arg::Ptr(pf), Arg::U32(pr as u32)])?;
+            // the plain float4 GEMMs where rows allow (the same bits; they pick their own tile, so every unfused
+            // option runs the same thing)
+            if self.cout % 4 == 0 && t % 4 == 0 && v.ptr % 16 == 0 && mb.ptr % 16 == 0 && self.u.ptr % 16 == 0 {
+                return batched_matmul(self.u.ptr, v.ptr, mb.ptr, 16, self.cout, t, c);
+            }
             let args = [
                 Arg::Ptr(v.ptr), Arg::Ptr(self.u.ptr), Arg::Ptr(self.zeros.ptr), Arg::Ptr(0), Arg::Ptr(mb.ptr), Arg::Ptr(0), Arg::Ptr(ktab.ptr),
                 u(self.cout), u(t), u(c), u(c * t), u(1), u(t), u(t), u(t), u(1), u(1), u(0), u(0), u(c),
@@ -1166,7 +1171,8 @@ impl IgemmConv {
                     let gpu = Gpu::get()?;
                     let mut best = (f32::INFINITY, 0);
                     let kk = c * self.k[0] * self.k[1];
-                    let n_tiles = if self.pre.is_some() || kk <= 64 { BASE_TILES } else { IGEMM_TILES.len() };
+                    // K <= 64: the single-level families (five tiles); otherwise every tile, fused batch norm included
+                    let n_tiles = if kk <= 64 && self.pre.is_none() { BASE_TILES } else { IGEMM_TILES.len() };
                     for t in 0..n_tiles {
                         self.launch(t, wb, x, dims, residual, y)?;
                         let mut ms = f32::INFINITY;
@@ -1284,12 +1290,18 @@ pub fn ops() -> Result<&'static Ops> {
                     f("vk_igemm_64x128k16")?, f("vk_igemm_128x64k16")?, f("vk_igemm_64x64k16")?, f("vk_igemm_32x256k16")?],
                 igemm_reduce: f("vk_igemm_reduce")?,
                 igemm1: [f("vk_igemm1_128x128")?, f("vk_igemm1_64x128")?, f("vk_igemm1_128x64")?, f("vk_igemm1_64x64")?, f("vk_igemm1_32x256")?],
-                igemmp: [f("vk_igemmp_128x128")?, f("vk_igemmp_64x128")?, f("vk_igemmp_128x64")?, f("vk_igemmp_64x64")?, f("vk_igemmp_32x256")?],
+                igemmp: [
+                    f("vk_igemmp_128x128")?, f("vk_igemmp_64x128")?, f("vk_igemmp_128x64")?, f("vk_igemmp_64x64")?, f("vk_igemmp_32x256")?,
+                    f("vk_igemmp_64x128k16")?, f("vk_igemmp_128x64k16")?, f("vk_igemmp_64x64k16")?, f("vk_igemmp_32x256k16")?,
+                ],
                 igemmo: [
                     f("vk_igemmo_128x128")?, f("vk_igemmo_64x128")?, f("vk_igemmo_128x64")?, f("vk_igemmo_64x64")?, f("vk_igemmo_32x256")?,
                     f("vk_igemmo_64x128k16")?, f("vk_igemmo_128x64k16")?, f("vk_igemmo_64x64k16")?, f("vk_igemmo_32x256k16")?,
                 ],
-                igemmpo: [f("vk_igemmpo_128x128")?, f("vk_igemmpo_64x128")?, f("vk_igemmpo_128x64")?, f("vk_igemmpo_64x64")?, f("vk_igemmpo_32x256")?],
+                igemmpo: [
+                    f("vk_igemmpo_128x128")?, f("vk_igemmpo_64x128")?, f("vk_igemmpo_128x64")?, f("vk_igemmpo_64x64")?, f("vk_igemmpo_32x256")?,
+                    f("vk_igemmpo_64x128k16")?, f("vk_igemmpo_128x64k16")?, f("vk_igemmpo_64x64k16")?, f("vk_igemmpo_32x256k16")?,
+                ],
                 igemm1o: [f("vk_igemm1o_128x128")?, f("vk_igemm1o_64x128")?, f("vk_igemm1o_128x64")?, f("vk_igemm1o_64x64")?, f("vk_igemm1o_32x256")?],
                 dwconv: f("vk_dwconv")?,
                 gconv3: [f("vk_gconv3_4")?, f("vk_gconv3_8")?, f("vk_gconv3_16")?],

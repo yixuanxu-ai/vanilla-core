@@ -348,6 +348,11 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
         xw = p.x + (size_t)b * p.CHW + (size_t)(k0 + bk) * p.H * p.W;
     }
     float la[LA], lb[ONE ? 1 : LB];
+    // A (weights [K][M], M contiguous) as float4 rows when the tile allows and M % 4 == 0 (only the loads differ)
+    constexpr int AF = BK * BM / 4 / NT;
+    constexpr bool AV = AF >= 1 && (BK * BM / 4) % NT == 0;
+    const bool a4 = AV && (p.M & 3) == 0 && ((size_t)p.wt & 15) == 0;
+    float4 la4[AV ? AF : 1];
     float4 lb4[ONE ? LB4 : 1];
     // 1x1: 4 columns per thread
     const unsigned bn4 = (tid % (BN / 4)) * 4, bk4 = tid / (BN / 4), n4 = n0 + bn4;
@@ -360,10 +365,18 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
     // predicated loads, no branches; a full tile needs no K check
     auto load = [&](unsigned kt) {
         const bool full = kt + BK <= kend;
+        if (AV && a4) {
+#pragma unroll
+            for (int i = 0; i < (AV ? AF : 1); i++) {
+                const unsigned f = tid + i * NT, r = f / (BM / 4), cc = (f % (BM / 4)) * 4, k = kt + r, m = m0 + cc;
+                la4[i] = (k < kend && m < p.M) ? __ldg(reinterpret_cast<const float4*>(p.wt + (size_t)k * p.M + m)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        } else {
 #pragma unroll
         for (int j = 0; j < LA; j++) {
             unsigned ok = (unsigned)am_ok & (unsigned)(full | (kt + ak + j * RA < kend));
             la[j] = ldg_if(wp + j * wstep, ok);
+        }
         }
         if constexpr (WIN) {
             const size_t hw = (size_t)p.H * p.W;
@@ -425,8 +438,16 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
         }
     };
     auto store = [&](int buf) {
+        if (AV && a4) {
+#pragma unroll
+            for (int i = 0; i < (AV ? AF : 1); i++) {
+                const unsigned f = tid + i * NT;
+                *reinterpret_cast<float4*>(&As[buf][f / (BM / 4)][(f % (BM / 4)) * 4]) = la4[i];
+            }
+        } else {
 #pragma unroll
         for (int j = 0; j < LA; j++) As[buf][ak + j * RA][am] = la[j];
+        }
         if constexpr (ONE) {
 #pragma unroll
             for (int j = 0; j < LB4; j++) *(float4*)&Bs[buf][bk4 + j * RB4][bn4] = lb4[j];
@@ -553,6 +574,15 @@ extern "C" __global__ void __launch_bounds__(256) vk_igemmpo_64x64(CONV_PARAMS) 
 extern "C" __global__ void __launch_bounds__(256) vk_igemm1o_64x64(CONV_PARAMS) { conv_igemm<64, 64, 4, 4, true, false, 256, false, 8, false>(CONV_ARGS); }
 extern "C" __global__ void __launch_bounds__(256) vk_igemmpo_32x256(CONV_PARAMS) { conv_igemm<32, 256, 4, 8, true, true, 256, true, 8, true>(CONV_ARGS); }
 extern "C" __global__ void __launch_bounds__(256) vk_igemm1o_32x256(CONV_PARAMS) { conv_igemm<32, 256, 4, 8, true, false, 256, false, 8, true>(CONV_ARGS); }
+// fused batch norm, 16 rows of K per tile (1x1 and general)
+extern "C" __global__ void __launch_bounds__(256) vk_igemmpo_64x128k16(CONV_PARAMS) { conv_igemm<64, 128, 4, 8, true, true, 256, true, 16, true>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmpo_128x64k16(CONV_PARAMS) { conv_igemm<128, 64, 8, 4, true, true, 256, true, 16, true>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmpo_64x64k16(CONV_PARAMS) { conv_igemm<64, 64, 4, 4, true, true, 256, true, 16, true>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmpo_32x256k16(CONV_PARAMS) { conv_igemm<32, 256, 4, 8, true, true, 256, true, 16, true>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmp_64x128k16(CONV_PARAMS) { conv_igemm<64, 128, 4, 8, true, true, 256, true, 16>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmp_128x64k16(CONV_PARAMS) { conv_igemm<128, 64, 8, 4, true, true, 256, true, 16>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmp_64x64k16(CONV_PARAMS) { conv_igemm<64, 64, 4, 4, true, true, 256, true, 16>(CONV_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_igemmp_32x256k16(CONV_PARAMS) { conv_igemm<32, 256, 4, 8, true, true, 256, true, 16>(CONV_ARGS); }
 // with a batch norm (+ relu) fused into the input loads
 extern "C" __global__ void __launch_bounds__(256) vk_igemmp_128x128(CONV_PARAMS) { conv_igemm<128, 128, 8, 8, true, true, 256, true>(CONV_ARGS); }
 extern "C" __global__ void __launch_bounds__(256) vk_igemmp_64x128(CONV_PARAMS) { conv_igemm<64, 128, 4, 8, true, true, 256, true>(CONV_ARGS); }
@@ -2523,7 +2553,10 @@ __device__ __forceinline__ void gemm_tn(const float* __restrict__ at, const floa
 #pragma unroll
         for (int j = 0; j < TN; j += 4) {
             const unsigned n = n0 + row_of<BN, TN>(tx, j);
-            if (n < N) *reinterpret_cast<float4*>(y + (size_t)m * N + n) = make_float4(tot[i][j], tot[i][j + 1], tot[i][j + 2], tot[i][j + 3]);
+            // + 0: as the conv kernels' zero bias (-0 becomes +0), so the bits match vk_bgemm_* even for exact zeros
+            if (n < N)
+                *reinterpret_cast<float4*>(y + (size_t)m * N + n) =
+                    make_float4(tot[i][j] + 0.0f, tot[i][j + 1] + 0.0f, tot[i][j + 2] + 0.0f, tot[i][j + 3] + 0.0f);
         }
     }
 }
