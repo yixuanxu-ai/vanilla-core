@@ -60,10 +60,15 @@ impl Optimizer for Sgd {
         for (p, buf) in self.params.iter().zip(self.bufs.iter_mut()) {
             let Some(g) = p.grad() else { continue };
             let first = buf.is_none() && self.momentum != 0.0;
+            let on_gpu = p.value().is_cuda();
             if self.momentum != 0.0 && buf.is_none() {
-                *buf = Some(Tensor::empty(g.shape()));
+                *buf = Some(if on_gpu { Tensor::empty_cuda(g.shape()) } else { Tensor::empty(g.shape()) });
             }
             let (lr, m, wd, nest) = (self.lr, self.momentum, self.weight_decay, self.nesterov);
+            if on_gpu {
+                p.update_value(|t| crate::kernels::cuda_train::sgd(t, &g, buf.as_mut(), lr, m, wd, nest, first));
+                continue;
+            }
             p.update_value(|t| {
                 let n = t.numel();
                 let pp = SyncPtr(t.data_mut().as_mut_ptr());
@@ -149,7 +154,12 @@ impl Optimizer for Adam {
         let eps = self.eps;
         for (p, st) in self.params.iter().zip(self.state.iter_mut()) {
             let Some(g) = p.grad() else { continue };
-            let (m, v) = st.get_or_insert_with(|| (Tensor::zeros(g.shape()), Tensor::zeros(g.shape())));
+            let on_gpu = p.value().is_cuda();
+            let (m, v) = st.get_or_insert_with(|| if on_gpu { (Tensor::zeros_cuda(g.shape()), Tensor::zeros_cuda(g.shape())) } else { (Tensor::zeros(g.shape()), Tensor::zeros(g.shape())) });
+            if on_gpu {
+                p.update_value(|t| crate::kernels::cuda_train::adam(t, &g, m, v, b1, b2, step_size, bc2_sqrt, eps, wd_coupled, decay));
+                continue;
+            }
             let mp = SyncPtr(m.data_mut().as_mut_ptr());
             let vp = SyncPtr(v.data_mut().as_mut_ptr());
             p.update_value(|t| {

@@ -137,6 +137,11 @@ impl Var {
         self.0.grad.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Replace the accumulated gradient (optimizer tests, gradient surgery).
+    pub fn set_grad(&self, g: Tensor) {
+        *self.0.grad.lock().unwrap_or_else(|e| e.into_inner()) = Some(g);
+    }
+
     pub fn zero_grad(&self) {
         *self.0.grad.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

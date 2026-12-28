@@ -117,6 +117,11 @@ driver_api! {
     cuMemcpyHtoD = "cuMemcpyHtoD_v2": fn(DevPtr, *const c_void, usize);
     cuMemcpyDtoH = "cuMemcpyDtoH_v2": fn(*mut c_void, DevPtr, usize);
     cuMemsetD32 = "cuMemsetD32_v2": fn(DevPtr, c_uint, usize);
+    cuMemAllocManaged = "cuMemAllocManaged": fn(*mut DevPtr, usize, c_uint);
+    cuMemcpyDtoDAsync = "cuMemcpyDtoDAsync_v2": fn(DevPtr, DevPtr, usize, CuStream);
+    cuMemsetD32Async = "cuMemsetD32Async": fn(DevPtr, c_uint, usize, CuStream);
+    cuMemPrefetchAsync = "cuMemPrefetchAsync": fn(DevPtr, usize, CuDevice, CuStream);
+    cuMemAdvise = "cuMemAdvise": fn(DevPtr, usize, c_int, CuDevice);
     cuModuleLoadDataEx = "cuModuleLoadDataEx": fn(*mut CuModule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleGetFunction = "cuModuleGetFunction": fn(*mut CuFunction, CuModule, *const c_char);
     cuLaunchKernel = "cuLaunchKernel": fn(CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CuStream, *mut *mut c_void, *mut *mut c_void);
@@ -138,6 +143,7 @@ pub struct Gpu {
     /// Freed buffers kept for reuse, by exact length: inference repeats the same shapes, and
     /// cuMemAlloc / cuMemFree are slow and synchronise the device.
     pool: std::sync::Mutex<Vec<(usize, DevPtr)>>,
+    dev: CuDevice,
     pub name: String,
     pub sm_count: usize,
     pub compute_capability: (i32, i32),
@@ -181,7 +187,7 @@ impl Gpu {
         let (sm, major, minor) = (attr(16), attr(75), attr(76));
         let mut ctx = std::ptr::null_mut();
         chk((api.cuDevicePrimaryCtxRetain)(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
-        Ok(Gpu { name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(), sm_count: sm as usize, compute_capability: (major, minor), api, ctx, pool: std::sync::Mutex::new(Vec::new()) })
+        Ok(Gpu { name: CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned(), sm_count: sm as usize, compute_capability: (major, minor), api, ctx, dev, pool: std::sync::Mutex::new(Vec::new()) })
     }
 
     fn check(&self, r: CuResult, what: &str) -> Result<()> {
@@ -203,7 +209,11 @@ impl Gpu {
 
     pub fn synchronize(&self) -> Result<()> {
         self.bind()?;
-        self.check(unsafe { (self.api.cuCtxSynchronize)() }, "cuCtxSynchronize")
+        // every launch counted before this point was queued before the wait below: done after it
+        let target = LAUNCHED.load(std::sync::atomic::Ordering::Acquire);
+        self.check(unsafe { (self.api.cuCtxSynchronize)() }, "cuCtxSynchronize")?;
+        SYNCED.fetch_max(target, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
     }
 
     /// Allocate `n` f32 on the device (uninitialised).
@@ -327,6 +337,75 @@ impl Gpu {
     }
 }
 
+/// GPU work queued (counted after it is queued) and waited for (the count a wait started from): the host waits before
+/// touching managed memory while any queued work may still run. Counts, not a flag, so threads cannot lose each other's work.
+static LAUNCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SYNCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Wait for queued GPU work before the host touches managed memory (cheap when nothing is queued).
+#[inline]
+pub fn host_sync() {
+    if SYNCED.load(std::sync::atomic::Ordering::Acquire) < LAUNCHED.load(std::sync::atomic::Ordering::Acquire) {
+        if let Ok(g) = Gpu::get() {
+            g.synchronize().expect("CUDA error in queued work");
+        }
+    }
+}
+
+impl Gpu {
+    /// Managed memory, reachable from host and device at one address (zeroed, asynchronously).
+    pub fn alloc_managed(&self, n: usize) -> Result<DevPtr> {
+        self.bind()?;
+        let mut p = 0;
+        // CU_MEM_ATTACH_GLOBAL = 1
+        let bytes = n.max(1) * 4;
+        self.check(unsafe { (self.api.cuMemAllocManaged)(&mut p, bytes, 1) }, "cuMemAllocManaged")?;
+        // live on the GPU (CU_MEM_ADVISE_SET_PREFERRED_LOCATION = 3), placed there now rather than page by page on
+        // first touch; the host still reaches it (its reads map or migrate pages as needed)
+        unsafe {
+            (self.api.cuMemAdvise)(p, bytes, 3, self.dev);
+            (self.api.cuMemPrefetchAsync)(p, bytes, self.dev, std::ptr::null_mut());
+        }
+        self.memset_zero(p, n.max(1))?;
+        Ok(p)
+    }
+
+    /// # Safety
+    /// `p` came from `alloc_managed` and no queued work uses it.
+    pub unsafe fn free_managed(&self, p: DevPtr) {
+        let _ = self.bind();
+        (self.api.cuMemFree)(p);
+    }
+
+    /// Queue a copy of `n` f32 between device (or managed) addresses.
+    pub fn copy_async(&self, dst: DevPtr, src: DevPtr, n: usize) -> Result<()> {
+        self.bind()?;
+        let r = self.check(unsafe { (self.api.cuMemcpyDtoDAsync)(dst, src, n * 4, std::ptr::null_mut()) }, "cuMemcpyDtoDAsync");
+        LAUNCHED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        r
+    }
+
+    /// Copy `n` f32 from the host to a device (or managed) address; returns when done.
+    pub fn copy_from_host(&self, dst: DevPtr, src: &[f32]) -> Result<()> {
+        self.bind()?;
+        self.check(unsafe { (self.api.cuMemcpyHtoD)(dst, src.as_ptr() as *const c_void, src.len() * 4) }, "cuMemcpyHtoD")
+    }
+
+    /// Copy from a device (or managed) address to the host, after the queued work.
+    pub fn copy_to_host(&self, dst: &mut [f32], src: DevPtr) -> Result<()> {
+        self.bind()?;
+        self.check(unsafe { (self.api.cuMemcpyDtoH)(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4) }, "cuMemcpyDtoH")
+    }
+
+    /// Queue zeroing of `n` f32.
+    pub fn memset_zero(&self, p: DevPtr, n: usize) -> Result<()> {
+        self.bind()?;
+        let r = self.check(unsafe { (self.api.cuMemsetD32Async)(p, 0, n, std::ptr::null_mut()) }, "cuMemsetD32Async");
+        LAUNCHED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        r
+    }
+}
+
 /// A loaded PTX module.
 pub struct Module {
     gpu: &'static Gpu,
@@ -376,6 +455,7 @@ impl Kernel {
             .collect();
         let mut ptrs: Vec<*mut c_void> = slots.iter_mut().map(|s| s as *mut u64 as *mut c_void).collect();
         let r = unsafe { (self.gpu.api.cuLaunchKernel)(self.f, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared_bytes, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) };
+        LAUNCHED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.gpu.check(r, "cuLaunchKernel")
     }
 }

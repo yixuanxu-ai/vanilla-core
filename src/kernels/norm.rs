@@ -52,6 +52,9 @@ crate::multiversion! {
 
 /// Apply `y = x*scale[c] + shift[c]` (optionally fused ReLU) over `[N, C, ...]`.
 pub fn channel_affine(x: &Tensor, scale: &[f32], shift: &[f32], relu: bool) -> Tensor {
+    if let Some(y) = crate::kernels::cuda_train::channel_affine(x, scale, shift, relu) {
+        return y;
+    }
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let mut y = Tensor::empty(x.shape());
@@ -68,7 +71,13 @@ pub fn channel_affine(x: &Tensor, scale: &[f32], shift: &[f32], relu: bool) -> T
 /// Training-mode batch norm. Updates `running_mean/var` (momentum as in PyTorch,
 /// unbiased running variance) when given.
 #[allow(clippy::too_many_arguments)]
-pub fn batch_norm_train(x: &Tensor, gamma: Option<&Tensor>, beta: Option<&Tensor>, eps: f32, momentum: f32, running: Option<(&mut Tensor, &mut Tensor)>, relu: bool) -> (Tensor, NormStats) {
+pub fn batch_norm_train(x: &Tensor, gamma: Option<&Tensor>, beta: Option<&Tensor>, eps: f32, momentum: f32, mut running: Option<(&mut Tensor, &mut Tensor)>, relu: bool) -> (Tensor, NormStats) {
+    if x.is_cuda() {
+        let r = running.as_mut().map(|(a, b)| (&mut **a, &mut **b));
+        if let Some(out) = crate::kernels::cuda_train::batch_norm_train(x, gamma, beta, eps, momentum, r, relu) {
+            return out;
+        }
+    }
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let (mean, var) = channel_stats(x.data(), n, c, plane);
@@ -118,6 +127,9 @@ pub fn bn_fold(gamma: Option<&Tensor>, beta: Option<&Tensor>, rmean: &Tensor, rv
 /// Backward of training-mode batch norm. If `relu_out` is given, the forward fused a ReLU
 /// and `relu_out` is its output (used to mask `dy`).
 pub fn batch_norm_backward(x: &Tensor, dy: &Tensor, gamma: Option<&Tensor>, stats: &NormStats, relu_out: Option<&Tensor>, need_dx: bool) -> (Option<Tensor>, Tensor, Tensor) {
+    if let Some(out) = crate::kernels::cuda_train::batch_norm_backward(x, dy, gamma, stats, relu_out, need_dx) {
+        return out;
+    }
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let (xd, gd) = (x.data(), dy.data());

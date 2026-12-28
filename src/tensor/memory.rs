@@ -39,6 +39,8 @@ pub struct AlignedBuf {
     ptr: NonNull<f32>,
     len: usize,
     cap: usize,
+    /// CUDA managed memory (a tensor on the GPU): the host waits for queued GPU work before touching it.
+    managed: bool,
 }
 
 unsafe impl Send for AlignedBuf {}
@@ -57,7 +59,30 @@ impl AlignedBuf {
         let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         STATS.os_allocs.fetch_add(1, Ordering::Relaxed);
         STATS.live_bytes.fetch_add(cap * 4, Ordering::Relaxed);
-        AlignedBuf { ptr, len: cap, cap }
+        AlignedBuf { ptr, len: cap, cap, managed: false }
+    }
+
+    /// A buffer of `len` elements in CUDA managed memory (contents unspecified but initialised).
+    pub fn new_managed(len: usize) -> Result<AlignedBuf, crate::runtime::cuda::CudaError> {
+        let cap = size_class(len);
+        if let Some(mut b) = MPOOL.take(cap) {
+            b.len = len;
+            return Ok(b);
+        }
+        let p = crate::runtime::cuda::Gpu::get()?.alloc_managed(cap)?;
+        STATS.live_bytes.fetch_add(cap * 4, Ordering::Relaxed);
+        Ok(AlignedBuf { ptr: NonNull::new(p as *mut f32).expect("null managed pointer"), len, cap, managed: true })
+    }
+
+    #[inline]
+    pub fn is_managed(&self) -> bool {
+        self.managed
+    }
+
+    /// The address for GPU kernels (no wait for queued work).
+    #[inline]
+    pub fn dev_ptr(&self) -> u64 {
+        self.ptr.as_ptr() as u64
     }
 
     /// Get a buffer with `len` elements, from the pool when possible.
@@ -91,19 +116,31 @@ impl AlignedBuf {
     }
     #[inline]
     pub fn as_ptr(&self) -> *const f32 {
+        if self.managed {
+            crate::runtime::cuda::host_sync();
+        }
         self.ptr.as_ptr()
     }
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut f32 {
+        if self.managed {
+            crate::runtime::cuda::host_sync();
+        }
         self.ptr.as_ptr()
     }
     #[inline]
     pub fn as_slice(&self) -> &[f32] {
+        if self.managed {
+            crate::runtime::cuda::host_sync();
+        }
         // SAFETY: memory is initialised and `len <= cap`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        if self.managed {
+            crate::runtime::cuda::host_sync();
+        }
         // SAFETY: memory is initialised, uniquely borrowed, and `len <= cap`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
@@ -111,6 +148,11 @@ impl AlignedBuf {
 
 impl Clone for AlignedBuf {
     fn clone(&self) -> Self {
+        if self.managed {
+            let b = AlignedBuf::new_managed(self.len).expect("CUDA allocation failed");
+            crate::runtime::cuda::Gpu::get().and_then(|g| g.copy_async(b.dev_ptr(), self.dev_ptr(), self.len)).expect("CUDA copy failed");
+            return b;
+        }
         let mut b = AlignedBuf::new_uninit(self.len);
         b.as_mut_slice().copy_from_slice(self.as_slice());
         b
@@ -120,7 +162,21 @@ impl Clone for AlignedBuf {
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         let cap = self.cap;
-        let me = AlignedBuf { ptr: self.ptr, len: 0, cap };
+        if self.managed {
+            // queued work that uses it runs before any later work that reuses it (one in-order stream)
+            let me = AlignedBuf { ptr: self.ptr, len: 0, cap, managed: true };
+            if let Some(rejected) = MPOOL.give(me) {
+                STATS.live_bytes.fetch_sub(cap * 4, Ordering::Relaxed);
+                if let Ok(g) = crate::runtime::cuda::Gpu::get() {
+                    let _ = g.synchronize();
+                    // SAFETY: from alloc_managed; the device is idle.
+                    unsafe { g.free_managed(rejected.ptr.as_ptr() as u64) };
+                }
+                std::mem::forget(rejected);
+            }
+            return;
+        }
+        let me = AlignedBuf { ptr: self.ptr, len: 0, cap, managed: false };
         if let Some(rejected) = POOL.give(me) {
             // Pool full: really free it.
             let layout = Self::layout(rejected.cap);
@@ -183,16 +239,33 @@ impl Pool {
             g.cached_bytes = 0;
             g.classes.drain(..).flat_map(|(_, v)| v).collect()
         };
+        if drained.iter().any(|b| b.managed) {
+            if let Ok(g) = crate::runtime::cuda::Gpu::get() {
+                let _ = g.synchronize();
+            }
+        }
         for b in drained {
-            let layout = AlignedBuf::layout(b.cap);
             STATS.live_bytes.fetch_sub(b.cap * 4, Ordering::Relaxed);
-            unsafe { dealloc(b.ptr.as_ptr() as *mut u8, layout) };
+            if b.managed {
+                if let Ok(g) = crate::runtime::cuda::Gpu::get() {
+                    // SAFETY: from alloc_managed; the device is idle.
+                    unsafe { g.free_managed(b.ptr.as_ptr() as u64) };
+                }
+            } else {
+                let layout = AlignedBuf::layout(b.cap);
+                unsafe { dealloc(b.ptr.as_ptr() as *mut u8, layout) };
+            }
             std::mem::forget(b);
         }
     }
 }
 
 static POOL: Pool = Pool {
+    inner: Mutex::new(PoolInner { classes: Vec::new(), cached_bytes: 0 }),
+};
+
+/// Idle managed (GPU) buffers.
+static MPOOL: Pool = Pool {
     inner: Mutex::new(PoolInner { classes: Vec::new(), cached_bytes: 0 }),
 };
 
@@ -230,6 +303,7 @@ pub fn stats() -> MemoryStats {
 /// Release every idle cached buffer back to the OS.
 pub fn release_cached() {
     POOL.clear();
+    MPOOL.clear();
 }
 
 /// Set the maximum number of idle bytes kept in the cache.

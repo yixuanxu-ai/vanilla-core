@@ -179,6 +179,9 @@ fn fwd_slice(a: Activation, x: &[f32], y: &mut [f32]) {
 }
 
 pub fn activation(x: &Tensor, a: Activation) -> Tensor {
+    if let Some(y) = crate::kernels::cuda_train::activation(x, a) {
+        return y;
+    }
     let mut y = Tensor::empty(x.shape());
     let xp = SyncConstPtr(x.as_ptr());
     let yp = SyncPtr(y.data_mut().as_mut_ptr());
@@ -210,6 +213,9 @@ pub fn activation_(mut x: Tensor, a: Activation) -> Tensor {
 
 pub fn activation_backward(a: Activation, saved: &Tensor, dy: &Tensor) -> Tensor {
     assert_eq!(saved.dims(), dy.dims());
+    if let Some(dx) = crate::kernels::cuda_train::activation_backward(a, saved, dy) {
+        return dx;
+    }
     let mut dx = Tensor::empty(dy.shape());
     let sp = SyncConstPtr(saved.as_ptr());
     let gp = SyncConstPtr(dy.as_ptr());

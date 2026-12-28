@@ -953,3 +953,1013 @@ extern "C" __global__ void vk_upsample4(const float* __restrict__ x, float4* y, 
         y[i] = make_float4(__ldg(row + ox / fw), __ldg(row + (ox + 1) / fw), __ldg(row + (ox + 2) / fw), __ldg(row + (ox + 3) / fw));
     }
 }
+
+// =====================================================================================================================
+// Training: backward kernels, batch-norm statistics, optimizers. Sums over many terms accumulate in f64 (reductions over
+// a batch) or in the two-level f32 scheme (GEMM-shaped ones); optimizer arithmetic rounds exactly as the CPU's does.
+// =====================================================================================================================
+
+// W [M][C][kh][kw] -> the weight table of the conv that gives dx from dy: rows (m, ky, kx), flipped taps, columns c.
+extern "C" __global__ void vk_wflip(const float* __restrict__ w, float* wt, unsigned M, unsigned C, unsigned kh, unsigned kw, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned c = i % C, r = i / C;
+        const unsigned kx = r % kw;
+        r /= kw;
+        const unsigned ky = r % kh, m = r / kh;
+        wt[i] = w[((size_t)(m * C + c) * kh + (kh - 1 - ky)) * kw + (kw - 1 - kx)];
+    }
+}
+
+// z[pl][oy*sh + oh0][ox*sw + ow0] = dy[pl][oy][ox] (z already zeroed): dy spread out for a strided conv's dx
+extern "C" __global__ void vk_spread(const float* __restrict__ dy, float* z, unsigned total, unsigned oh, unsigned ow, unsigned zh, unsigned zw,
+                                     unsigned sh, unsigned sw, unsigned oh0, unsigned ow0) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned ox = i % ow, r = i / ow, oy = r % oh, pl = r / oh;
+        z[((size_t)pl * zh + oy * sh + oh0) * zw + ox * sw + ow0] = dy[i];
+    }
+}
+
+// dW[m][k] = sum over p = (n, oy, ox) of dy[n][m][oy][ox] * x[n][c][oy*sh - ph + ky*dh][ox*sw - pw + kx*dw], k = (c, ky, kx).
+// 64x64 outputs per block, 4x4 per thread; p in steps of 16, a fresh partial every 64 of p (two-level sums). blockIdx.z
+// takes p in [z*pc, (z+1)*pc), pc a multiple of 64; its sums go to out[z][M][K].
+extern "C" __global__ void __launch_bounds__(256) vk_conv_dw(const float* __restrict__ x, const float* __restrict__ dy, float* out,
+        unsigned M, unsigned K, unsigned P, unsigned C, unsigned H, unsigned W, unsigned OHW, unsigned OW, unsigned kh, unsigned kw,
+        unsigned sh, unsigned sw, unsigned ph, unsigned pw, unsigned dh, unsigned dw, unsigned pc) {
+    __shared__ __align__(16) float As[2][16][68];
+    __shared__ __align__(16) float Bs[2][16][68];
+    const unsigned tid = threadIdx.x, tx = tid % 16, ty = tid / 16, pl = tid % 16, rl = tid / 16;
+    const unsigned m0 = blockIdx.y * 64, k0 = blockIdx.x * 64;
+    const unsigned pbeg = blockIdx.z * pc, pend = min(P, pbeg + pc);
+    // this thread's 4 k rows to load: (channel offset, tap offsets)
+    unsigned kb[4];
+    int kdy[4], kdx[4];
+    bool kok[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const unsigned k = k0 + rl + 16 * j;
+        kok[j] = k < K;
+        const unsigned kk = kok[j] ? k : 0, c = kk / (kh * kw), r = kk % (kh * kw);
+        kb[j] = c * H * W;
+        kdy[j] = (int)((r / kw) * dh) - (int)ph;
+        kdx[j] = (int)((r % kw) * dw) - (int)pw;
+    }
+    float acc[4][4], tot[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = tot[i][j] = 0.0f;
+    float ra[4], rb[4];
+    auto load = [&](unsigned p0) {
+        const unsigned p = p0 + pl;
+        const bool pok = p < pend;
+        const unsigned pp = pok ? p : 0, n = pp / OHW, q = pp - n * OHW, oy = q / OW, ox = q - oy * OW;
+        const float* dyp = dy + (size_t)n * M * OHW + q;
+        const float* xp = x + (size_t)n * C * H * W;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const unsigned m = m0 + rl + 16 * j;
+            ra[j] = (pok && m < M) ? __ldg(dyp + (size_t)m * OHW) : 0.0f;
+            const int iy = (int)(oy * sh) + kdy[j], ix = (int)(ox * sw) + kdx[j];
+            rb[j] = (pok && kok[j] && (unsigned)iy < H && (unsigned)ix < W) ? __ldg(xp + kb[j] + iy * (int)W + ix) : 0.0f;
+        }
+    };
+    auto store = [&](int buf) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            As[buf][pl][rl + 16 * j] = ra[j];
+            Bs[buf][pl][rl + 16 * j] = rb[j];
+        }
+    };
+    int buf = 0, step = 0;
+    if (pbeg < pend) {
+        load(pbeg);
+        store(0);
+    }
+    __syncthreads();
+    for (unsigned p0 = pbeg; p0 < pend; p0 += 16) {
+        const bool more = p0 + 16 < pend;
+        if (more) load(p0 + 16);
+#pragma unroll
+        for (int s = 0; s < 16; s++) {
+            const float4 a = *reinterpret_cast<const float4*>(&As[buf][s][ty * 4]);
+            const float4 b = *reinterpret_cast<const float4*>(&Bs[buf][s][tx * 4]);
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        if (++step % 4 == 0 || !more) {
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    tot[i][j] += acc[i][j];
+                    acc[i][j] = 0.0f;
+                }
+        }
+        if (more) {
+            store(buf ^ 1);
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+    float* o = out + (size_t)blockIdx.z * M * K;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const unsigned m = m0 + ty * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const unsigned k = k0 + tx * 4 + j;
+            if (k < K) o[(size_t)m * K + k] = tot[i][j];
+        }
+    }
+}
+
+// y[i] = sum over z of ws[z][i], in order
+extern "C" __global__ void vk_sum_splits(const float* __restrict__ ws, float* y, unsigned n, unsigned splits) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float s = ws[i];
+        for (unsigned z = 1; z < splits; z++) s += ws[(size_t)z * n + i];
+        y[i] = s;
+    }
+}
+
+// a sum in two levels: f32 partials of 64 terms, added into f64 (f64 is slow on most GPUs; this keeps one f64 add per 64)
+struct Sum2 {
+    float a = 0.0f;
+    int n = 0;
+    double t = 0.0;
+    __device__ __forceinline__ void add(float v) {
+        a += v;
+        if (++n == 64) {
+            t += (double)a;
+            a = 0.0f;
+            n = 0;
+        }
+    }
+    __device__ __forceinline__ double get() const { return t + (double)a; }
+};
+
+__device__ __forceinline__ double block_sum_d(double v, double* sh) {
+    for (int o = 16; o > 0; o /= 2) v += __shfl_down_sync(0xffffffffu, v, o);
+    const unsigned lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+    __syncthreads();
+    if (lane == 0) sh[wid] = v;
+    __syncthreads();
+    double s = 0.0;
+    if (threadIdx.x == 0)
+        for (unsigned w = 0; w < blockDim.x / 32; w++) s += sh[w];
+    if (threadIdx.x == 0) sh[32] = s;
+    __syncthreads();
+    return sh[32];
+}
+
+// out[c] = sum over n, j of x[n][c][j] (one block of 256 per channel, f64 sums)
+extern "C" __global__ void vk_chan_sum(const float* __restrict__ x, float* out, unsigned N, unsigned C, unsigned plane) {
+    __shared__ double sh[33];
+    const unsigned c = blockIdx.x;
+    Sum2 s;
+    for (unsigned b = 0; b < N; b++) {
+        const float* p = x + ((size_t)b * C + c) * plane;
+        for (unsigned j = threadIdx.x; j < plane; j += blockDim.x) s.add(p[j]);
+    }
+    const double t = block_sum_d(s.get(), sh);
+    if (threadIdx.x == 0) out[c] = (float)t;
+}
+
+// out[c] = sum over rows r of x[r][c] (f64 sums; one thread per column)
+extern "C" __global__ void vk_col_sum(const float* __restrict__ x, float* out, unsigned rows, unsigned cols) {
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < cols; c += gridDim.x * blockDim.x) {
+        double s = 0.0;
+        for (unsigned r = 0; r < rows; r++) s += (double)x[(size_t)r * cols + c];
+        out[c] = (float)s;
+    }
+}
+
+// Batch-norm statistics of channel c (one block per channel, two passes in f64) and what follows from them: the
+// per-channel scale and shift, the saved mean and 1/std, the running statistics (PyTorch momentum, unbiased variance).
+extern "C" __global__ void vk_bn_stats(const float* __restrict__ x, unsigned N, unsigned C, unsigned plane, const float* gamma, const float* beta,
+                                       float eps, float momentum, float* rmean, float* rvar, float* scale, float* shift, float* mean_out, float* invstd_out) {
+    __shared__ double sh[33];
+    const unsigned c = blockIdx.x;
+    const double m = (double)N * plane;
+    Sum2 s;
+    for (unsigned b = 0; b < N; b++) {
+        const float* p = x + ((size_t)b * C + c) * plane;
+        for (unsigned j = threadIdx.x; j < plane; j += blockDim.x) s.add(p[j]);
+    }
+    const double mean = block_sum_d(s.get(), sh) / m;
+    // second pass about the mean, split as hi + lo so x - mean is formed to f32 precision even when |mean| >> std
+    const float mh = (float)mean, ml = (float)(mean - (double)mh);
+    Sum2 q;
+    for (unsigned b = 0; b < N; b++) {
+        const float* p = x + ((size_t)b * C + c) * plane;
+        for (unsigned j = threadIdx.x; j < plane; j += blockDim.x) {
+            const float d = (p[j] - mh) - ml;
+            q.add(d * d);
+        }
+    }
+    const double var = block_sum_d(q.get(), sh) / m;
+    if (threadIdx.x == 0) {
+        const double inv = 1.0 / sqrt(var + (double)eps);
+        const float sc = (float)(inv * (gamma ? (double)gamma[c] : 1.0));
+        scale[c] = sc;
+        shift[c] = (float)((beta ? (double)beta[c] : 0.0) - mean * (double)sc);
+        mean_out[c] = (float)mean;
+        invstd_out[c] = (float)inv;
+        if (rmean) {
+            const double unbias = m > 1.0 ? m / (m - 1.0) : 1.0, mo = (double)momentum;
+            rmean[c] = (float)((1.0 - mo) * (double)rmean[c] + mo * mean);
+            rvar[c] = (float)((1.0 - mo) * (double)rvar[c] + mo * var * unbias);
+        }
+    }
+}
+
+// sums for the batch-norm backward: dbeta[c] = sum dy', dgamma[c] = sum dy' (x - mean) / std, dy' = dy masked by a fused relu
+extern "C" __global__ void vk_bn_bwd_sums(const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ relu_out,
+                                          const float* __restrict__ mean, const float* __restrict__ invstd, unsigned N, unsigned C, unsigned plane,
+                                          float* dgamma, float* dbeta) {
+    __shared__ double sh[33];
+    const unsigned c = blockIdx.x;
+    const float mu = mean[c];
+    Sum2 a1, a2;
+    for (unsigned b = 0; b < N; b++) {
+        const size_t off = ((size_t)b * C + c) * plane;
+        for (unsigned j = threadIdx.x; j < plane; j += blockDim.x) {
+            float g = dy[off + j];
+            if (relu_out && !(relu_out[off + j] > 0.0f)) g = 0.0f;
+            a1.add(g);
+            a2.add(g * (x[off + j] - mu));
+        }
+    }
+    const double s1 = block_sum_d(a1.get(), sh);
+    const double s2 = block_sum_d(a2.get(), sh);
+    if (threadIdx.x == 0) {
+        dbeta[c] = (float)s1;
+        dgamma[c] = (float)(s2 * (double)invstd[c]);
+    }
+}
+
+// dx = gamma / std * (dy' - mean(dy') - xhat * mean(dy' xhat)), as the CPU computes it
+extern "C" __global__ void vk_bn_dx(const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ relu_out,
+                                    const float* __restrict__ mean, const float* __restrict__ invstd, const float* __restrict__ gamma,
+                                    const float* __restrict__ dgamma, const float* __restrict__ dbeta, float m, unsigned total, unsigned C, unsigned plane, float* dx) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned c = (i / plane) % C;
+        const float inv = invstd[c], k = __fmul_rn(gamma ? gamma[c] : 1.0f, inv);
+        const float mdy = __fdiv_rn(dbeta[c], m), mdyx = __fdiv_rn(dgamma[c], m);
+        float g = dy[i];
+        if (relu_out && !(relu_out[i] > 0.0f)) g = 0.0f;
+        const float xh = __fmul_rn(__fsub_rn(x[i], mean[c]), inv);
+        dx[i] = __fmul_rn(k, __fsub_rn(__fsub_rn(g, mdy), __fmul_rn(xh, mdyx)));
+    }
+}
+
+// activation backward (the CPU's formulas): codes 0 relu (saved y), 1 relu6 (x), 2 leaky (x), 3 sigmoid (y), 4 tanh (y),
+// 5 gelu (x), 6 silu (x)
+extern "C" __global__ void vk_act_bwd(const float* __restrict__ s, const float* __restrict__ g, float* dx, unsigned n, int code, float alpha) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float v = s[i], d = g[i];
+        float r;
+        switch (code) {
+        case 0: r = v > 0.0f ? d : 0.0f; break;
+        case 1: r = (v > 0.0f && v < 6.0f) ? d : 0.0f; break;
+        case 2: r = v > 0.0f ? d : __fmul_rn(alpha, d); break;
+        case 3: r = __fmul_rn(__fmul_rn(d, v), __fsub_rn(1.0f, v)); break;
+        case 4: r = __fmul_rn(d, __fsub_rn(1.0f, __fmul_rn(v, v))); break;
+        case 5: {
+            const float cdf = 0.5f * (1.0f + erff(v * 0.70710678118654752f));
+            r = d * (cdf + v * 0.3989422804014327f * expf(-0.5f * v * v));
+            break;
+        }
+        default: {
+            const float sg = 1.0f / (1.0f + expf(-v));
+            r = d * sg * (1.0f + v * (1.0f - sg));
+        }
+        }
+        dx[i] = r;
+    }
+}
+
+// 2-d max pooling with the in-plane argmax (windows clipped to the input; the first maximum, NaN wins, as the CPU)
+extern "C" __global__ void vk_maxpool_fw(const float* __restrict__ x, float* y, unsigned* idx, unsigned total, unsigned H, unsigned W, unsigned OH, unsigned OW,
+                                         unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned ox = i % OW, r = i / OW, oy = r % OH, pl = r / OH;
+        const int ys = (int)(oy * sh) - (int)ph, xs = (int)(ox * sw) - (int)pw;
+        const int y0 = max(ys, 0), y1 = min(ys + (int)kh, (int)H), x0 = max(xs, 0), x1 = min(xs + (int)kw, (int)W);
+        const float* p = x + (size_t)pl * H * W;
+        float m = -INFINITY;
+        unsigned mi = (unsigned)(y0 * (int)W + x0);
+        bool done = false;
+        for (int yy = y0; yy < y1 && !done; yy++)
+            for (int xx = x0; xx < x1; xx++) {
+                const float v = p[yy * W + xx];
+                if (v > m || isnan(v)) {
+                    m = v;
+                    mi = yy * W + xx;
+                    if (isnan(v)) {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+        y[i] = m;
+        idx[i] = mi;
+    }
+}
+
+// dx[pl][j] = sum of dy over the outputs whose argmax is j (outputs in order, as the CPU's scatter adds them).
+// One thread per input column of one row: blockIdx.x = plane * H + row (grid.x has room for any batch).
+extern "C" __global__ void vk_maxpool_bw(const float* __restrict__ dy, const unsigned* __restrict__ idx, float* dx, unsigned total, unsigned H, unsigned W,
+                                         unsigned OH, unsigned OW, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw) {
+    const unsigned row = blockIdx.x, iy = row % H, pl = row / H;
+    // outputs whose window holds (iy, ix): oy*sh - ph <= iy < oy*sh - ph + kh (the argmax test does the rest)
+    const int ly = (int)iy + (int)ph + 1 - (int)kh;
+    const int oy0 = ly <= 0 ? 0 : (ly + (int)sh - 1) / (int)sh, oy1 = min((int)OH - 1, ((int)iy + (int)ph) / (int)sh);
+    const size_t base = (size_t)pl * OH * OW;
+    for (unsigned ix = blockIdx.y * blockDim.x + threadIdx.x; ix < W; ix += gridDim.y * blockDim.x) {
+        const unsigned j = iy * W + ix;
+        const int lx = (int)ix + (int)pw + 1 - (int)kw;
+        const int ox0 = lx <= 0 ? 0 : (lx + (int)sw - 1) / (int)sw, ox1 = min((int)OW - 1, ((int)ix + (int)pw) / (int)sw);
+        float s = 0.0f;
+        for (int oy = oy0; oy <= oy1; oy++)
+            for (int ox = ox0; ox <= ox1; ox++) {
+                const size_t o = base + oy * OW + ox;
+                if (__ldg(idx + o) == j) s += __ldg(dy + o);
+            }
+        dx[(size_t)row * W + ix] = s;
+    }
+}
+
+// dx[i] = dy[i / plane] * inv
+extern "C" __global__ void vk_gap_bw(const float* __restrict__ dy, float* dx, unsigned total, unsigned plane, float inv) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) dx[i] = __fmul_rn(dy[i / plane], inv);
+}
+
+// y[r][c] += b[c]
+extern "C" __global__ void vk_add_rows(float* y, const float* __restrict__ b, unsigned total, unsigned cols) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) y[i] = __fadd_rn(y[i], b[i % cols]);
+}
+
+// y = a op b, same shape (0 add, 1 sub, 2 mul, 3 div); and a += b; and y = x * s
+extern "C" __global__ void vk_binary_same(const float* __restrict__ a, const float* __restrict__ b, float* y, int op, unsigned n) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = binop(a[i], b[i], op);
+}
+extern "C" __global__ void vk_add_inplace(float* a, const float* __restrict__ b, unsigned n) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) a[i] = __fadd_rn(a[i], b[i]);
+}
+extern "C" __global__ void vk_scale(const float* __restrict__ x, float* y, unsigned n, float s) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) y[i] = __fmul_rn(x[i], s);
+}
+
+// SGD (PyTorch rules, dampening 0), rounding as the CPU kernel does: d = g + wd p; b = first ? d : mom b + d; p -= lr (nesterov ? d + mom b : b)
+extern "C" __global__ void vk_sgd(float* p, const float* __restrict__ g, float* buf, unsigned n, float lr, float mom, float wd, int nesterov, int first) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float d = __fadd_rn(g[i], __fmul_rn(wd, p[i]));
+        if (!buf) {
+            p[i] = __fsub_rn(p[i], __fmul_rn(lr, d));
+            continue;
+        }
+        const float bv = first ? d : __fadd_rn(__fmul_rn(mom, buf[i]), d);
+        buf[i] = bv;
+        const float st = nesterov ? __fadd_rn(d, __fmul_rn(mom, bv)) : bv;
+        p[i] = __fsub_rn(p[i], __fmul_rn(lr, st));
+    }
+}
+
+// Adam / AdamW step, rounding as the CPU kernel does
+extern "C" __global__ void vk_adam(float* p, const float* __restrict__ g, float* m, float* v, unsigned n, float b1, float b2, float step_size, float bc2_sqrt,
+                                   float eps, float wd, float decoupled) {
+    const float c1 = __fsub_rn(1.0f, b1), c2 = __fsub_rn(1.0f, b2);
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float pv = __fmul_rn(p[i], decoupled);
+        const float gi = __fadd_rn(g[i], __fmul_rn(wd, pv));
+        const float mv = __fadd_rn(__fmul_rn(b1, m[i]), __fmul_rn(c1, gi));
+        const float vv = __fadd_rn(__fmul_rn(b2, v[i]), __fmul_rn(__fmul_rn(c2, gi), gi));
+        m[i] = mv;
+        v[i] = vv;
+        const float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(vv), bc2_sqrt), eps);
+        p[i] = __fsub_rn(pv, __fdiv_rn(__fmul_rn(step_size, mv), denom));
+    }
+}
+
+// y[pl] = (float)(sum of the plane in f64 / plane), one warp per plane (as the CPU computes it)
+extern "C" __global__ void vk_gap_fw(const float* __restrict__ x, float* y, unsigned planes, unsigned hw) {
+    const unsigned warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (warp >= planes) return;
+    const float* xp = x + (size_t)warp * hw;
+    double s = 0.0;
+    for (unsigned j = lane; j < hw; j += 32) s += (double)xp[j];
+    for (int o = 16; o > 0; o /= 2) s += __shfl_down_sync(0xffffffffu, s, o);
+    if (lane == 0) y[warp] = (float)(s * (1.0 / (double)hw));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Winograd F(4x4, 3x3) for training (forward and dx of 3x3 stride-1 convs; its error, a few 1e-6, is below cuDNN's in
+// training). 6x6 input tiles stepping by 4, 36 GEMMs over channels. U [36][C][M], V [36][C][T], M [36][M][T].
+// B^T = [4 0 -5 0 1 0; 0 -4 -4 1 1 0; 0 4 -4 -1 1 0; 0 -2 -1 2 1 0; 0 2 -1 -2 1 0; 0 4 0 -5 0 1]
+// G = [1/4 0 0; -1/6 -1/6 -1/6; -1/6 1/6 -1/6; 1/24 1/12 1/6; 1/24 -1/12 1/6; 0 0 1]
+// A^T = [1 1 1 1 1 0; 0 1 -1 2 -2 0; 0 1 1 4 4 0; 0 1 -1 8 -8 1]
+// ---------------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ void bt6(const float d[6], float o[6]) {
+    o[0] = fmaf(4.0f, d[0], fmaf(-5.0f, d[2], d[4]));
+    o[1] = fmaf(-4.0f, d[1] + d[2], d[3] + d[4]);
+    o[2] = fmaf(4.0f, d[1] - d[2], d[4] - d[3]);
+    o[3] = fmaf(2.0f, d[3] - d[1], d[4] - d[2]);
+    o[4] = fmaf(2.0f, d[1] - d[3], d[4] - d[2]);
+    o[5] = fmaf(4.0f, d[1], fmaf(-5.0f, d[3], d[5]));
+}
+
+__device__ __forceinline__ void at6(const float m[6], float o[4]) {
+    const float a = m[1] + m[2], b = m[1] - m[2], c = m[3] + m[4], e = m[3] - m[4];
+    o[0] = m[0] + a + c;
+    o[1] = fmaf(2.0f, e, b);
+    o[2] = fmaf(4.0f, c, a);
+    o[3] = fmaf(8.0f, e, b) + m[5];
+}
+
+__device__ __forceinline__ void g6(const float g[3], float o[6]) {
+    const float s = g[0] + g[2];
+    o[0] = 0.25f * g[0];
+    o[1] = (-1.0f / 6.0f) * (s + g[1]);
+    o[2] = (-1.0f / 6.0f) * (s - g[1]);
+    o[3] = fmaf(1.0f / 24.0f, g[0], fmaf(1.0f / 12.0f, g[1], (1.0f / 6.0f) * g[2]));
+    o[4] = fmaf(1.0f / 24.0f, g[0], fmaf(-1.0f / 12.0f, g[1], (1.0f / 6.0f) * g[2]));
+    o[5] = g[2];
+}
+
+// U = G g G^T for each filter. flip: g is w[c][m] rotated 180 degrees (the filters of dx = conv(dy, ...)), with w [C][M][3][3]
+// read as [M'=C... ]: out filter (m, c) = w[c][m] rotated. Else filter (m, c) = w[m][c].
+extern "C" __global__ void vk_wino4_filter(const float* __restrict__ w, float* U, unsigned M, unsigned C, unsigned total, int flip) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned c = i / M, m = i - c * M;  // m fastest: the 36 writes of neighbouring threads are contiguous
+        float g[3][3];
+        if (flip) {
+            const float* p = w + ((size_t)c * M + m) * 9;  // the forward conv's weight [C_out_fwd = C][C_in_fwd = M]
+#pragma unroll
+            for (int u = 0; u < 9; u++) g[u / 3][u % 3] = p[8 - u];
+        } else {
+            const float* p = w + ((size_t)m * C + c) * 9;
+#pragma unroll
+            for (int u = 0; u < 9; u++) g[u / 3][u % 3] = p[u];
+        }
+        float t[6][3];  // G g
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const float col[3] = {g[0][j], g[1][j], g[2][j]};
+            float o[6];
+            g6(col, o);
+#pragma unroll
+            for (int a = 0; a < 6; a++) t[a][j] = o[a];
+        }
+        const size_t s = (size_t)C * M;
+        float* up = U + (size_t)c * M + m;
+#pragma unroll
+        for (int a = 0; a < 6; a++) {  // (G g) G^T
+            float o[6];
+            g6(t[a], o);
+#pragma unroll
+            for (int b = 0; b < 6; b++) up[(a * 6 + b) * s] = o[b];
+        }
+    }
+}
+
+extern "C" __global__ void vk_wino4_in(const float* __restrict__ x, float* __restrict__ V, unsigned C, unsigned H, unsigned W,
+                                       unsigned th, unsigned tw, unsigned T, unsigned ph, unsigned pw, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned c = i / T, t = i - c * T;
+        const unsigned b = t / (th * tw), r = t - b * th * tw, ty = r / tw, tx = r - ty * tw;
+        const int y0 = (int)(4 * ty) - (int)ph, x0 = (int)(4 * tx) - (int)pw;
+        const float* xp = x + ((size_t)b * C + c) * H * W;
+        float d[6][6];
+#pragma unroll
+        for (int u = 0; u < 6; u++)
+#pragma unroll
+            for (int v = 0; v < 6; v++) {
+                const int yy = y0 + u, xx = x0 + v;
+                d[u][v] = ((unsigned)yy < H && (unsigned)xx < W) ? __ldg(xp + yy * (int)W + xx) : 0.0f;
+            }
+        float e[6][6];
+#pragma unroll
+        for (int v = 0; v < 6; v++) {
+            float col[6], o[6];
+#pragma unroll
+            for (int u = 0; u < 6; u++) col[u] = d[u][v];
+            bt6(col, o);
+#pragma unroll
+            for (int u = 0; u < 6; u++) e[u][v] = o[u];
+        }
+        const size_t s = (size_t)C * T;
+        float* vp = V + (size_t)c * T + t;
+#pragma unroll
+        for (int u = 0; u < 6; u++) {
+            float o[6];
+            bt6(e[u], o);
+#pragma unroll
+            for (int v = 0; v < 6; v++) vp[(u * 6 + v) * s] = o[v];
+        }
+    }
+}
+
+// tr: Mb is [36][T][M] (the GEMM was run with its operands swapped: the same sums, for few tiles)
+extern "C" __global__ void vk_wino4_out(const float* __restrict__ Mb, const float* __restrict__ bias, float* y, unsigned M, unsigned T, unsigned th,
+                                        unsigned tw, unsigned OH, unsigned OW, unsigned total, int tr) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned m, t;
+        if (tr) {
+            m = i % M;
+            t = i / M;
+        } else {
+            m = i / T;
+            t = i - m * T;
+        }
+        const unsigned b = t / (th * tw), r = t - b * th * tw, ty = r / tw, tx = r - ty * tw;
+        const size_t s = (size_t)M * T;
+        const float* mp = tr ? Mb + (size_t)t * M + m : Mb + (size_t)m * T + t;
+        float q[6][6];
+#pragma unroll
+        for (int u = 0; u < 36; u++) q[u / 6][u % 6] = __ldg(mp + u * s);
+        float a[4][6];
+#pragma unroll
+        for (int v = 0; v < 6; v++) {
+            float col[6], o[4];
+#pragma unroll
+            for (int u = 0; u < 6; u++) col[u] = q[u][v];
+            at6(col, o);
+#pragma unroll
+            for (int u = 0; u < 4; u++) a[u][v] = o[u];
+        }
+        const float bb = bias ? bias[m] : 0.0f;
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            float o4[4];
+            at6(a[u], o4);
+            const unsigned oy = 4 * ty + u;
+#pragma unroll
+            for (int v = 0; v < 4; v++) {
+                const unsigned ox = 4 * tx + v;
+                if (oy < OH && ox < OW) y[(((size_t)b * M + m) * OH + oy) * OW + ox] = o4[v] + bb;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// dW, fast: BM (m) x BN (k) outputs per block of 256 threads, (BM/16) x (BN/16) per thread in halves of 4 (conflict-free
+// 16-byte shared loads), p in stages of 8 with the next stage's loads in flight, two-level sums (a fresh partial every 64
+// of p, at absolute multiples of 64: every tile gives the same bits). blockIdx.z: p in [z*pc, (z+1)*pc), pc a multiple of 64.
+// ---------------------------------------------------------------------------------------------------------------------
+template <int BM, int BN>
+__device__ __forceinline__ void conv_dw_t(const float* __restrict__ x, const float* __restrict__ dy, float* out,
+        unsigned M, unsigned K, unsigned P, unsigned C, unsigned H, unsigned W, unsigned OHW, unsigned OW, unsigned kh, unsigned kw,
+        unsigned sh, unsigned sw, unsigned ph, unsigned pw, unsigned dh, unsigned dw, unsigned pc, unsigned splits, unsigned xbs, unsigned dybs) {
+    constexpr int TM = BM / 16, TN = BN / 16, LA = BM / 32, LB = BN / 32;
+    // several independent problems (batch zb, strides xbs / dybs): the 36 Winograd GEMMs of a weight gradient
+    const unsigned zb = blockIdx.z / splits, zs = blockIdx.z - zb * splits;
+    x += (size_t)zb * xbs;
+    dy += (size_t)zb * dybs;
+    __shared__ __align__(16) float As[2][16][BM + 4];
+    __shared__ __align__(16) float Bs[2][16][BN + 4];
+    const unsigned tid = threadIdx.x, tx = tid % 16, ty = tid / 16, pl = tid % 8, rl = tid / 8;
+    const unsigned m0 = blockIdx.y * BM, k0 = blockIdx.x * BN;
+    const unsigned pbeg = zs * pc, pend = min(P, pbeg + pc);
+    const unsigned OH = OHW / OW;
+    unsigned kb[LB];
+    int kdy[LB], kdx[LB];
+    bool kok[LB];
+#pragma unroll
+    for (int j = 0; j < LB; j++) {
+        const unsigned k = k0 + rl + 32 * j;
+        kok[j] = k < K;
+        const unsigned kk = kok[j] ? k : 0, c = kk / (kh * kw), r = kk % (kh * kw);
+        kb[j] = c * H * W;
+        kdy[j] = (int)((r / kw) * dh) - (int)ph;
+        kdx[j] = (int)((r % kw) * dw) - (int)pw;
+    }
+    bool mok[LA];
+#pragma unroll
+    for (int j = 0; j < LA; j++) mok[j] = m0 + rl + 32 * j < M;
+    float acc[TM][TN], tot[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; i++)
+#pragma unroll
+        for (int j = 0; j < TN; j++) acc[i][j] = tot[i][j] = 0.0f;
+    // this thread's two positions in each stage of 16 (pl and pl + 8): batch index, row, column; advanced by 16 per stage
+    unsigned pn[2], py[2], px[2];
+#pragma unroll
+    for (int e = 0; e < 2; e++) {
+        const unsigned p = min(pbeg + pl + 8 * e, P - 1), q = p % OHW;
+        pn[e] = p / OHW;
+        py[e] = q / OW;
+        px[e] = q % OW;
+    }
+    float ra[2][LA], rb[2][LB];
+    auto load = [&](unsigned p0) {
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const bool pok = p0 + pl + 8 * e < pend;
+            const float* dyp = dy + ((size_t)pn[e] * M + m0 + rl) * OHW + py[e] * OW + px[e];
+            const float* xp = x + (size_t)pn[e] * C * H * W;
+#pragma unroll
+            for (int j = 0; j < LA; j++) ra[e][j] = (pok && mok[j]) ? __ldg(dyp + (size_t)(32 * j) * OHW) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < LB; j++) {
+                const int iy = (int)(py[e] * sh) + kdy[j], ix = (int)(px[e] * sw) + kdx[j];
+                rb[e][j] = (pok && kok[j] && (unsigned)iy < H && (unsigned)ix < W) ? __ldg(xp + kb[j] + iy * (int)W + ix) : 0.0f;
+            }
+            // next stage: 16 positions on
+            px[e] += 16;
+            while (px[e] >= OW) {
+                px[e] -= OW;
+                if (++py[e] == OH) {
+                    py[e] = 0;
+                    ++pn[e];
+                }
+            }
+        }
+    };
+    auto store = [&](int buf) {
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+#pragma unroll
+            for (int j = 0; j < LA; j++) As[buf][pl + 8 * e][rl + 32 * j] = ra[e][j];
+#pragma unroll
+            for (int j = 0; j < LB; j++) Bs[buf][pl + 8 * e][rl + 32 * j] = rb[e][j];
+        }
+    };
+    int buf = 0;
+    if (pbeg < pend) {
+        load(pbeg);
+        store(0);
+    }
+    __syncthreads();
+    for (unsigned p0 = pbeg; p0 < pend; p0 += 16) {
+        const bool more = p0 + 16 < pend;
+        if (more) load(p0 + 16);
+#pragma unroll
+        for (int s = 0; s < 16; s++) {
+            float av[TM], bv[TN];
+#pragma unroll
+            for (int h = 0; h < TM / 4; h++) {
+                const float4 a = *reinterpret_cast<const float4*>(&As[buf][s][h * 64 + ty * 4]);
+                av[h * 4] = a.x; av[h * 4 + 1] = a.y; av[h * 4 + 2] = a.z; av[h * 4 + 3] = a.w;
+            }
+#pragma unroll
+            for (int h = 0; h < TN / 4; h++) {
+                const float4 b = *reinterpret_cast<const float4*>(&Bs[buf][s][h * 64 + tx * 4]);
+                bv[h * 4] = b.x; bv[h * 4 + 1] = b.y; bv[h * 4 + 2] = b.z; bv[h * 4 + 3] = b.w;
+            }
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+#pragma unroll
+                for (int j = 0; j < TN; j++) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        // fold at absolute multiples of 64 of p (pbeg is one) and at the end
+        if ((p0 + 16 - pbeg) % 64 == 0 || !more) {
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+#pragma unroll
+                for (int j = 0; j < TN; j++) {
+                    tot[i][j] += acc[i][j];
+                    acc[i][j] = 0.0f;
+                }
+        }
+        if (more) {
+            store(buf ^ 1);
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+    float* o = out + (size_t)blockIdx.z * M * K;
+#pragma unroll
+    for (int i = 0; i < TM; i++) {
+        const unsigned m = m0 + (i / 4) * 64 + ty * 4 + i % 4;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < TN; j++) {
+            const unsigned k = k0 + (j / 4) * 64 + tx * 4 + j % 4;
+            if (k < K) o[(size_t)m * K + k] = tot[i][j];
+        }
+    }
+}
+
+#define DWG_PARAMS const float* __restrict__ x, const float* __restrict__ dy, float* out, unsigned M, unsigned K, unsigned P, unsigned C, \
+    unsigned H, unsigned W, unsigned OHW, unsigned OW, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw, unsigned dh, unsigned dw, unsigned pc, \
+    unsigned splits, unsigned xbs, unsigned dybs
+#define DWG_ARGS x, dy, out, M, K, P, C, H, W, OHW, OW, kh, kw, sh, sw, ph, pw, dh, dw, pc, splits, xbs, dybs
+extern "C" __global__ void __launch_bounds__(256) vk_dw_128x128(DWG_PARAMS) { conv_dw_t<128, 128>(DWG_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_dw_64x128(DWG_PARAMS) { conv_dw_t<64, 128>(DWG_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_dw_128x64(DWG_PARAMS) { conv_dw_t<128, 64>(DWG_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_dw_64x64(DWG_PARAMS) { conv_dw_t<64, 64>(DWG_ARGS); }
+
+// The weights of one output phase of a strided conv's dx: rows (m, ty, tx), columns c,
+// value w[m][c][ry + sh (Jy-1-ty)][rx + sw (Jx-1-tx)] (the phase's taps, flipped).
+extern "C" __global__ void vk_wsub(const float* __restrict__ w, float* wt, unsigned M, unsigned C, unsigned kh, unsigned kw, unsigned ry, unsigned rx,
+                                   unsigned sh, unsigned sw, unsigned Jy, unsigned Jx, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned c = i % C, r = i / C;
+        const unsigned tx = r % Jx;
+        r /= Jx;
+        const unsigned ty = r % Jy, m = r / Jy;
+        const unsigned ky = ry + sh * (Jy - 1 - ty), kx = rx + sw * (Jx - 1 - tx);
+        wt[i] = w[((size_t)(m * C + c) * kh + ky) * kw + kx];
+    }
+}
+
+// dx[pl][sh*u + a][sw*v + b] = src[pl][oy][ox], u = oy + offy, v = ox + offx, for 0 <= u < U, 0 <= v < V
+extern "C" __global__ void vk_scatter_phase(const float* __restrict__ src, float* dx, unsigned total, unsigned OY, unsigned OX, unsigned H, unsigned W,
+                                            unsigned a, unsigned b, unsigned sh, unsigned sw, int offy, int offx, unsigned U, unsigned V) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned ox = i % OX, r = i / OX, oy = r % OY, pl = r / OY;
+        const int uu = (int)oy + offy, vv = (int)ox + offx;
+        if (uu >= 0 && vv >= 0 && (unsigned)uu < U && (unsigned)vv < V) dx[((size_t)pl * H + sh * uu + a) * W + sw * vv + b] = src[i];
+    }
+}
+
+// y[b][i] = sum over s of ws[b * splits + s][i], in order (n = per-batch size)
+extern "C" __global__ void vk_sum_splits_b(const float* __restrict__ ws, float* y, unsigned n, unsigned splits, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned b = i / n, j = i - b * n;
+        const float* p = ws + (size_t)b * splits * n + j;
+        float s = p[0];
+        for (unsigned z = 1; z < splits; z++) s += p[(size_t)z * n];
+        y[i] = s;
+    }
+}
+
+// Winograd F(4x4) weight gradient, step 1: dYt[xi][m][t] = (A dY A^T) of the 4x4 tile t of dy (zero past the output).
+// A = [1 0 0 0; 1 1 1 1; 1 -1 1 -1; 1 2 4 8; 1 -2 4 -8; 0 0 0 1]
+__device__ __forceinline__ void a6(const float q[4], float o[6]) {
+    const float e = q[0] + q[2], f = q[1] + q[3], g = fmaf(4.0f, q[2], q[0]), h = fmaf(8.0f, q[3], 2.0f * q[1]);
+    o[0] = q[0];
+    o[1] = e + f;
+    o[2] = e - f;
+    o[3] = g + h;
+    o[4] = g - h;
+    o[5] = q[3];
+}
+
+extern "C" __global__ void vk_wino4_dy(const float* __restrict__ dy, float* __restrict__ D, unsigned M, unsigned OH, unsigned OW,
+                                       unsigned th, unsigned tw, unsigned T, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned m = i / T, t = i - m * T;
+        const unsigned b = t / (th * tw), r = t - b * th * tw, ty = r / tw, tx = r - ty * tw;
+        const float* p = dy + ((size_t)b * M + m) * OH * OW;
+        float q[4][4];
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+#pragma unroll
+            for (int v = 0; v < 4; v++) {
+                const unsigned yy = 4 * ty + u, xx = 4 * tx + v;
+                q[u][v] = (yy < OH && xx < OW) ? __ldg(p + yy * OW + xx) : 0.0f;
+            }
+        float e[6][4];  // A q, column by column
+#pragma unroll
+        for (int v = 0; v < 4; v++) {
+            const float col[4] = {q[0][v], q[1][v], q[2][v], q[3][v]};
+            float o[6];
+            a6(col, o);
+#pragma unroll
+            for (int u = 0; u < 6; u++) e[u][v] = o[u];
+        }
+        const size_t s = (size_t)M * T;
+        float* dp = D + (size_t)m * T + t;
+#pragma unroll
+        for (int u = 0; u < 6; u++) {  // (A q) A^T, row by row
+            float o[6];
+            a6(e[u], o);
+#pragma unroll
+            for (int v = 0; v < 6; v++) dp[(u * 6 + v) * s] = o[v];
+        }
+    }
+}
+
+// step 3: dW[m][c] = G^T dU[m][c] G (dU [36][M][C]), the adjoint of the filter transform
+__device__ __forceinline__ void gt6(const float u[6], float o[3]) {
+    // G^T = [1/4 -1/6 -1/6 1/24 1/24 0; 0 -1/6 1/6 1/12 -1/12 0; 0 -1/6 -1/6 1/6 1/6 1]
+    const float s12 = u[1] + u[2], d12 = u[2] - u[1], s34 = u[3] + u[4], d34 = u[3] - u[4];
+    o[0] = fmaf(0.25f, u[0], fmaf(-1.0f / 6.0f, s12, (1.0f / 24.0f) * s34));
+    o[1] = fmaf(1.0f / 6.0f, d12, (1.0f / 12.0f) * d34);
+    o[2] = fmaf(-1.0f / 6.0f, s12, fmaf(1.0f / 6.0f, s34, u[5]));
+}
+
+extern "C" __global__ void vk_wino4_dfilter(const float* __restrict__ dU, float* dw, unsigned M, unsigned C, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned m = i / C, c = i - m * C;
+        const size_t s = (size_t)M * C;
+        const float* up = dU + (size_t)m * C + c;
+        float u[6][6];
+#pragma unroll
+        for (int a = 0; a < 36; a++) u[a / 6][a % 6] = __ldg(up + a * s);
+        float t[3][6];  // G^T u
+#pragma unroll
+        for (int b = 0; b < 6; b++) {
+            const float col[6] = {u[0][b], u[1][b], u[2][b], u[3][b], u[4][b], u[5][b]};
+            float o[3];
+            gt6(col, o);
+#pragma unroll
+            for (int a = 0; a < 3; a++) t[a][b] = o[a];
+        }
+        float* wp = dw + (size_t)i * 9;
+#pragma unroll
+        for (int a = 0; a < 3; a++) {  // (G^T u) G
+            float o[3];
+            gt6(t[a], o);
+#pragma unroll
+            for (int b = 0; b < 3; b++) wp[a * 3 + b] = o[b];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Winograd F(2x2, 3x3) for training (convs on small images, where F(4x4) has too few tiles): error ~2e-7, as direct.
+// 4x4 input tiles stepping by 2, 16 GEMMs. B^T = [1 0 -1 0; 0 1 1 0; 0 -1 1 0; 0 1 0 -1], G = [1 0 0; .5 .5 .5; .5 -.5 .5; 0 0 1],
+// A^T = [1 1 1 0; 0 1 -1 -1]
+// ---------------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ void bt4(const float d[4], float o[4]) { o[0] = d[0] - d[2]; o[1] = d[1] + d[2]; o[2] = d[2] - d[1]; o[3] = d[1] - d[3]; }
+__device__ __forceinline__ void g4(const float g[3], float o[4]) {
+    const float s = g[0] + g[2];
+    o[0] = g[0];
+    o[1] = 0.5f * (s + g[1]);
+    o[2] = 0.5f * (s - g[1]);
+    o[3] = g[2];
+}
+__device__ __forceinline__ void at4(const float m[4], float o[2]) { o[0] = m[0] + m[1] + m[2]; o[1] = m[1] - m[2] - m[3]; }
+// A = [1 0; 1 1; 1 -1; 0 -1]
+__device__ __forceinline__ void a4(const float q[2], float o[4]) { o[0] = q[0]; o[1] = q[0] + q[1]; o[2] = q[0] - q[1]; o[3] = -q[1]; }
+// G^T = [1 .5 .5 0; 0 .5 -.5 0; 0 .5 .5 1]
+__device__ __forceinline__ void gt4(const float u[4], float o[3]) {
+    o[0] = fmaf(0.5f, u[1] + u[2], u[0]);
+    o[1] = 0.5f * (u[1] - u[2]);
+    o[2] = fmaf(0.5f, u[1] + u[2], u[3]);
+}
+
+extern "C" __global__ void vk_wino2_filter(const float* __restrict__ w, float* U, unsigned M, unsigned C, unsigned total, int flip) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned c = i / M, m = i - c * M;
+        float g[3][3];
+        const float* p = flip ? w + ((size_t)c * M + m) * 9 : w + ((size_t)m * C + c) * 9;
+#pragma unroll
+        for (int u = 0; u < 9; u++) g[u / 3][u % 3] = flip ? p[8 - u] : p[u];
+        float t[4][3];
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const float col[3] = {g[0][j], g[1][j], g[2][j]};
+            float o[4];
+            g4(col, o);
+#pragma unroll
+            for (int a = 0; a < 4; a++) t[a][j] = o[a];
+        }
+        const size_t s = (size_t)C * M;
+        float* up = U + (size_t)c * M + m;
+#pragma unroll
+        for (int a = 0; a < 4; a++) {
+            float o[4];
+            g4(t[a], o);
+#pragma unroll
+            for (int b = 0; b < 4; b++) up[(a * 4 + b) * s] = o[b];
+        }
+    }
+}
+
+extern "C" __global__ void vk_wino2_in(const float* __restrict__ x, float* __restrict__ V, unsigned C, unsigned H, unsigned W,
+                                       unsigned th, unsigned tw, unsigned T, unsigned ph, unsigned pw, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned c = i / T, t = i - c * T;
+        const unsigned b = t / (th * tw), r = t - b * th * tw, ty = r / tw, tx = r - ty * tw;
+        const int y0 = (int)(2 * ty) - (int)ph, x0 = (int)(2 * tx) - (int)pw;
+        const float* xp = x + ((size_t)b * C + c) * H * W;
+        float d[4][4];
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+#pragma unroll
+            for (int v = 0; v < 4; v++) {
+                const int yy = y0 + u, xx = x0 + v;
+                d[u][v] = ((unsigned)yy < H && (unsigned)xx < W) ? __ldg(xp + yy * (int)W + xx) : 0.0f;
+            }
+        float e[4][4];
+#pragma unroll
+        for (int v = 0; v < 4; v++) {
+            const float col[4] = {d[0][v], d[1][v], d[2][v], d[3][v]};
+            float o[4];
+            bt4(col, o);
+#pragma unroll
+            for (int u = 0; u < 4; u++) e[u][v] = o[u];
+        }
+        const size_t s = (size_t)C * T;
+        float* vp = V + (size_t)c * T + t;
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            float o[4];
+            bt4(e[u], o);
+#pragma unroll
+            for (int v = 0; v < 4; v++) vp[(u * 4 + v) * s] = o[v];
+        }
+    }
+}
+
+extern "C" __global__ void vk_wino2_out(const float* __restrict__ Mb, const float* __restrict__ bias, float* y, unsigned M, unsigned T, unsigned th,
+                                        unsigned tw, unsigned OH, unsigned OW, unsigned total, int tr) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned m, t;
+        if (tr) {
+            m = i % M;
+            t = i / M;
+        } else {
+            m = i / T;
+            t = i - m * T;
+        }
+        const unsigned b = t / (th * tw), r = t - b * th * tw, ty = r / tw, tx = r - ty * tw;
+        const size_t s = (size_t)M * T;
+        const float* mp = tr ? Mb + (size_t)t * M + m : Mb + (size_t)m * T + t;
+        float q[4][4];
+#pragma unroll
+        for (int u = 0; u < 16; u++) q[u / 4][u % 4] = __ldg(mp + u * s);
+        float a[2][4];
+#pragma unroll
+        for (int v = 0; v < 4; v++) {
+            const float col[4] = {q[0][v], q[1][v], q[2][v], q[3][v]};
+            float o[2];
+            at4(col, o);
+            a[0][v] = o[0];
+            a[1][v] = o[1];
+        }
+        const float bb = bias ? bias[m] : 0.0f;
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            float o2[2];
+            at4(a[u], o2);
+            const unsigned oy = 2 * ty + u;
+#pragma unroll
+            for (int v = 0; v < 2; v++) {
+                const unsigned ox = 2 * tx + v;
+                if (oy < OH && ox < OW) y[(((size_t)b * M + m) * OH + oy) * OW + ox] = o2[v] + bb;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void vk_wino2_dy(const float* __restrict__ dy, float* __restrict__ D, unsigned M, unsigned OH, unsigned OW,
+                                       unsigned th, unsigned tw, unsigned T, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned m = i / T, t = i - m * T;
+        const unsigned b = t / (th * tw), r = t - b * th * tw, ty = r / tw, tx = r - ty * tw;
+        const float* p = dy + ((size_t)b * M + m) * OH * OW;
+        float q[2][2];
+#pragma unroll
+        for (int u = 0; u < 2; u++)
+#pragma unroll
+            for (int v = 0; v < 2; v++) {
+                const unsigned yy = 2 * ty + u, xx = 2 * tx + v;
+                q[u][v] = (yy < OH && xx < OW) ? __ldg(p + yy * OW + xx) : 0.0f;
+            }
+        float e[4][2];
+#pragma unroll
+        for (int v = 0; v < 2; v++) {
+            const float col[2] = {q[0][v], q[1][v]};
+            float o[4];
+            a4(col, o);
+#pragma unroll
+            for (int u = 0; u < 4; u++) e[u][v] = o[u];
+        }
+        const size_t s = (size_t)M * T;
+        float* dp = D + (size_t)m * T + t;
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            float o[4];
+            a4(e[u], o);
+#pragma unroll
+            for (int v = 0; v < 4; v++) dp[(u * 4 + v) * s] = o[v];
+        }
+    }
+}
+
+extern "C" __global__ void vk_wino2_dfilter(const float* __restrict__ dU, float* dw, unsigned M, unsigned C, unsigned total) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const size_t s = (size_t)M * C;
+        const float* up = dU + i;
+        float u[4][4];
+#pragma unroll
+        for (int a = 0; a < 16; a++) u[a / 4][a % 4] = __ldg(up + a * s);
+        float t[3][4];
+#pragma unroll
+        for (int b = 0; b < 4; b++) {
+            const float col[4] = {u[0][b], u[1][b], u[2][b], u[3][b]};
+            float o[3];
+            gt4(col, o);
+#pragma unroll
+            for (int a = 0; a < 3; a++) t[a][b] = o[a];
+        }
+        float* wp = dw + (size_t)i * 9;
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+            float o[3];
+            gt4(t[a], o);
+#pragma unroll
+            for (int b = 0; b < 3; b++) wp[a * 3 + b] = o[b];
+        }
+    }
+}

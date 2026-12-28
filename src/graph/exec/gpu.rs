@@ -846,14 +846,14 @@ mod tests {
         for case in 0..600 {
             let kind = case % 5; // 0 dense, 1 depthwise, 2 grouped, 3 1x1, 4 Winograd-sized dense 3x3
             let (k, groups, cin, cout) = match kind {
-                0 => (pick(&mut rng, &[1, 3, 5, 7]), 1, pick(&mut rng, &[1, 3, 8, 16, 24, 40, 64]), pick(&mut rng, &[4, 8, 16, 24, 32, 48, 96])),
+                0 => (pick(&mut rng, &[1, 2, 3, 4, 5, 6, 7]), 1, pick(&mut rng, &[1, 3, 8, 16, 24, 40, 64]), pick(&mut rng, &[4, 8, 16, 24, 32, 48, 96])),
                 1 => {
                     let c = pick(&mut rng, &[8, 16, 24, 48, 96]);
-                    (pick(&mut rng, &[3, 5, 7]), c, c, c)
+                    (pick(&mut rng, &[2, 3, 4, 5, 6, 7]), c, c, c)
                 }
                 2 => {
                     let gs = pick(&mut rng, &[2, 3, 4, 6]);
-                    (pick(&mut rng, &[1, 3]), gs, gs * pick(&mut rng, &[2, 4, 8]), gs * pick(&mut rng, &[4, 8, 16, 5]))
+                    (pick(&mut rng, &[1, 2, 3, 5]), gs, gs * pick(&mut rng, &[2, 4, 8]), gs * pick(&mut rng, &[4, 8, 16, 5]))
                 }
                 3 => (1, 1, pick(&mut rng, &[8, 32, 64, 100, 256]), pick(&mut rng, &[16, 32, 64, 96, 200])),
                 _ => (3, 1, pick(&mut rng, &[64, 96, 128]), pick(&mut rng, &[32, 64, 128])),
@@ -888,7 +888,9 @@ mod tests {
                 nodes.push(nd("r", conv.clone(), &["x", "w2", ""], "r"));
                 nodes.push(nd("c", conv, &[src, "w", "b", "r"], "y0"));
             } else {
-                nodes.push(nd("c", conv, &[src, "w", "b"], "y0"));
+                // with or without a bias
+                let b = if rng.below(3) == 0 { "" } else { "b" };
+                nodes.push(nd("c", conv, &[src, "w", b], "y0"));
             }
             let act_name = format!("{act:?}");
             let squash = act.is_some();

@@ -74,6 +74,101 @@ fn main() {
         }
         return;
     }
+    if std::env::args().any(|a| a == "--train") {
+        // training convs (forward, dx, dw on GPU tensors) against float64, and their time; as bench cudnn_train_acc.py
+        use vanilla_core::kernels::conv::{conv_backward, conv_forward, ConvParams};
+        use vanilla_core::tensor::device::Device;
+        for &(n, c, h, m, k, s) in &[(16usize, 64usize, 32usize, 64usize, 3usize, 1usize), (16, 128, 16, 128, 3, 1), (16, 256, 8, 256, 3, 1), (16, 512, 4, 512, 3, 1), (16, 64, 32, 128, 3, 2), (16, 3, 128, 64, 7, 2)] {
+            let mut rng = Rng::new(0);
+            let x = Tensor::randn([n, c, h, h], &mut rng);
+            let w = vanilla_core::kernels::elementwise::scale(&Tensor::randn([m, c, k, k], &mut rng), 1.0 / ((c * k * k) as f32).sqrt());
+            let pd = k / 2;
+            let oh = (h + 2 * pd - k) / s + 1;
+            let dy = Tensor::randn([n, m, oh, oh], &mut rng);
+            let p = ConvParams::uniform(2, s, pd, 1, 1);
+            // float64 references
+            let (xd, wd, gd) = (x.data(), w.data(), dy.data());
+            let (mut y64, mut dx64, mut dw64) = (vec![0f64; n * m * oh * oh], vec![0f64; x.numel()], vec![0f64; w.numel()]);
+            for b in 0..n {
+                for mo in 0..m {
+                    for oy in 0..oh {
+                        for ox in 0..oh {
+                            let yi = ((b * m + mo) * oh + oy) * oh + ox;
+                            let g = gd[yi] as f64;
+                            let mut acc = 0f64;
+                            for ci in 0..c {
+                                for ky in 0..k {
+                                    let iy = (oy * s + ky) as isize - pd as isize;
+                                    if iy < 0 || iy as usize >= h {
+                                        continue;
+                                    }
+                                    for kx in 0..k {
+                                        let ix = (ox * s + kx) as isize - pd as isize;
+                                        if ix < 0 || ix as usize >= h {
+                                            continue;
+                                        }
+                                        let xi = ((b * c + ci) * h + iy as usize) * h + ix as usize;
+                                        let wi = ((mo * c + ci) * k + ky) * k + kx;
+                                        acc += xd[xi] as f64 * wd[wi] as f64;
+                                        dx64[xi] += g * wd[wi] as f64;
+                                        dw64[wi] += g * xd[xi] as f64;
+                                    }
+                                }
+                            }
+                            y64[yi] = acc;
+                        }
+                    }
+                }
+            }
+            let score = |t: &Tensor, r: &[f64]| {
+                let t = t.to(Device::Cpu);
+                let mx = r.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let e = t.data().iter().zip(r).fold(0f64, |a, (p, q)| a.max((*p as f64 - q).abs()));
+                let rms_e = (t.data().iter().zip(r).map(|(p, q)| (*p as f64 - q).powi(2)).sum::<f64>() / r.len() as f64).sqrt();
+                let rms = (r.iter().map(|q| q * q).sum::<f64>() / r.len() as f64).sqrt();
+                format!("{:.1e}/{:.1e}", e / mx, rms_e / rms)
+            };
+            let (xg, wg, gg) = (x.to(Device::Cuda), w.to(Device::Cuda), dy.to(Device::Cuda));
+            let step = || {
+                let y = conv_forward(&xg, &wg, None, &p);
+                let gr = conv_backward(&xg, &wg, &gg, &p, true, true, false);
+                (y, gr)
+            };
+            let (y, gr) = step();
+            for _ in 0..3 {
+                step();
+            }
+            gpu.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                step();
+            }
+            gpu.synchronize().unwrap();
+            let ms = t.elapsed().as_secs_f64() * 100.0;
+            let part = |f: &dyn Fn()| {
+                f();
+                gpu.synchronize().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..10 {
+                    f();
+                }
+                gpu.synchronize().unwrap();
+                t.elapsed().as_secs_f64() * 100.0
+            };
+            let tf = part(&|| drop(conv_forward(&xg, &wg, None, &p)));
+            let tx = part(&|| drop(conv_backward(&xg, &wg, &gg, &p, true, false, false)));
+            let tw = part(&|| drop(conv_backward(&xg, &wg, &gg, &p, false, true, false)));
+            let gf = 2.0 * (n * m * oh * oh * c * k * k) as f64 / 1e9;
+            println!("   fwd {tf:.2} ms ({:.2} TFLOP/s direct-equivalent)  dx {tx:.2} ms  dw {tw:.2} ms ({:.2})", gf / tf, gf / tw);
+            println!(
+                "{n}x{c}x{h} -> {m} k{k}s{s}: fwd max/rms {}  dx {}  dw {}  fwd+bwd {ms:.2} ms",
+                score(&y, &y64),
+                score(gr.dx.as_ref().unwrap(), &dx64),
+                score(gr.dw.as_ref().unwrap(), &dw64)
+            );
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--acc") {
         // the conv kernels against a float64 direct convolution: max |err| / max |ref|, and rms err / rms ref
         use vanilla_core::kernels::conv::ConvParams;

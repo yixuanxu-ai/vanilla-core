@@ -116,7 +116,50 @@ impl Tensor {
     }
     #[inline]
     pub fn device(&self) -> Device {
-        self.device
+        if self.storage.is_managed() {
+            Device::Cuda
+        } else {
+            Device::Cpu
+        }
+    }
+
+    #[inline]
+    pub fn is_cuda(&self) -> bool {
+        self.storage.is_managed()
+    }
+
+    /// Address of the data for GPU kernels (managed memory; no wait for queued work).
+    #[inline]
+    pub fn dev_ptr(&self) -> u64 {
+        self.storage.dev_ptr()
+    }
+
+    /// Mutable address for GPU kernels; copies first if the buffer is shared (copy-on-write, on the GPU).
+    #[inline]
+    pub fn dev_ptr_mut(&mut self) -> u64 {
+        Arc::make_mut(&mut self.storage).dev_ptr()
+    }
+
+    /// A tensor on the GPU with unspecified contents, for kernels that overwrite every element.
+    pub fn empty_cuda(shape: impl Into<Shape>) -> Tensor {
+        let shape = shape.into();
+        Tensor { storage: Arc::new(AlignedBuf::new_managed(shape.numel()).expect("CUDA allocation failed")), shape, device: Device::Cuda }
+    }
+
+    /// A zero tensor on the GPU.
+    pub fn zeros_cuda(shape: impl Into<Shape>) -> Tensor {
+        let t = Tensor::empty_cuda(shape);
+        crate::runtime::cuda::Gpu::get().and_then(|g| g.memset_zero(t.dev_ptr(), t.numel())).expect("CUDA memset failed");
+        t
+    }
+
+    /// An empty tensor on the same device as `self`.
+    pub fn empty_like_dev(&self, shape: impl Into<Shape>) -> Tensor {
+        if self.is_cuda() {
+            Tensor::empty_cuda(shape)
+        } else {
+            Tensor::empty(shape)
+        }
     }
     #[inline]
     pub fn dtype(&self) -> DType {
@@ -163,8 +206,19 @@ impl Tensor {
 
     /// Transfer to a device (only the CPU exists today; this is the hook for GPU backends).
     pub fn to(&self, device: Device) -> Tensor {
-        match device {
-            Device::Cpu => self.clone(),
+        match (device, self.device()) {
+            (Device::Cpu, Device::Cpu) | (Device::Cuda, Device::Cuda) => self.clone(),
+            // driver copies: the pages stay where the work is (no host writes into GPU memory, no faults later)
+            (Device::Cuda, Device::Cpu) => {
+                let t = Tensor::empty_cuda(self.shape.clone());
+                crate::runtime::cuda::Gpu::get().and_then(|g| g.copy_from_host(t.dev_ptr(), self.data())).expect("CUDA copy failed");
+                t
+            }
+            (Device::Cpu, Device::Cuda) => {
+                let mut t = Tensor::empty(self.shape.clone());
+                crate::runtime::cuda::Gpu::get().and_then(|g| g.copy_to_host(t.data_mut(), self.dev_ptr())).expect("CUDA copy failed");
+                t
+            }
         }
     }
 

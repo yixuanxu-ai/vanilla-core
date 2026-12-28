@@ -57,6 +57,11 @@ fn geom(x: &[usize], p: &PoolParams) -> PoolGeom {
     PoolGeom { nc: x[0] * x[1], sp, o, nd }
 }
 
+/// Output dims of a pooling of an input with dims `x`.
+pub fn pool_out_dims(x: &[usize], p: &PoolParams) -> Vec<usize> {
+    out_dims(x, &geom(x, p))
+}
+
 fn out_dims(x: &[usize], g: &PoolGeom) -> Vec<usize> {
     let mut d = vec![x[0], x[1]];
     d.extend_from_slice(&g.o[3 - g.nd..]);
@@ -153,6 +158,11 @@ fn max_pool_fast(x: &Tensor, p: &PoolParams, g: &PoolGeom, y: &mut Tensor) {
 
 /// Max pooling. Returns the output and (if `with_indices`) the in-plane argmax of every output.
 pub fn max_pool_forward(x: &Tensor, p: &PoolParams, with_indices: bool) -> (Tensor, Option<Vec<u32>>) {
+    if !with_indices {
+        if let Some((y, _)) = crate::kernels::cuda_train::max_pool(x, p) {
+            return (y, None);
+        }
+    }
     let g = geom(x.dims(), p);
     let mut y = Tensor::empty(out_dims(x.dims(), &g));
     if !with_indices {
@@ -308,6 +318,9 @@ pub fn avg_pool_backward(x_dims: &[usize], p: &PoolParams, dy: &Tensor) -> Tenso
 
 /// Global average pooling: `[N, C, ...] -> [N, C, 1, ...]` (spatial dims kept as 1).
 pub fn global_avg_pool(x: &Tensor) -> Tensor {
+    if let Some(y) = crate::kernels::cuda_train::global_avg_pool(x) {
+        return y;
+    }
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let mut d = vec![n, c];
@@ -323,6 +336,9 @@ pub fn global_avg_pool(x: &Tensor) -> Tensor {
 }
 
 pub fn global_avg_pool_backward(x_dims: &[usize], dy: &Tensor) -> Tensor {
+    if let Some(dx) = crate::kernels::cuda_train::global_avg_pool_backward(x_dims, dy) {
+        return dx;
+    }
     let nc = x_dims[0] * x_dims[1];
     let mut dx = Tensor::empty(x_dims);
     let plane = dx.numel() / nc.max(1);

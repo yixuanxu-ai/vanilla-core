@@ -2,7 +2,7 @@
 //! Data and initial weights come from `python bench/finetune.py prep`; training mirrors
 //! `bench/finetune.py run` exactly (data order, init, SGD momentum 0.9, lr 0.01, wd 1e-4).
 //!
-//!     cargo run --release --example finetune -- OUT_DIR [threads] [batch] [epochs]
+//!     cargo run --release --example finetune -- OUT_DIR [threads] [batch] [epochs] [cpu|cuda]
 use std::time::Instant;
 use vanilla_core::autograd::{functions as F, no_grad};
 use vanilla_core::nn::models::ResNet;
@@ -24,6 +24,7 @@ fn main() {
     let threads: usize = a.get(1).map_or(1, |s| s.parse().unwrap());
     let batch: usize = a.get(2).map_or(16, |s| s.parse().unwrap());
     let epochs: usize = a.get(3).map_or(1, |s| s.parse().unwrap());
+    let cuda = a.get(4).is_some_and(|d| d == "cuda");
     parallel::set_num_threads(threads);
     let get = |f: &str| io::load(format!("{dir}/{f}")).unwrap();
     let (tr, va, init) = (get("train.vt"), get("val.vt"), get("init.vt"));
@@ -43,6 +44,9 @@ fn main() {
     });
     assert_eq!(loaded, init.len(), "every pretrained tensor must be used");
 
+    if cuda {
+        nn::to_device(&m, vanilla_core::tensor::device::Device::Cuda);
+    }
     let (x, y) = (find(&tr, "input"), find(&tr, "label"));
     let labels: Vec<usize> = y.data().iter().map(|&v| v as usize).collect();
     let mut opt = Sgd::new(nn::parameters(&m), 0.01, 0.9, 1e-4, false);
@@ -59,7 +63,11 @@ fn main() {
             opt.zero_grad();
             loss.backward();
             opt.step();
+            let queued = t.elapsed().as_secs_f64();
             last = loss.item();
+            if std::env::var_os("VANILLA_STEP_SPLIT").is_some() {
+                eprintln!("step: queued {:.1} ms, done {:.1} ms", queued * 1e3, t.elapsed().as_secs_f64() * 1e3);
+            }
             losses.push(format!("{last:.4}"));
             steps.push(t.elapsed().as_secs_f64());
             i += batch;
@@ -82,7 +90,8 @@ fn main() {
     let mut s = steps[1..].to_vec();
     s.sort_by(f64::total_cmp);
     println!(
-        r#"{{"framework": "vanilla-core", "threads": {threads}, "batch": {batch}, "steps": {}, "median_step_ms": {:.2}, "final_loss": {last:.4}, "val_top1": {:.2}, "losses": [{}]}}"#,
+        r#"{{"framework": "vanilla-core", "device": "{}", "threads": {threads}, "batch": {batch}, "steps": {}, "median_step_ms": {:.2}, "final_loss": {last:.4}, "val_top1": {:.2}, "losses": [{}]}}"#,
+        if cuda { "cuda" } else { "cpu" },
         steps.len(),
         s[s.len() / 2] * 1e3,
         100.0 * correct as f64 / vx.dim(0) as f64,

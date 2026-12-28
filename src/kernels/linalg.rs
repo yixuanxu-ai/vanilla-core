@@ -87,6 +87,11 @@ fn gemv_rows(x: &[f32], rows: usize, k: usize, w: &[f32], b: Option<&[f32]>, act
 
 /// `y = act(x @ w^T + b)` with `x: [N, in]`, `w: [out, in]` (PyTorch layout).
 pub fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>, act: Act) -> Tensor {
+    if act == Act::None {
+        if let Some(y) = crate::kernels::cuda_train::linear(x, w, b) {
+            return y;
+        }
+    }
     let inf = w.dim(1);
     let outf = w.dim(0);
     assert_eq!(x.dim(-1), inf, "linear: input features {} != weight {}", x.dim(-1), inf);
@@ -105,6 +110,9 @@ pub fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>, act: Act) -> Tensor {
 
 /// Gradients of `linear` (without activation): returns (dx, dw, db) as requested.
 pub fn linear_backward(x: &Tensor, w: &Tensor, dy: &Tensor, need_dx: bool, need_dw: bool, need_db: bool) -> (Option<Tensor>, Option<Tensor>, Option<Tensor>) {
+    if let Some(g) = crate::kernels::cuda_train::linear_backward(x, w, dy, need_dx, need_dw, need_db) {
+        return g;
+    }
     let (outf, inf) = (w.dim(0), w.dim(1));
     let n = x.numel() / inf;
     let dx = need_dx.then(|| {

@@ -706,7 +706,7 @@ impl ActCode {
 }
 
 pub struct Ops {
-    _module: Module,
+    _module: (),
     pub unary: Kernel,
     pub affine: Kernel,
     pub binary4: Kernel,
@@ -969,7 +969,6 @@ pub fn batched_matmul(at: DevPtr, x: DevPtr, y: DevPtr, batch: usize, m: usize, 
         }
     };
     let u = |v: usize| Arg::U32(v as u32);
-    let (bm, bn, nt) = IGEMM_TILES[3];
     let args = [
         Arg::Ptr(x), Arg::Ptr(at), Arg::Ptr(tabs.1.ptr), Arg::Ptr(0), Arg::Ptr(y), Arg::Ptr(0), Arg::Ptr(tabs.0.ptr),
         u(m), u(n), u(k), u(k * n), u(1), u(n), u(n), u(n), u(1), u(1), u(0), u(0), u(k),
@@ -977,7 +976,33 @@ pub fn batched_matmul(at: DevPtr, x: DevPtr, y: DevPtr, batch: usize, m: usize, 
         u(k * n), u(k * m), u(m * n),
     ];
     let ks = if k <= 64 { &o.bgemm1 } else { &o.bgemm };
-    ks[3].launch([n.div_ceil(bn) as u32, m.div_ceil(bm) as u32, batch as u32], [nt, 1, 1], 0, &args)
+    let go = |t: usize| {
+        let (bm, bn, nt) = IGEMM_TILES[t];
+        ks[t].launch([n.div_ceil(bn) as u32, m.div_ceil(bm) as u32, batch as u32], [nt, 1, 1], 0, &args)
+    };
+    // the tiles give the same bits: time them once per shape and keep the fastest
+    static TILE: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize, usize, usize), usize>>> = std::sync::Mutex::new(None);
+    let key = (batch, m, n, k);
+    let known = TILE.lock().unwrap().get_or_insert_with(Default::default).get(&key).copied();
+    let tile = match known {
+        Some(t) => t,
+        None => {
+            let mut best = (f32::INFINITY, 3);
+            for t in 0..BASE_TILES {
+                go(t)?;
+                let mut ms = f32::INFINITY;
+                for _ in 0..3 {
+                    ms = ms.min(gpu.time_ms(|| go(t))?);
+                }
+                if ms < best.0 {
+                    best = (ms, t);
+                }
+            }
+            TILE.lock().unwrap().get_or_insert_with(Default::default).insert(key, best.1);
+            best.1
+        }
+    };
+    go(tile)
 }
 
 /// Split-K workspace for the conv kernels.
@@ -1012,6 +1037,12 @@ impl IgemmConv {
             tiles: Default::default(),
             pre: None,
         })
+    }
+
+    /// The geometry alone: the weights and bias come with each call (`run_with`), as in training.
+    pub fn geometry(cin: usize, cout: usize, k: [usize; 2], s: [usize; 2], p: [usize; 2], d: [usize; 2]) -> Result<IgemmConv> {
+        let gpu = Gpu::get()?;
+        Ok(IgemmConv { wt: gpu.alloc(1)?, b: gpu.alloc(1)?, cin, cout, k, s, p, d, acts: [ActCode::NONE; 2], ktabs: Default::default(), tiles: Default::default(), pre: None })
     }
 
     /// Read the input through `relu?(x * scale[c] + shift[c])` (a batch norm before the conv), padding still 0.
@@ -1071,6 +1102,11 @@ impl IgemmConv {
 
     /// `y` (`[n, cout, oh, ow]`) from `x` (`[n, cin, h, w]`), with the bias, the residual and the activations.
     pub fn run_into(&self, x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
+        self.run_with((self.wt.ptr, self.b.ptr), x, dims, residual, y)
+    }
+
+    /// As `run_into`, with the weights `wt` (`[K, cout]`) and bias given.
+    pub fn run_with(&self, wb: (DevPtr, DevPtr), x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
         let [n, c, h, w] = dims;
         assert_eq!(c, self.cin, "IgemmConv: channel mismatch");
         let tile = {
@@ -1084,10 +1120,10 @@ impl IgemmConv {
                     let kk = c * self.k[0] * self.k[1];
                     let n_tiles = if self.pre.is_some() || kk <= 64 { BASE_TILES } else { IGEMM_TILES.len() };
                     for t in 0..n_tiles {
-                        self.launch(t, x, dims, residual, y)?;
+                        self.launch(t, wb, x, dims, residual, y)?;
                         let mut ms = f32::INFINITY;
                         for _ in 0..3 {
-                            ms = ms.min(gpu.time_ms(|| self.launch(t, x, dims, residual, y))?);
+                            ms = ms.min(gpu.time_ms(|| self.launch(t, wb, x, dims, residual, y))?);
                         }
                         if ms < best.0 {
                             best = (ms, t);
@@ -1101,10 +1137,10 @@ impl IgemmConv {
                 }
             }
         };
-        self.launch(tile, x, dims, residual, y)
+        self.launch(tile, wb, x, dims, residual, y)
     }
 
-    fn launch(&self, tile: usize, x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
+    fn launch(&self, tile: usize, wb: (DevPtr, DevPtr), x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
         let o = ops()?;
         let [n, c, h, w] = dims;
         let [oh, ow] = self.out_hw(h, w);
@@ -1127,7 +1163,7 @@ impl IgemmConv {
         let u = |v: usize| Arg::U32(v as u32);
         let [a1, a2] = self.acts;
         let args = [
-            Arg::Ptr(x), Arg::Ptr(self.wt.ptr), Arg::Ptr(self.b.ptr), Arg::Ptr(residual.unwrap_or(0)), Arg::Ptr(y), Arg::Ptr(ws), Arg::Ptr(ktab.ptr),
+            Arg::Ptr(x), Arg::Ptr(wb.0), Arg::Ptr(wb.1), Arg::Ptr(residual.unwrap_or(0)), Arg::Ptr(y), Arg::Ptr(ws), Arg::Ptr(ktab.ptr),
             u(m), u(n_pix), u(kk), u(c * h * w), u(h), u(w), u(oh * ow), u(ow), u(self.s[0]), u(self.s[1]), u(self.p[0]), u(self.p[1]), u(kc),
             Arg::U32(a1.code as u32), Arg::F32(a1.a), Arg::F32(a1.b), Arg::U32(a2.code as u32), Arg::F32(a2.a), Arg::F32(a2.b),
             Arg::Ptr(self.pre.as_ref().map_or(0, |p| p.0.ptr)), Arg::U32(self.pre.as_ref().is_some_and(|p| p.1) as u32),
@@ -1154,11 +1190,28 @@ impl IgemmConv {
     }
 }
 
+fn ops_module() -> Result<&'static crate::runtime::cuda::Module> {
+    static M: OnceLock<std::result::Result<crate::runtime::cuda::Module, String>> = OnceLock::new();
+    M.get_or_init(|| Gpu::get().and_then(|g| g.load_ptx(include_str!("cuda/ops.ptx"))).map_err(|e| e.0)).as_ref().map_err(|e| crate::runtime::cuda::CudaError(e.clone()))
+}
+
+/// A kernel of the ops module by name (looked up once).
+pub fn kern(name: &'static str) -> Result<&'static Kernel> {
+    static T: std::sync::Mutex<Vec<(&'static str, &'static Kernel)>> = std::sync::Mutex::new(Vec::new());
+    let mut t = T.lock().unwrap();
+    if let Some((_, k)) = t.iter().find(|(n, _)| *n == name) {
+        return Ok(k);
+    }
+    let k: &'static Kernel = Box::leak(Box::new(ops_module()?.function(name)?));
+    t.push((name, k));
+    Ok(k)
+}
+
 pub fn ops() -> Result<&'static Ops> {
     static K: OnceLock<std::result::Result<Ops, String>> = OnceLock::new();
     K.get_or_init(|| {
         let go = || -> Result<Ops> {
-            let m = Gpu::get()?.load_ptx(include_str!("cuda/ops.ptx"))?;
+            let m = ops_module()?;
             let f = |n: &str| m.function(n);
             Ok(Ops {
                 unary: f("vk_unary")?,
@@ -1200,7 +1253,7 @@ pub fn ops() -> Result<&'static Ops> {
                 wino_in: f("vk_wino_in")?,
                 wino_out: f("vk_wino_out")?,
                 dwconv_k: [[f("vk_dwconv3s1")?, f("vk_dwconv3s2")?], [f("vk_dwconv5s1")?, f("vk_dwconv5s2")?]],
-                _module: m,
+                _module: (),
             })
         };
         go().map_err(|e| e.0)

@@ -62,6 +62,22 @@ crate::multiversion! {
 
 /// `a op b` with broadcasting.
 pub fn binary(op: BinOp, a: &Tensor, b: &Tensor) -> Tensor {
+    if a.is_cuda() || b.is_cuda() {
+        let code = match op {
+            BinOp::Add => 0,
+            BinOp::Sub => 1,
+            BinOp::Mul => 2,
+            BinOp::Div => 3,
+        };
+        if let Some(y) = crate::kernels::cuda_train::binary_same(code, a, b) {
+            return y;
+        }
+        if op == BinOp::Mul && b.numel() == 1 {
+            if let Some(y) = crate::kernels::cuda_train::scale(a, b.data()[0]) {
+                return y;
+            }
+        }
+    }
     let shape = Shape::broadcast(&a.shape(), &b.shape()).unwrap_or_else(|| panic!("cannot broadcast {:?} and {:?}", a.shape(), b.shape()));
     let mut out = Tensor::empty(shape);
     let n = shape.numel();
@@ -186,6 +202,12 @@ pub fn axpy(alpha: f32, x: &Tensor, y: &mut Tensor) {
 
 /// `a + b`, reusing `a`'s buffer when it is uniquely owned (no allocation).
 pub fn add_into(mut a: Tensor, b: &Tensor) -> Tensor {
+    if a.is_cuda() || b.is_cuda() {
+        match crate::kernels::cuda_train::add_into(a, b) {
+            Ok(y) => return y,
+            Err(back) => a = back,
+        }
+    }
     if a.dims() == b.dims() && a.is_unique() {
         axpy(1.0, b, &mut a);
         a

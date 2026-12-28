@@ -247,6 +247,12 @@ pub fn group_norm(x: &Var, groups: usize, gamma: Option<&Var>, beta: Option<&Var
 pub fn max_pool(x: &Var, p: PoolParams) -> Var {
     let xv = x.value();
     let rg = Var::any_requires_grad(&[x]);
+    if rg {
+        if let Some((y, idx)) = kernels::cuda_train::max_pool(&xv, &p) {
+            let xd = xv.dims().to_vec();
+            return Var::from_op(y, vec![x.clone()], FnBackward("max_pool", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::cuda_train::max_pool_backward(&xd, &idx, g, &p))]));
+        }
+    }
     let (y, idx) = kernels::pool::max_pool_forward(&xv, &p, rg);
     let xd = xv.dims().to_vec();
     Var::from_op(y, vec![x.clone()], FnBackward("max_pool", move |g: &Tensor, _n: &[bool]| vec![Some(kernels::pool::max_pool_backward(&xd, idx.as_ref().unwrap(), g))]))

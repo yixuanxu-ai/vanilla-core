@@ -63,6 +63,15 @@ pub fn parameters(m: &dyn Module) -> Vec<Var> {
     v
 }
 
+/// Move every parameter and buffer of `m` to `device` (the GPU: train there; gradients and optimizer state follow).
+pub fn to_device(m: &dyn Module, device: crate::tensor::device::Device) {
+    m.visit_params("", &mut |_, p| p.set_value(p.value().to(device)));
+    m.visit_buffers("", &mut |_, b| {
+        let mut g = b.lock().unwrap();
+        *g = g.to(device);
+    });
+}
+
 /// Number of trainable scalars.
 pub fn num_parameters(m: &dyn Module) -> usize {
     parameters(m).iter().map(|p| p.value().numel()).sum()

@@ -386,6 +386,9 @@ pub fn conv_forward_fused(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, residua
 
 /// Plain convolution forward with optional bias.
 pub fn conv_forward(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, p: &ConvParams) -> Tensor {
+    if let Some(y) = crate::kernels::cuda_train::conv_forward(x, w, bias, p) {
+        return y;
+    }
     conv_forward_fused(x, w, bias, None, p, Act::None, None)
 }
 
@@ -605,6 +608,9 @@ pub struct ConvGrads {
 }
 
 pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_dx: bool, need_dw: bool, need_db: bool) -> ConvGrads {
+    if let Some(g) = crate::kernels::cuda_train::conv_backward(x, w, dy, p, need_dx, need_dw, need_db) {
+        return g;
+    }
     let cs = ConvShape::new(x.dims(), w.dims(), p);
     assert_eq!(dy.dims(), &cs.out_dims()[..], "dy shape mismatch");
     let db = need_db.then(|| crate::kernels::reduce::channel_sum(dy));
