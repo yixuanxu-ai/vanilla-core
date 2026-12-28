@@ -1,0 +1,48 @@
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "regnet_y_400mf", "batch": 1, "median_ms": 7.252, "min_ms": 6.537, "rel_err_vs_ref": 1.4258851755235908e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "regnet_y_400mf", "batch": 8, "median_ms": 20.788, "min_ms": 20.543, "rel_err_vs_ref": 2.189652586478722e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "densenet121", "batch": 1, "median_ms": 11.8, "min_ms": 11.193, "rel_err_vs_ref": 2.2963641470038208e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "densenet121", "batch": 8, "median_ms": 57.743, "min_ms": 57.606, "rel_err_vs_ref": 3.069597947854884e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "mnasnet1_0", "batch": 1, "median_ms": 3.219, "min_ms": 3.191, "rel_err_vs_ref": 1.8788228818825178e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "mnasnet1_0", "batch": 8, "median_ms": 18.618, "min_ms": 18.546, "rel_err_vs_ref": 2.0282218970593683e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet18", "batch": 1, "median_ms": 4.496, "min_ms": 4.46, "rel_err_vs_ref": 2.7714137382784824e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet18", "batch": 8, "median_ms": 19.488, "min_ms": 19.331, "rel_err_vs_ref": 2.859454759353579e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet50", "batch": 1, "median_ms": 11.109, "min_ms": 11.015, "rel_err_vs_ref": 2.933288222389716e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet50", "batch": 8, "median_ms": 61.738, "min_ms": 61.627, "rel_err_vs_ref": 3.2398894903430984e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "mobilenet_v2", "batch": 1, "median_ms": 3.259, "min_ms": 3.056, "rel_err_vs_ref": 1.9444635600790262e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "mobilenet_v2", "batch": 8, "median_ms": 19.22, "min_ms": 19.012, "rel_err_vs_ref": 2.0621948358112605e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "pedestrians", "batch": 1, "median_ms": 2.728, "min_ms": 2.575, "rel_err_vs_ref": 4.242075675905929e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "pedestrians", "batch": 8, "median_ms": 9.397, "min_ms": 9.273, "rel_err_vs_ref": 4.606372555619247e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet18", "batch": 1, "median_ms": 4.818, "min_ms": 4.757, "rel_err_vs_ref": 2.4119448059799547e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet18", "batch": 8, "median_ms": 20.469, "min_ms": 20.205, "rel_err_vs_ref": 3.4844931532181585e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet50", "batch": 1, "median_ms": 12.809, "min_ms": 12.66, "rel_err_vs_ref": 2.409275637702792e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet50", "batch": 8, "median_ms": 67.212, "min_ms": 67.098, "rel_err_vs_ref": 4.465847823657906e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "mobilenet_v2", "batch": 1, "median_ms": 3.62, "min_ms": 3.556, "rel_err_vs_ref": 2.0605915014660274e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "mobilenet_v2", "batch": 8, "median_ms": 22.636, "min_ms": 22.556, "rel_err_vs_ref": 2.4027805190018077e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "regnet_y_400mf", "batch": 1, "median_ms": 5.616, "min_ms": 5.368, "rel_err_vs_ref": 1.6167510845402225e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "regnet_y_400mf", "batch": 8, "median_ms": 24.79, "min_ms": 24.609, "rel_err_vs_ref": 2.685127471874399e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "densenet121", "batch": 1, "median_ms": 17.571, "min_ms": 17.371, "rel_err_vs_ref": 2.412214614801058e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "densenet121", "batch": 8, "median_ms": 69.635, "min_ms": 69.408, "rel_err_vs_ref": 3.306530849841739e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "mnasnet1_0", "batch": 1, "median_ms": 3.775, "min_ms": 3.748, "rel_err_vs_ref": 1.8923469871915946e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "mnasnet1_0", "batch": 8, "median_ms": 22.575, "min_ms": 22.373, "rel_err_vs_ref": 2.8926878142455676e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "pedestrians", "batch": 1, "median_ms": 2.3, "min_ms": 2.257, "rel_err_vs_ref": 4.368887685935657e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "pedestrians", "batch": 8, "median_ms": 8.517, "min_ms": 8.371, "rel_err_vs_ref": 5.400878687367729e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "yolo26n", "batch": 1, "median_ms": 10.588, "min_ms": 10.518, "rel_err_vs_ref": 1.4758172557836824e-06}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "yolo26n", "batch": 1, "median_ms": 13.405, "min_ms": 13.137, "rel_err_vs_ref": 1.5500347860922706e-06}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "yolo26n", "batch": 8, "median_ms": 75.663, "min_ms": 75.523, "rel_err_vs_ref": 1.8007028368058253e-06}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "yolo26n", "batch": 8, "median_ms": 84.06, "min_ms": 83.967, "rel_err_vs_ref": 1.75841083173823e-06}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "pedestrians", "batch": 1, "median_ms": 2.691, "min_ms": 2.479, "rel_err_vs_ref": 4.242075675905929e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "pedestrians", "batch": 8, "median_ms": 9.292, "min_ms": 9.195, "rel_err_vs_ref": 4.606372555619247e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet18", "batch": 1, "median_ms": 4.45, "min_ms": 4.424, "rel_err_vs_ref": 2.7714137382784824e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet18", "batch": 8, "median_ms": 19.484, "min_ms": 19.311, "rel_err_vs_ref": 2.859454759353579e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet50", "batch": 1, "median_ms": 10.867, "min_ms": 10.75, "rel_err_vs_ref": 2.6863030260662136e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "resnet50", "batch": 8, "median_ms": 59.969, "min_ms": 59.828, "rel_err_vs_ref": 3.4172020205659685e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "mobilenet_v2", "batch": 1, "median_ms": 3.289, "min_ms": 3.052, "rel_err_vs_ref": 1.9444635600790262e-07, "ref": "torch-cpu-f64"}
+{"framework": "pytorch 2.14.1+cu126 cudnn 91002", "model": "mobilenet_v2", "batch": 8, "median_ms": 19.14, "min_ms": 19.082, "rel_err_vs_ref": 2.0621948358112605e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "pedestrians", "batch": 1, "median_ms": 2.298, "min_ms": 2.261, "rel_err_vs_ref": 4.368887685935657e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "pedestrians", "batch": 8, "median_ms": 8.467, "min_ms": 8.328, "rel_err_vs_ref": 5.400878687367729e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet18", "batch": 1, "median_ms": 4.824, "min_ms": 4.764, "rel_err_vs_ref": 2.4119448059799547e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet18", "batch": 8, "median_ms": 20.529, "min_ms": 20.404, "rel_err_vs_ref": 3.4844931532181585e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet50", "batch": 1, "median_ms": 12.881, "min_ms": 12.764, "rel_err_vs_ref": 2.409275637702792e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "resnet50", "batch": 8, "median_ms": 67.452, "min_ms": 67.299, "rel_err_vs_ref": 4.465847823657906e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "mobilenet_v2", "batch": 1, "median_ms": 3.63, "min_ms": 3.592, "rel_err_vs_ref": 2.0605915014660274e-07, "ref": "torch-cpu-f64"}
+{"framework": "onnxruntime-gpu 1.23.2", "model": "mobilenet_v2", "batch": 8, "median_ms": 22.682, "min_ms": 22.589, "rel_err_vs_ref": 2.4027805190018077e-07, "ref": "torch-cpu-f64"}
