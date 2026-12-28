@@ -223,6 +223,30 @@ fn wino_dw(f: usize, x: &Tensor, dy: &Tensor, m: usize, pd: [usize; 2]) -> Tenso
     let (oh, ow) = (dy.dim(2), dy.dim(3));
     let (th, tw) = (oh.div_ceil(f), ow.div_ceil(f));
     let t = n * th * tw;
+    let dt = if f == 4 { "vk_wino4_dfilter_t" } else { "vk_wino2_dfilter_t" };
+    if c % 4 == 0 && m % 4 == 0 {
+        // tile-major transforms, then dU[xi] = D^T[xi]^T . V^T[xi] as plain GEMMs (two-level sums), split over the
+        // tiles into S even parts (zero rows pad Tp = S * K'; K' a multiple of 64, so the fold points stay at
+        // multiples of 64 of each part) until there are about 80 blocks of 64 x 64; the parts summed in order.
+        let g = nx * m.div_ceil(64) * c.div_ceil(64);
+        let s = 80usize.div_ceil(g).clamp(1, (t / 256).max(1));
+        let kp = t.div_ceil(s).div_ceil(64) * 64;
+        let tp = s * kp;
+        let (it, dyt) = if f == 4 { ("vk_wino4_in_t", "vk_wino4_dy_t") } else { ("vk_wino2_in_t", "vk_wino2_dy_t") };
+        let v = Tensor::empty_cuda([nx, tp, c]);
+        run(it, c * tp, &[p(x), p(&v), u(c), u(h), u(wd), u(th), u(tw), u(t), u(tp), u(pd[0]), u(pd[1]), u(c * tp)]);
+        let dd = Tensor::empty_cuda([nx, tp, m]);
+        run(dyt, m * tp, &[p(dy), p(&dd), u(m), u(oh), u(ow), u(th), u(tw), u(t), u(tp), u(m * tp)]);
+        let du = Tensor::empty_cuda([nx, m, c]);
+        let out = if s > 1 { Tensor::empty_cuda([nx * s, m, c]) } else { du.clone() };
+        ck(batched_matmul_sums(dd.dev_ptr(), v.dev_ptr(), out.dev_ptr(), nx * s, m, c, kp, false));
+        if s > 1 {
+            run("vk_sum_splits_b", nx * m * c, &[p(&out), p(&du), u(m * c), u(s), u(nx * m * c)]);
+        }
+        let dw = Tensor::empty_cuda([m, c, 3, 3]);
+        ck(ck(kern(dt)).launch([m.div_ceil(8) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(&du), p(&dw), u(m), u(c)]));
+        return dw;
+    }
     let v = Tensor::empty_cuda([nx, c, t]);
     run(kn[1], c * t, &[p(x), p(&v), u(c), u(h), u(wd), u(th), u(tw), u(t), u(pd[0]), u(pd[1]), u(c * t)]);
     let dd = Tensor::empty_cuda([nx, m, t]);
@@ -251,7 +275,6 @@ fn wino_dw(f: usize, x: &Tensor, dy: &Tensor, m: usize, pd: [usize; 2]) -> Tenso
         run("vk_sum_splits_b", nx * m * c, &[p(&out), p(&du), u(m * c), u(splits), u(nx * m * c)]);
     }
     let dw = Tensor::empty_cuda([m, c, 3, 3]);
-    let dt = if f == 4 { "vk_wino4_dfilter_t" } else { "vk_wino2_dfilter_t" };
     ck(ck(kern(dt)).launch([m.div_ceil(8) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(&du), p(&dw), u(m), u(c)]));
     let _ = kn[4];
     dw
