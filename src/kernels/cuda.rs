@@ -712,6 +712,8 @@ pub struct Ops {
     pub binary4: Kernel,
     pub concat_part: Kernel,
     pub upsample: Kernel,
+    pub slice: Kernel,
+    pub permute: Kernel,
     pub pad: Kernel,
     pub maxpool: Kernel,
     pub avgpool: Kernel,
@@ -938,6 +940,42 @@ impl WinoConv {
     }
 }
 
+/// `y[b] = a[b] . x[b]` for `b < batch`, with `at` holding each `a[b]` transposed (`[K, M]`), `x[b]` `[K, N]`, `y[b]`
+/// `[M, N]`: the batched two-level-sum GEMMs (every tile the same bits).
+pub fn batched_matmul(at: DevPtr, x: DevPtr, y: DevPtr, batch: usize, m: usize, n: usize, k: usize) -> Result<()> {
+    static TABS: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize, usize), std::sync::Arc<(DevBuf, DevBuf)>>>> = std::sync::Mutex::new(None);
+    let gpu = Gpu::get()?;
+    let o = ops()?;
+    let tabs = {
+        let mut g = TABS.lock().unwrap();
+        let map = g.get_or_insert_with(Default::default);
+        // the offset table depends on (k, n); the zero bias covers m
+        match map.get(&(k, n, m)) {
+            Some(t) => t.clone(),
+            None => {
+                let mut tab = Vec::with_capacity((k + 16) * 4);
+                for ci in 0..k {
+                    tab.extend([f32::from_bits((ci * n) as u32), 0.0, 0.0, 0.0]);
+                }
+                tab.extend(std::iter::repeat(0.0f32).take(16 * 4));
+                let t = std::sync::Arc::new((gpu.upload(&tab)?, gpu.alloc_zeroed(m)?));
+                map.insert((k, n, m), t.clone());
+                t
+            }
+        }
+    };
+    let u = |v: usize| Arg::U32(v as u32);
+    let (bm, bn, nt) = IGEMM_TILES[3];
+    let args = [
+        Arg::Ptr(x), Arg::Ptr(at), Arg::Ptr(tabs.1.ptr), Arg::Ptr(0), Arg::Ptr(y), Arg::Ptr(0), Arg::Ptr(tabs.0.ptr),
+        u(m), u(n), u(k), u(k * n), u(1), u(n), u(n), u(n), u(1), u(1), u(0), u(0), u(k),
+        Arg::U32(0), Arg::F32(0.0), Arg::F32(0.0), Arg::U32(0), Arg::F32(0.0), Arg::F32(0.0), Arg::Ptr(0), Arg::U32(0),
+        u(k * n), u(k * m), u(m * n),
+    ];
+    let ks = if k <= 64 { &o.bgemm1 } else { &o.bgemm };
+    ks[3].launch([n.div_ceil(bn) as u32, m.div_ceil(bm) as u32, batch as u32], [nt, 1, 1], 0, &args)
+}
+
 /// Split-K workspace for the conv kernels.
 static IGEMM_WS: std::sync::Mutex<Option<DevBuf>> = std::sync::Mutex::new(None);
 
@@ -1124,6 +1162,8 @@ pub fn ops() -> Result<&'static Ops> {
                 binary4: f("vk_binary4")?,
                 concat_part: f("vk_concat_part")?,
                 upsample: f("vk_upsample")?,
+                slice: f("vk_slice")?,
+                permute: f("vk_permute")?,
                 pad: f("vk_pad")?,
                 maxpool: f("vk_maxpool")?,
                 avgpool: f("vk_avgpool")?,

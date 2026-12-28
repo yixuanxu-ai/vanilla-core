@@ -291,6 +291,26 @@ fn encode_op(op: &Op, w: &mut Wr) -> io::Result<u8> {
             52
         }
         Op::Identity => 60,
+        Op::Slice { axis, start, end } => {
+            w.i64(*axis);
+            w.i64(*start);
+            w.i64(*end);
+            61
+        }
+        Op::Transpose { perm } => {
+            w.len8(perm.len(), "transpose perm")?;
+            for &p in perm {
+                w.i64(p as i64);
+            }
+            62
+        }
+        Op::Upsample { scales } => {
+            w.len8(scales.len(), "upsample scales")?;
+            for &f in scales {
+                w.i64(f as i64);
+            }
+            63
+        }
         Op::ReduceMean { axes, keepdims } => {
             w.len8(axes.len(), "reduce axes")?;
             for &a in axes {
@@ -342,6 +362,12 @@ fn decode_op(code: u8, r: &mut Rd) -> io::Result<Op> {
         51 => Op::MatMul,
         52 => Op::Softmax { axis: r.i64()? },
         60 => Op::Identity,
+        61 => Op::Slice { axis: r.i64()?, start: r.i64()?, end: r.i64()? },
+        62 | 63 => {
+            let n = r.u8()? as usize;
+            let v = (0..n).map(|_| r.i64().and_then(|x| usize::try_from(x).map_err(|_| bad(format!("negative value {x}"))))).collect::<io::Result<Vec<_>>>()?;
+            if code == 62 { Op::Transpose { perm: v } } else { Op::Upsample { scales: v } }
+        }
         53 => {
             let n = r.u8()? as usize;
             Op::ReduceMean { axes: (0..n).map(|_| r.i64()).collect::<io::Result<_>>()?, keepdims: flag(r)? }

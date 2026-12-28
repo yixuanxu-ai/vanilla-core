@@ -63,6 +63,12 @@ pub enum Op {
     MatMul,
     Softmax { axis: i64 },
     Identity,
+    /// `x[.., start..end, ..]` along `axis` (step 1; bounds clamped like ONNX, negatives from the end)
+    Slice { axis: i64, start: i64, end: i64 },
+    /// dims permuted: output dim `i` is input dim `perm[i]`
+    Transpose { perm: Vec<usize> },
+    /// nearest-neighbour upsampling of the last two dims by whole factors (`[fh, fw]`)
+    Upsample { scales: Vec<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,6 +299,9 @@ impl Op {
             Op::MatMul => "MatMul",
             Op::Softmax { .. } => "Softmax",
             Op::Identity => "Identity",
+            Op::Slice { .. } => "Slice",
+            Op::Transpose { .. } => "Transpose",
+            Op::Upsample { .. } => "Upsample",
         }
     }
 
@@ -333,6 +342,15 @@ impl Op {
             }
             Op::Reshape { shape } => {
                 let _ = write!(w, " shape={}", list(shape));
+            }
+            Op::Slice { axis, start, end } => {
+                let _ = write!(w, " axis={axis} start={start} end={end}");
+            }
+            Op::Transpose { perm } => {
+                let _ = write!(w, " perm={}", list(perm));
+            }
+            Op::Upsample { scales } => {
+                let _ = write!(w, " scales={}", list(scales));
             }
             Op::ReduceMean { axes, keepdims } => {
                 let _ = write!(w, " axes={} keep={}", list(axes), *keepdims as u8);

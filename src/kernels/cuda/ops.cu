@@ -237,6 +237,7 @@ __device__ __forceinline__ float act2_fast(float v, int c1, float a1, float b1, 
         if (c1 == 0) return v;
         if (c1 == 1) return fmaxf(v, 0.0f);
         if (c1 == 2) return isnan(v) ? v : fminf(fmaxf(v, 0.0f), 6.0f);
+        if (c1 == 9) return v / (1.0f + expf(-v));  // silu, as act()
     }
     return act2(v, c1, a1, b1, c2, a2, b2);
 }
@@ -839,12 +840,15 @@ __device__ __forceinline__ void gconv_t(const float* __restrict__ x, const float
     __syncthreads();
     const unsigned lx = threadIdx.x % 16, ly = threadIdx.x / 16, oy = ty0 + ly, ox = tx0 + lx;
     if (oy >= OH || ox >= OW) return;
-    float acc[COG];
+    // the two-level sum of the GEMM kernels: the partial joins the total after every 64 terms (k = ci * 9 + tap) and
+    // at the end, so a dense conv here gives the same bits as vk_igemm*
+    float acc[COG], tot[COG];
 #pragma unroll
-    for (int co = 0; co < COG; co++) acc[co] = 0.0f;
+    for (int co = 0; co < COG; co++) acc[co] = tot[co] = 0.0f;
     const unsigned rs = dh * TW;
     const float* tp = tile + ly * sh * TW + lx * sw;
     const float4* wp = (const float4*)ws;
+    unsigned k = 0;
     for (unsigned ci = 0; ci < cig; ci++, tp += TP, wp += KK * COG / 4) {
 #pragma unroll
         for (int ky = 0; ky < KH; ky++)
@@ -859,13 +863,24 @@ __device__ __forceinline__ void gconv_t(const float* __restrict__ x, const float
                     acc[4 * q + 2] = fmaf(v, w4.z, acc[4 * q + 2]);
                     acc[4 * q + 3] = fmaf(v, w4.w, acc[4 * q + 3]);
                 }
+                if (++k % 64 == 0) {
+#pragma unroll
+                    for (int co = 0; co < COG; co++) {
+                        tot[co] += acc[co];
+                        acc[co] = 0.0f;
+                    }
+                }
             }
+    }
+    if (k % 64 != 0) {
+#pragma unroll
+        for (int co = 0; co < COG; co++) tot[co] += acc[co];
     }
 #pragma unroll
     for (int co = 0; co < COG; co++) {
         const unsigned c = g * COG + co;
         const size_t o = (((size_t)nb * cout + c) * OH + oy) * OW + ox;
-        float s = acc[co] + bias[c];
+        float s = tot[co] + bias[c];
         if (res) s += res[o];
         y[o] = act2_fast(s, c1, a1, b1, c2, a2, b2);
     }
@@ -878,3 +893,28 @@ __device__ __forceinline__ void gconv_t(const float* __restrict__ x, const float
 extern "C" __global__ void __launch_bounds__(256) vk_gconv3_4(GCONV_PARAMS) { gconv_t<4>(GCONV_ARGS); }
 extern "C" __global__ void __launch_bounds__(256) vk_gconv3_8(GCONV_PARAMS) { gconv_t<8>(GCONV_ARGS); }
 extern "C" __global__ void __launch_bounds__(256) vk_gconv3_16(GCONV_PARAMS) { gconv_t<16>(GCONV_ARGS); }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Data movement: a slice of one axis ([outer][n] -> [outer][m], from offset `off`), and a permutation of up to 6 dims.
+// ---------------------------------------------------------------------------------------------------------------------
+extern "C" __global__ void vk_slice(const float* __restrict__ x, float* __restrict__ y, unsigned total, unsigned n, unsigned m, unsigned off) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned o = i / m, r = i - o * m;
+        y[i] = __ldg(x + (size_t)o * n + off + r);
+    }
+}
+
+// y in row-major order of dims d0..d5 (unused leading dims 1); element (i0..i5) reads x[sum i_k * s_k]
+extern "C" __global__ void vk_permute(const float* __restrict__ x, float* __restrict__ y, unsigned total,
+                                      unsigned d1, unsigned d2, unsigned d3, unsigned d4, unsigned d5,
+                                      unsigned s0, unsigned s1, unsigned s2, unsigned s3, unsigned s4, unsigned s5) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        unsigned r = i;
+        const unsigned i5 = r % d5; r /= d5;
+        const unsigned i4 = r % d4; r /= d4;
+        const unsigned i3 = r % d3; r /= d3;
+        const unsigned i2 = r % d2; r /= d2;
+        const unsigned i1 = r % d1; r /= d1;
+        y[i] = __ldg(x + (size_t)r * s0 + (size_t)i1 * s1 + (size_t)i2 * s2 + (size_t)i3 * s3 + (size_t)i4 * s4 + (size_t)i5 * s5);
+    }
+}

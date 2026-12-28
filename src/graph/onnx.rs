@@ -459,7 +459,83 @@ fn lower(ctx: &mut Ctx, n: &ONode) -> Result<()> {
             ctx.shapes.insert(out.clone(), s);
         }
     };
+    let push = |ctx: &mut Ctx, name: String, op: Op, inputs: Vec<String>, out: String| {
+        ctx.g.nodes.push(Node { name, op, inputs, outputs: vec![out] });
+    };
+    let ints_of = |i: usize| -> Option<Vec<i64>> { k(i).map(|c| c.ints()) };
+    match n.op.as_str() {
+        "Split" => {
+            // one Slice per output
+            let axis = attr_i(n, "axis", 0);
+            let sizes = match ints_of(1) {
+                Some(v) => v,
+                None if !attr_ints(n, "split").is_empty() => attr_ints(n, "split"),
+                None => {
+                    let d = ctx.shapes.get(&ins[0]).cloned().ok_or_else(|| format!("{}: Split into equal parts of an input of unknown shape", n.name))?;
+                    let r = if axis < 0 { axis + d.len() as i64 } else { axis } as usize;
+                    let parts = n.outputs.len() as i64;
+                    if d.get(r).copied().unwrap_or(-1) <= 0 || d[r] % parts != 0 {
+                        return Err(format!("{}: Split of dim {:?} into {parts} equal parts", n.name, d.get(r)));
+                    }
+                    vec![d[r] / parts; n.outputs.len()]
+                }
+            };
+            if sizes.len() != n.outputs.len() {
+                return Err(format!("{}: {} split sizes for {} outputs", n.name, sizes.len(), n.outputs.len()));
+            }
+            let mut start = 0i64;
+            for (o, sz) in n.outputs.iter().zip(&sizes) {
+                if !o.is_empty() {
+                    push(ctx, format!("{}#{o}", n.name), Op::Slice { axis, start, end: start + sz }, vec![ins[0].clone()], o.clone());
+                }
+                start += sz;
+            }
+            return Ok(());
+        }
+        "Slice" => {
+            let (starts, ends) = (ints_of(1).ok_or(format!("{}: Slice starts must be constant", n.name))?, ints_of(2).ok_or(format!("{}: Slice ends must be constant", n.name))?);
+            let axes = ints_of(3).unwrap_or_else(|| (0..starts.len() as i64).collect());
+            if let Some(steps) = ints_of(4) {
+                if steps.iter().any(|&s| s != 1) {
+                    return Err(format!("{}: Slice steps {steps:?} (only 1 is supported yet)", n.name));
+                }
+            }
+            // one Slice node per axis, chained
+            let mut cur = ins[0].clone();
+            for (j, ((&a, &s), &e)) in axes.iter().zip(&starts).zip(&ends).enumerate() {
+                let o = if j + 1 == axes.len() { out.clone() } else { format!("{out}#{j}") };
+                push(ctx, if j + 1 == axes.len() { n.name.clone() } else { format!("{}#{j}", n.name) }, Op::Slice { axis: a, start: s, end: e }, vec![cur], o.clone());
+                cur = o;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let op = match n.op.as_str() {
+        "Transpose" => {
+            let perm = attr_ints(n, "perm");
+            if perm.is_empty() {
+                return Err(format!("{}: Transpose without perm", n.name));
+            }
+            Op::Transpose { perm: us(perm)? }
+        }
+        "Resize" | "Upsample" => {
+            let s = |k: &str| n.attrs.get(k).and_then(|a| a.s.clone());
+            if s("mode").as_deref().unwrap_or("nearest") != "nearest" {
+                return Err(format!("{}: Resize mode {:?} (only nearest is supported yet)", n.name, s("mode")));
+            }
+            // whole factors with asymmetric/floor (or half_pixel/round_prefer_floor: the same for whole factors)
+            let scales: Vec<f32> = match k(if n.op == "Upsample" { 1 } else { 2 }) {
+                Some(Const::F(t)) if t.numel() > 0 => t.data().to_vec(),
+                _ => return Err(format!("{}: Resize needs constant scales", n.name)),
+            };
+            if scales.len() < 3 || scales[..scales.len() - 2].iter().any(|&f| f != 1.0) || scales.iter().any(|&f| f < 1.0 || f.fract() != 0.0) {
+                return Err(format!("{}: Resize scales {scales:?} (only whole factors on the last two dims are supported yet)", n.name));
+            }
+            let ins0 = ins[0].clone();
+            push(ctx, n.name.clone(), Op::Upsample { scales: scales[scales.len() - 2..].iter().map(|&f| f as usize).collect() }, vec![ins0], out);
+            return Ok(());
+        }
         "Conv" => {
             check_auto_pad(n)?;
             Op::Conv { strides: us(attr_ints(n, "strides"))?, pads: us(attr_ints(n, "pads"))?, dilations: us(attr_ints(n, "dilations"))?, groups: attr_i(n, "group", 1) as usize, act: super::Act::None }
@@ -672,6 +748,7 @@ enum A {
     I(i64),
     F(f32),
     Is(Vec<i64>),
+    S(String),
 }
 
 struct Ex {
@@ -712,6 +789,10 @@ impl Ex {
                         pb::int(&mut a, 8, i);
                     }
                     pb::int(&mut a, 20, 7);
+                }
+                A::S(t) => {
+                    pb::bytes(&mut a, 4, t.as_bytes());
+                    pb::int(&mut a, 20, 3);
                 }
             }
             pb::bytes(&mut b, 5, &a);
@@ -955,6 +1036,21 @@ pub fn export(g: &Graph) -> Result<Vec<u8>> {
             Op::MatMul => ex.node("MatMul", name, &ins, &[out], &[]),
             Op::Softmax { axis } => ex.node("Softmax", name, &ins, &[out], &[("axis", A::I(*axis))]),
             Op::Identity => ex.node("Identity", name, &ins, &[out], &[]),
+            Op::Slice { axis, start, end } => {
+                let (sn, en, an) = (ex.fresh(&format!("{name}.starts")), ex.fresh(&format!("{name}.ends")), ex.fresh(&format!("{name}.axes")));
+                ex.init_i64(&sn, &[*start]);
+                ex.init_i64(&en, &[*end]);
+                ex.init_i64(&an, &[*axis]);
+                ex.node("Slice", name, &[ins[0], &sn, &en, &an], &[out], &[]);
+            }
+            Op::Transpose { perm } => ex.node("Transpose", name, &ins, &[out], &[("perm", A::Is(perm.iter().map(|&p| p as i64).collect()))]),
+            Op::Upsample { scales } => {
+                let sc = ex.fresh(&format!("{name}.scales"));
+                let mut f = vec![1.0f32, 1.0];
+                f.extend(scales.iter().map(|&s| s as f32));
+                ex.init_f32(&sc, &[f.len()], &f);
+                ex.node("Resize", name, &[ins[0], "", &sc], &[out], &[("mode", A::S("nearest".into())), ("coordinate_transformation_mode", A::S("asymmetric".into())), ("nearest_mode", A::S("floor".into()))]);
+            }
         }
     }
     let mut graph = Vec::new();

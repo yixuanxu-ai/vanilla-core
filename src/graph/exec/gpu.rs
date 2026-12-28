@@ -28,7 +28,8 @@ impl GVal {
 
 enum Prep {
     /// Dense 2-d conv (GEMM path) or grouped/depthwise (direct kernel); `acts` run after the epilogue, in order.
-    Conv { dense: Option<IgemmConv>, wino: Option<WinoConv>, w: Option<DevBuf>, b: Option<DevBuf>, first: ActCode, acts: Vec<ActCode> },
+    /// `pair`: the dense conv's two fused activations (for the small-output kernel, which needs `w` and `b` too)
+    Conv { dense: Option<IgemmConv>, wino: Option<WinoConv>, w: Option<DevBuf>, b: Option<DevBuf>, first: ActCode, acts: Vec<ActCode>, pair: [ActCode; 2] },
     Affine { scale: DevBuf, shift: DevBuf },
     Linear { conv: IgemmConv },
     /// Runs on the CPU.
@@ -160,11 +161,19 @@ impl Model {
                                     e(w.set_pre(scale, shift, *relu))?;
                                 }
                             }
-                            Prep::Conv { dense: Some(dense), wino, w: None, b: None, first: ActCode::NONE, acts: vec![] }
+                            // 3x3 with 4, 8 or 16 outputs: the tiled small-conv kernel (the same sums as the GEMM), needs w, b
+                            let small = wd[2] == 3 && wd[3] == 3 && matches!(wd[0], 4 | 8 | 16) && !pre_in[i];
+                            let (w, b) = if small {
+                                let g = e(Gpu::get())?;
+                                (Some(e(g.upload(fc.weight.data()))?), Some(e(g.upload(fc.bias.data()))?))
+                            } else {
+                                (None, None)
+                            };
+                            Prep::Conv { dense: Some(dense), wino, w, b, first: ActCode::NONE, acts: vec![], pair }
                         } else {
                             let g = e(Gpu::get())?;
                             let first = ActCode::of_act(fc.act);
-                            Prep::Conv { dense: None, wino: None, w: Some(e(g.upload(fc.weight.data()))?), b: Some(e(g.upload(fc.bias.data()))?), first, acts }
+                            Prep::Conv { dense: None, wino: None, pair: [ActCode::NONE; 2], w: Some(e(g.upload(fc.weight.data()))?), b: Some(e(g.upload(fc.bias.data()))?), first, acts }
                         }
                     }
                 }
@@ -180,7 +189,7 @@ impl Model {
                     let p = ConvParams::uniform(2, 1, 0, 1, 1);
                     Prep::Linear { conv: e(IgemmConv::new(&w4, &bias, &p, [ActCode::of_act(*act), ActCode::NONE]))? }
                 }
-                Kern::Gemm { .. } | Kern::MatMul => Prep::Cpu,
+                Kern::Gemm { .. } => Prep::Cpu,
                 _ => Prep::Plain,
             });
         }
@@ -350,7 +359,7 @@ impl GpuModel<'_> {
             return self.on_cpu(i, vals);
         }
         Ok(match (&st.kern, &self.prep[i]) {
-            (Kern::Conv { fc, pad, residual }, Prep::Conv { dense, wino, w, b, first, acts }) => {
+            (Kern::Conv { fc, pad, residual }, Prep::Conv { dense, wino, w, b, first, acts, pair }) => {
                 // with a fused batch norm, the conv reads that step's input (and must run here, on the dense path)
                 let x0 = if self.pre_in[i] { self.input(i - 1, 0, vals)? } else { self.input(i, 0, vals)? };
                 if x0.dims.len() != 4 {
@@ -382,6 +391,19 @@ impl GpuModel<'_> {
                 let y = alloc(vec![n, cout, oh, ow])?;
                 match dense {
                     // Winograd (chosen from the shape only: >= 64 channels in, >= 32 out, >= 64 tiles) or direct
+                    Some(_) if w.is_some() && gconv_t_bytes(p, kh, kw, c, cout) <= 46 * 1024 => {
+                        // few outputs: tiled, every output of a pixel in one thread; the GEMM's sums (one group)
+                        let (w, b) = (w.as_ref().unwrap(), b.as_ref().unwrap());
+                        let (tx, ty) = (ow.div_ceil(16), oh.div_ceil(16));
+                        let kern = &o.gconv3[match cout { 4 => 0, 8 => 1, _ => 2 }];
+                        let [p1, p2] = *pair;
+                        e(kern.launch(
+                            [(tx * ty) as u32, 1, n as u32],
+                            [256, 1, 1],
+                            gconv_t_bytes(p, kh, kw, c, cout) as u32,
+                            &[Arg::Ptr(x.ptr()), Arg::Ptr(w.ptr), Arg::Ptr(b.ptr), Arg::Ptr(res.unwrap_or(0)), Arg::Ptr(y.ptr()), u(c), u(h), u(wd), u(cout), u(oh), u(ow), u(c), u(p.stride[1]), u(p.stride[2]), u(p.padding[1]), u(p.padding[2]), u(p.dilation[1]), u(p.dilation[2]), u(tx), Arg::U32(p1.code as u32), Arg::F32(p1.a), Arg::F32(p1.b), Arg::U32(p2.code as u32), Arg::F32(p2.a), Arg::F32(p2.b)],
+                        ))?
+                    }
                     Some(_) if wino.is_some() && n * oh.div_ceil(2) * ow.div_ceil(2) >= 64 => e(wino.as_ref().unwrap().run_into(x.ptr(), [n, c, h, wd], res, y.ptr()))?,
                     Some(g) => e(g.run_into(x.ptr(), [n, c, h, wd], res, y.ptr()))?,
                     None if p.groups == c && cout == c && wdims[1] == 1 && dw_tile_bytes(p, kh, kw) <= 40 * 1024 && dw_tile_w(p, kw) <= 96 => {
@@ -574,6 +596,63 @@ impl GpuModel<'_> {
                 e(launch_n(&o.upsample, y.numel(), &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel()), u(*h), u(*w), u(*fh), u(*fw)]))?;
                 y
             }
+            (Kern::Slice { axis, start, end }, _) => {
+                let x = self.input(i, 0, vals)?;
+                let (a, s, e2) = crate::graph::exec::slice_range(&x.dims, *axis, *start, *end)?;
+                let inner: usize = x.dims[a + 1..].iter().product();
+                let mut od = x.dims.clone();
+                od[a] = e2 - s;
+                let y = alloc(od)?;
+                e(launch_n(&o.slice, y.numel(), &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel()), u(x.dims[a] * inner), u((e2 - s) * inner), u(s * inner)]))?;
+                y
+            }
+            (Kern::Transpose(perm), _) => {
+                let x = self.input(i, 0, vals)?;
+                let nd = x.dims.len();
+                if perm.len() != nd || nd > 6 {
+                    return self.on_cpu(i, vals);
+                }
+                let mut st = vec![1usize; nd];
+                for k in (0..nd.saturating_sub(1)).rev() {
+                    st[k] = st[k + 1] * x.dims[k + 1];
+                }
+                let od: Vec<usize> = perm.iter().map(|&p| x.dims[p]).collect();
+                let y = alloc(od.clone())?;
+                permute(&x, &y, &od, &perm.iter().map(|&p| st[p]).collect::<Vec<_>>())?;
+                y
+            }
+            (Kern::Resize { fh, fw }, _) => {
+                let x = self.input(i, 0, vals)?;
+                let nd = x.dims.len();
+                if nd < 2 {
+                    return self.on_cpu(i, vals);
+                }
+                let (h, w) = (x.dims[nd - 2], x.dims[nd - 1]);
+                let mut od = x.dims.clone();
+                od[nd - 2] *= fh;
+                od[nd - 1] *= fw;
+                let y = alloc(od)?;
+                e(launch_n(&o.upsample, y.numel(), &[Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel()), u(h), u(w), u(*fh), u(*fw)]))?;
+                y
+            }
+            (Kern::MatMul, _) => {
+                // same-shaped batches only ([.., M, K] . [.., K, N]); anything else on the CPU
+                let (a, b) = (self.input(i, 0, vals)?, self.input(i, 1, vals)?);
+                let (na, nb) = (a.dims.len(), b.dims.len());
+                if na < 2 || na != nb || a.dims[..na - 2] != b.dims[..nb - 2] || a.dims[na - 1] != b.dims[nb - 2] {
+                    return self.on_cpu(i, vals);
+                }
+                let (m, k, n) = (a.dims[na - 2], a.dims[na - 1], b.dims[nb - 1]);
+                let batch: usize = a.dims[..na - 2].iter().product();
+                // a^T per batch: [batch, K, M]
+                let at = alloc(vec![batch, k, m])?;
+                permute(a, &at, &[1, 1, 1, batch, k, m], &[0, 0, 0, m * k, 1, k])?;
+                let mut od = a.dims.clone();
+                od[na - 1] = n;
+                let y = alloc(od)?;
+                e(crate::kernels::cuda::batched_matmul(at.ptr(), b.ptr(), y.ptr(), batch, m, n, k))?;
+                y
+            }
             (Kern::Softmax(axis), _) => {
                 let x = self.input(i, 0, vals)?;
                 let a = axis_of(*axis, x.dims.len())?;
@@ -603,6 +682,18 @@ impl GpuModel<'_> {
             _ => return self.on_cpu(i, vals),
         })
     }
+}
+
+/// `y` (dims `od`, up to 6) from `x` read with element strides `st` per output dim.
+fn permute(x: &GVal, y: &GVal, od: &[usize], st: &[usize]) -> Result<()> {
+    let o = e(ops())?;
+    let pad = 6 - od.len();
+    let d: Vec<usize> = std::iter::repeat(1).take(pad).chain(od.iter().copied()).collect();
+    let s: Vec<usize> = std::iter::repeat(0).take(pad).chain(st.iter().copied()).collect();
+    let mut args = vec![Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel())];
+    args.extend(d[1..].iter().map(|&v| u(v)));
+    args.extend(s.iter().map(|&v| u(v)));
+    e(launch_n(&o.permute, y.numel(), &args))
 }
 
 /// Shared memory of vk_gconv3_*: the group's input tile for 16x16 outputs, and its weights.
@@ -693,6 +784,152 @@ fn reshape_dims(dims: &[usize], shape: &[i64]) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::{vn, Act, Graph, Node, Op};
+    use crate::tensor::rng::Rng;
+
+    fn nd(name: &str, op: Op, ins: &[&str], out: &str) -> Node {
+        Node { name: name.into(), op, inputs: ins.iter().map(|s| s.to_string()).collect(), outputs: vec![out.into()] }
+    }
+
+    /// GPU against the CPU plan on `x`, through the .vn format; relative to the output's largest value (or, with
+    /// `scale_of`, to the largest value of that output: for a squashing activation, the conv before it).
+    fn check(g: &Graph, xs: &[Tensor], tol: f32, what: &str) {
+        check_scaled(g, xs, tol, what, None)
+    }
+
+    fn check_scaled(g: &Graph, xs: &[Tensor], tol: f32, what: &str, scale_of: Option<usize>) {
+        let m = Model::new(&vn::from_bytes(&vn::to_bytes(g).unwrap()).unwrap()).unwrap();
+        let gm = m.cuda().unwrap();
+        let (want, got) = (m.run(xs).unwrap_or_else(|e| panic!("{what}: cpu: {e}")), gm.run(xs).unwrap_or_else(|e| panic!("{what}: gpu: {e}")));
+        let big = |t: &Tensor| t.data().iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-6);
+        for (w, gv) in want.iter().zip(&got) {
+            assert_eq!(w.dims(), gv.dims(), "{what}");
+            assert!(gv.data().iter().all(|v| v.is_finite()), "{what}: non-finite output");
+            let scale = scale_of.map_or(big(w), |k| big(&want[k]));
+            let d = gv.max_abs_diff(w) / scale;
+            assert!(d < tol, "{what}: max diff {d:.2e} of {scale}");
+        }
+    }
+
+    fn pick<T: Copy>(rng: &mut Rng, xs: &[T]) -> T {
+        xs[(rng.next_u64() % xs.len() as u64) as usize]
+    }
+
+    /// Random convolutions through every GPU path (dense GEMM / 1x1 / Winograd / few outputs / depthwise / grouped /
+    /// direct), with or without a batch norm before (fused into the loads), a residual and activations after.
+    #[test]
+    fn random_convs_match_cpu() {
+        if Gpu::get().is_err() {
+            return;
+        }
+        let mut rng = Rng::new(2026);
+        let acts = [None, Some(Op::Relu), Some(Op::Silu), Some(Op::Sigmoid), Some(Op::HardSwish), Some(Op::Clip { min: 0.0, max: 6.0 }), Some(Op::LeakyRelu { alpha: 0.1 }), Some(Op::Tanh), Some(Op::Gelu)];
+        let mut ran = 0;
+        for case in 0..600 {
+            let kind = case % 5; // 0 dense, 1 depthwise, 2 grouped, 3 1x1, 4 Winograd-sized dense 3x3
+            let (k, groups, cin, cout) = match kind {
+                0 => (pick(&mut rng, &[1, 3, 5, 7]), 1, pick(&mut rng, &[1, 3, 8, 16, 24, 40, 64]), pick(&mut rng, &[4, 8, 16, 24, 32, 48, 96])),
+                1 => {
+                    let c = pick(&mut rng, &[8, 16, 24, 48, 96]);
+                    (pick(&mut rng, &[3, 5, 7]), c, c, c)
+                }
+                2 => {
+                    let gs = pick(&mut rng, &[2, 3, 4, 6]);
+                    (pick(&mut rng, &[1, 3]), gs, gs * pick(&mut rng, &[2, 4, 8]), gs * pick(&mut rng, &[4, 8, 16, 5]))
+                }
+                3 => (1, 1, pick(&mut rng, &[8, 32, 64, 100, 256]), pick(&mut rng, &[16, 32, 64, 96, 200])),
+                _ => (3, 1, pick(&mut rng, &[64, 96, 128]), pick(&mut rng, &[32, 64, 128])),
+            };
+            let stride = if kind == 4 { 1 } else { pick(&mut rng, &[1, 1, 2]) };
+            let dil = if kind == 0 && k == 3 { pick(&mut rng, &[1, 1, 2]) } else { 1 };
+            let pad = pick(&mut rng, &[0, k / 2, k / 2]) * dil;
+            let (h, w) = (pick(&mut rng, &[1, 5, 7, 14, 17, 28, 33]), pick(&mut rng, &[1, 6, 7, 14, 19, 28, 31]));
+            if h + 2 * pad < dil * (k - 1) + 1 || w + 2 * pad < dil * (k - 1) + 1 {
+                continue;
+            }
+            let n = pick(&mut rng, &[1, 2, 3]);
+            let pre = groups == 1 && rng.next_u64() % 3 == 0;
+            let act = acts[rng.below(acts.len())].clone();
+            let conv = Op::Conv { strides: vec![stride; 2], pads: vec![pad; 4], dilations: vec![dil; 2], groups, act: Act::None };
+            let mut nodes = Vec::new();
+            let mut weights = vec![
+                ("w".to_string(), Tensor::randn([cout, cin / groups, k, k], &mut rng)),
+                ("b".to_string(), Tensor::randn([cout], &mut rng)),
+            ];
+            let mut src = "x";
+            if pre {
+                weights.push(("s".into(), Tensor::rand_uniform([cin], 0.5, 1.5, &mut rng)));
+                weights.push(("t".into(), Tensor::randn([cin], &mut rng)));
+                nodes.push(nd("bn", Op::Affine { relu: true }, &["x", "s", "t"], "xa"));
+                src = "xa";
+            }
+            let residual = rng.next_u64() % 3 == 0;
+            if residual {
+                // a second conv of the same shape gives the residual
+                weights.push(("w2".into(), Tensor::randn([cout, cin / groups, k, k], &mut rng)));
+                nodes.push(nd("r", conv.clone(), &["x", "w2", ""], "r"));
+                nodes.push(nd("c", conv, &[src, "w", "b", "r"], "y0"));
+            } else {
+                nodes.push(nd("c", conv, &[src, "w", "b"], "y0"));
+            }
+            let act_name = format!("{act:?}");
+            let squash = act.is_some();
+            let out = match act {
+                Some(a) => {
+                    nodes.push(nd("act", a, &["y0"], "y"));
+                    "y"
+                }
+                None => "y0",
+            };
+            // the conv's own output too: an activation's error is measured against the conv's scale (|act'| <= ~1.1)
+            let outputs = if squash { vec![out.to_string(), "y0".to_string()] } else { vec![out.to_string()] };
+            let g = Graph { inputs: vec![("x".into(), vec![-1, cin as i64, h as i64, w as i64])], outputs, nodes, weights, meta: vec![], quant: vec![] };
+            let x = Tensor::randn([n, cin, h, w], &mut rng);
+            let what = format!("case {case}: n{n} {cin}->{cout} k{k} s{stride} p{pad} d{dil} g{groups} {h}x{w} pre={pre} res={residual} act={act_name}");
+            check_scaled(&g, &[x], 3e-5, &what, if squash { Some(1) } else { None });
+            ran += 1;
+        }
+        assert!(ran > 400, "only {ran} cases ran");
+        eprintln!("random_convs_match_cpu: {ran} cases");
+    }
+
+    /// Random shapes for the data-movement and elementwise ops.
+    #[test]
+    fn random_data_ops_match_cpu() {
+        if Gpu::get().is_err() {
+            return;
+        }
+        let mut rng = Rng::new(77);
+        for case in 0..60 {
+            let (n, c, h, w) = (pick(&mut rng, &[1, 2, 3]), pick(&mut rng, &[2, 4, 6, 12]), pick(&mut rng, &[1, 3, 8, 10]), pick(&mut rng, &[1, 4, 7, 16]));
+            let half = c / 2;
+            let (fh, fw) = (pick(&mut rng, &[1, 2, 3]), pick(&mut rng, &[1, 2]));
+            let perm = pick(&mut rng, &[[0, 1, 3, 2], [0, 2, 3, 1], [0, 3, 1, 2], [1, 0, 2, 3], [3, 2, 1, 0]]);
+            let nodes = vec![
+                nd("s1", Op::Slice { axis: 1, start: 0, end: half as i64 }, &["x"], "a"),
+                nd("s2", Op::Slice { axis: -3, start: half as i64, end: i64::MAX }, &["x"], "b"),
+                nd("mul", Op::Mul, &["a", "b"], "ab"),
+                nd("cat", Op::Concat { axis: 1 }, &["ab", "x"], "cat"),
+                nd("up", Op::Upsample { scales: vec![fh, fw] }, &["cat"], "up"),
+                nd("tr", Op::Transpose { perm: perm.to_vec() }, &["up"], "tr"),
+                nd("sm", Op::Softmax { axis: -1 }, &["tr"], "sm"),
+                // [n, c, h, w] . [n, c, w, h]: batched matmul with batch n*c
+                nd("xt", Op::Transpose { perm: vec![0, 1, 3, 2] }, &["x"], "xt"),
+                nd("mm", Op::MatMul, &["x", "xt"], "mm"),
+                nd("sub", Op::Sub, &["mm", "bias"], "y2"),
+            ];
+            let g = Graph {
+                inputs: vec![("x".into(), vec![-1, c as i64, h as i64, w as i64])],
+                outputs: vec!["sm".into(), "y2".into()],
+                nodes,
+                weights: vec![("bias".into(), Tensor::randn([1, 1, 1, h], &mut rng))],
+                meta: vec![],
+                quant: vec![],
+            };
+            let x = Tensor::randn([n, c, h, w], &mut rng);
+            check(&g, &[x], 2e-5, &format!("case {case}: {n}x{c}x{h}x{w} up {fh}x{fw} perm {perm:?}"));
+        }
+    }
 
     #[test]
     fn broadcast_shapes_merge() {

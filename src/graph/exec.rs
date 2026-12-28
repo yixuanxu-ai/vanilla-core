@@ -96,6 +96,9 @@ enum Kern {
     MatMul,
     Softmax(i64),
     Identity,
+    Slice { axis: i64, start: i64, end: i64 },
+    Transpose(Vec<usize>),
+    Resize { fh: usize, fw: usize },
     /// `reshape(x, [-1, c, h, 1, w, 1]) * ones[1, 1, 1, fh, 1, fw]` reshaped to `[-1, c, h*fh, w*fw]` (how pyvanilla
     /// writes nearest upsampling), as one copy that stays in the blocked layout. Same bits; an input of any other
     /// shape runs the three original ops.
@@ -267,6 +270,12 @@ impl Model {
                 Op::MatMul => Kern::MatMul,
                 Op::Softmax { axis } => Kern::Softmax(axis),
                 Op::Identity => Kern::Identity,
+                Op::Slice { axis, start, end } => Kern::Slice { axis, start, end },
+                Op::Transpose { perm } => Kern::Transpose(perm),
+                Op::Upsample { scales } => match scales[..] {
+                    [fh, fw] if fh > 0 && fw > 0 => Kern::Resize { fh, fw },
+                    _ => return Err(format!("{}: upsample scales {scales:?} (two whole factors expected)", n.name)),
+                },
                 op => match unary_of(&op) {
                     Some(u) => Kern::Unary(u),
                     None => return Err(format!("{}: {} cannot run here (a BatchNorm whose statistics are not constant?)", n.name, op.name())),
@@ -344,6 +353,9 @@ fn describe(k: &Kern) -> String {
                 Kern::MatMul => "MatMul".into(),
                 Kern::Softmax(a) => format!("Softmax axis={a}"),
                 Kern::Identity => "Identity".into(),
+                Kern::Slice { axis, start, end } => format!("Slice axis={axis} {start}..{end}"),
+                Kern::Transpose(p) => format!("Transpose {p:?}"),
+                Kern::Resize { fh, fw } => format!("Resize nearest {fh}x{fw}"),
                 Kern::Upsample { fh, fw, .. } => format!("Upsample {fh}x{fw}"),
             }
         }
@@ -810,7 +822,88 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             Feat::Plain(softmax_axis(&x, a.min(x.ndim() - 1)))
         }
         Kern::Identity => get(vals, &ins[0]).into_owned(),
+        Kern::Slice { axis, start, end } => {
+            let x = plain(vals, &ins[0]);
+            let (a, s, e) = slice_range(x.dims(), *axis, *start, *end)?;
+            Feat::Plain(slice_axis(&x, a, s, e))
+        }
+        Kern::Transpose(perm) => Feat::Plain(transpose(&plain(vals, &ins[0]), perm)?),
+        Kern::Resize { fh, fw } => {
+            let x = get(vals, &ins[0]);
+            let d = x.dims().to_vec();
+            if d.len() < 2 {
+                return Err(format!("resize of {d:?}"));
+            }
+            match &*x {
+                Feat::Blocked(bx) => Feat::Blocked(blocked::upsample(bx, *fh, *fw)),
+                Feat::Plain(t) => {
+                    let (h, w) = (d[d.len() - 2], d[d.len() - 1]);
+                    let planes = t.numel() / (h * w).max(1);
+                    let mut od = d.clone();
+                    od[d.len() - 2] *= fh;
+                    od[d.len() - 1] *= fw;
+                    Feat::Plain(Tensor::from_vec(blocked::upsample_planes(t.data(), planes, h, w, 1, *fh, *fw), od))
+                }
+            }
+        }
     })
+}
+
+/// The axis and `start..end` of a Slice on `dims` (ONNX rules: negatives from the end, clamped; empty is an error).
+pub(crate) fn slice_range(dims: &[usize], axis: i64, start: i64, end: i64) -> Result<(usize, usize, usize)> {
+    let a = axis_of(axis, dims.len())?;
+    let d = dims[a] as i64;
+    let fix = |v: i64| (if v < 0 { v + d } else { v }).clamp(0, d) as usize;
+    let (s, e) = (fix(start), fix(end));
+    if e <= s {
+        return Err(format!("slice {start}..{end} of a dim of {d} is empty"));
+    }
+    Ok((a, s, e))
+}
+
+fn slice_axis(x: &Tensor, a: usize, s: usize, e: usize) -> Tensor {
+    let d = x.dims();
+    let inner: usize = d[a + 1..].iter().product();
+    let outer: usize = d[..a].iter().product();
+    let (n, m) = (d[a] * inner, (e - s) * inner);
+    let src = x.data();
+    let mut out = Vec::with_capacity(outer * m);
+    for o in 0..outer {
+        out.extend_from_slice(&src[o * n + s * inner..][..m]);
+    }
+    let mut od = d.to_vec();
+    od[a] = e - s;
+    Tensor::from_vec(out, od)
+}
+
+/// Output dim `i` is input dim `perm[i]`.
+pub(crate) fn transpose(x: &Tensor, perm: &[usize]) -> Result<Tensor> {
+    let d = x.dims();
+    let nd = d.len();
+    let mut seen = vec![false; nd];
+    if perm.len() != nd || perm.iter().any(|&p| p >= nd || std::mem::replace(&mut seen[p], true)) {
+        return Err(format!("transpose perm {perm:?} of {d:?}"));
+    }
+    let mut stride = vec![1usize; nd];
+    for i in (0..nd.saturating_sub(1)).rev() {
+        stride[i] = stride[i + 1] * d[i + 1];
+    }
+    let od: Vec<usize> = perm.iter().map(|&p| d[p]).collect();
+    let os: Vec<usize> = perm.iter().map(|&p| stride[p]).collect();
+    let src = x.data();
+    let mut out = Vec::with_capacity(x.numel());
+    let mut idx = vec![0usize; nd];
+    for _ in 0..x.numel() {
+        out.push(src[idx.iter().zip(&os).map(|(i, s)| i * s).sum::<usize>()]);
+        for k in (0..nd).rev() {
+            idx[k] += 1;
+            if idx[k] < od[k] {
+                break;
+            }
+            idx[k] = 0;
+        }
+    }
+    Ok(Tensor::from_vec(out, od))
 }
 
 #[cfg(test)]
@@ -983,6 +1076,61 @@ mod tests {
         let mut g = graph("bb", vec![-1, c as i64, h as i64, w as i64], false);
         g.weights.last_mut().unwrap().1 = Tensor::from_vec(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0000001], vec![1, 1, 1, 2, 1, 3]);
         assert!(!Model::new(&g).unwrap().summary().contains("Upsample"));
+    }
+
+    /// Slice / Transpose / Upsample against index-by-index references, and unchanged through .vn and ONNX.
+    #[test]
+    fn data_ops_match_references() {
+        let mut rng = Rng::new(11);
+        let (n, c, h, w) = (2, 6, 3, 5);
+        let x = Tensor::randn([n, c, h, w], &mut rng);
+        let nd = |name: &str, op: Op, ins: &[&str], out: &str| Node { name: name.into(), op, inputs: ins.iter().map(|s| s.to_string()).collect(), outputs: vec![out.into()] };
+        let g = Graph {
+            inputs: vec![("x".into(), vec![-1, c as i64, h as i64, w as i64])],
+            outputs: vec!["a".into(), "t".into(), "u".into(), "e".into()],
+            nodes: vec![
+                nd("a", Op::Slice { axis: 1, start: 1, end: -2 }, &["x"], "a"),
+                nd("t", Op::Transpose { perm: vec![2, 0, 3, 1] }, &["x"], "t"),
+                nd("u", Op::Upsample { scales: vec![2, 3] }, &["x"], "u"),
+                nd("e", Op::Slice { axis: -1, start: -100, end: 100 }, &["x"], "e"),
+            ],
+            weights: vec![],
+            meta: vec![],
+            quant: vec![],
+        };
+        let at = |t: &Tensor, i: [usize; 4]| {
+            let d = t.dims();
+            t.data()[((i[0] * d[1] + i[1]) * d[2] + i[2]) * d[3] + i[3]]
+        };
+        let models = [
+            through_vn(&g),
+            Model::new(&crate::graph::onnx::import(&crate::graph::onnx::export(&g).unwrap()).unwrap()).unwrap(),
+        ];
+        for (k, m) in models.iter().enumerate() {
+            let out = m.run(std::slice::from_ref(&x)).unwrap();
+            assert_eq!(out[0].dims(), &[n, 3, h, w], "path {k}");
+            assert_eq!(out[1].dims(), &[h, n, w, c], "path {k}");
+            assert_eq!(out[2].dims(), &[n, c, 2 * h, 3 * w], "path {k}");
+            assert_eq!(out[3].data(), x.data(), "path {k}: a slice clamped to the whole axis");
+            for b in 0..n {
+                for ch in 0..c {
+                    for y in 0..h {
+                        for xx in 0..w {
+                            let v = at(&x, [b, ch, y, xx]);
+                            if (1..4).contains(&ch) {
+                                assert_eq!(at(&out[0], [b, ch - 1, y, xx]), v);
+                            }
+                            assert_eq!(at(&out[1], [y, b, xx, ch]), v);
+                            for dy in 0..2 {
+                                for dx in 0..3 {
+                                    assert_eq!(at(&out[2], [b, ch, 2 * y + dy, 3 * xx + dx]), v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Ops the exporter never produces, against straightforward references.
