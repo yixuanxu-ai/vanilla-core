@@ -947,6 +947,54 @@ impl WinoConv {
 /// `y[b] = a[b] . x[b]` for `b < batch`, with `at` holding each `a[b]` transposed (`[K, M]`), `x[b]` `[K, N]`, `y[b]`
 /// `[M, N]`: the batched two-level-sum GEMMs (every tile the same bits).
 pub fn batched_matmul(at: DevPtr, x: DevPtr, y: DevPtr, batch: usize, m: usize, n: usize, k: usize) -> Result<()> {
+    batched_matmul_sums(at, x, y, batch, m, n, k, false)
+}
+
+/// The plain GEMM tiles (vk_gemm_*): (name suffix, BM, BN, threads).
+const GEMM_TILES: [(&str, usize, usize, u32); 6] =
+    [("128x128", 128, 128, 256), ("64x128", 64, 128, 256), ("128x64", 128, 64, 256), ("64x64", 64, 64, 256), ("64x128t", 64, 128, 128), ("128x64t", 128, 64, 128)];
+
+/// As [`batched_matmul`]; `single`: one-level f32 sums over all of K (training, where cuDNN's error is the bar), else the
+/// two-level sums. For K <= 64 the two are the same bits.
+pub fn batched_matmul_sums(at: DevPtr, x: DevPtr, y: DevPtr, batch: usize, m: usize, n: usize, k: usize, single: bool) -> Result<()> {
+    // the plain kernels: float4 rows (M, N multiples of 4, 16-byte aligned); the same bits as vk_bgemm_* when two-level
+    if m % 4 == 0 && n % 4 == 0 && at % 16 == 0 && x % 16 == 0 && y % 16 == 0 && k > 0 {
+        let one = single || k <= 64;
+        let u = |v: usize| Arg::U32(v as u32);
+        let args = [Arg::Ptr(at), Arg::Ptr(x), Arg::Ptr(y), u(m), u(n), u(k), u(k * m), u(k * n), u(m * n)];
+        static NAMES: std::sync::OnceLock<[[&'static str; 6]; 2]> = std::sync::OnceLock::new();
+        let names = NAMES.get_or_init(|| {
+            let f = |pre: &str| GEMM_TILES.map(|(t, ..)| &*Box::leak(format!("{pre}{t}").into_boxed_str()));
+            [f("vk_gemm_"), f("vk_gemm1_")]
+        });
+        let go = |t: usize| {
+            let (_, bm, bn, nt) = GEMM_TILES[t];
+            kern(names[one as usize][t])?.launch([n.div_ceil(bn) as u32, m.div_ceil(bm) as u32, batch as u32], [nt, 1, 1], 0, &args)
+        };
+        static TILE: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize, usize, usize, bool), usize>>> = std::sync::Mutex::new(None);
+        let key = (batch, m, n, k, one);
+        let known = TILE.lock().unwrap().get_or_insert_with(Default::default).get(&key).copied();
+        let tile = match known {
+            Some(t) => t,
+            None => {
+                let gpu = Gpu::get()?;
+                let mut best = (f32::INFINITY, 0);
+                for t in 0..GEMM_TILES.len() {
+                    go(t)?;
+                    let mut ms = f32::INFINITY;
+                    for _ in 0..3 {
+                        ms = ms.min(gpu.time_ms(|| go(t))?);
+                    }
+                    if ms < best.0 {
+                        best = (ms, t);
+                    }
+                }
+                TILE.lock().unwrap().get_or_insert_with(Default::default).insert(key, best.1);
+                best.1
+            }
+        };
+        return go(tile);
+    }
     static TABS: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize, usize), std::sync::Arc<(DevBuf, DevBuf)>>>> = std::sync::Mutex::new(None);
     let gpu = Gpu::get()?;
     let o = ops()?;

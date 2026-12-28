@@ -101,6 +101,47 @@ fn main() {
         }
         return;
     }
+    if std::env::args().any(|a| a == "--gemm") {
+        use vanilla_core::tensor::device::Device;
+        let mut rng = Rng::new(1);
+        for &(b, m, n, k) in &[(1usize, 2048usize, 2048usize, 2048usize), (1, 1024, 1024, 1024), (36, 64, 1024, 64), (36, 128, 256, 128), (16, 512, 64, 512)] {
+            let a = Tensor::randn([b * k * m], &mut rng).to(Device::Cuda);
+            let x = Tensor::randn([b * k * n], &mut rng).to(Device::Cuda);
+            let y = Tensor::zeros([b * m * n]).to(Device::Cuda);
+            let go = || vanilla_core::kernels::cuda::batched_matmul(a.dev_ptr(), x.dev_ptr(), y.dev_ptr(), b, m, n, k).unwrap();
+            go();
+            gpu.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                go();
+            }
+            gpu.synchronize().unwrap();
+            let ms = t.elapsed().as_secs_f64() * 100.0;
+            println!("gemm {b}x {m}x{n}x{k}: {ms:.3} ms, {:.2} TFLOP/s", (2 * b * m * n * k) as f64 / ms / 1e9);
+            // the plain GEMM kernels, each tile: time and agreement with batched_matmul (bits for the two-level ones)
+            let want = y.data().to_vec();
+            for (name, bm, bn, nt) in [("vk_gemm_128x128", 128, 128, 256), ("vk_gemm_64x128", 64, 128, 256), ("vk_gemm_128x64", 128, 64, 256), ("vk_gemm_64x64", 64, 64, 256), ("vk_gemm_64x128t", 64, 128, 128), ("vk_gemm_128x64t", 128, 64, 128), ("vk_gemm1_128x128", 128, 128, 256), ("vk_gemm1_64x128", 64, 128, 256), ("vk_gemm1_128x64", 128, 64, 256), ("vk_gemm1_64x64", 64, 64, 256), ("vk_gemm1_64x128t", 64, 128, 128), ("vk_gemm1_128x64t", 128, 64, 128)] {
+                let k2 = vanilla_core::kernels::cuda::kern(name).unwrap();
+                let z = Tensor::zeros([b * m * n]).to(Device::Cuda);
+                let u = |v: usize| vanilla_core::runtime::cuda::Arg::U32(v as u32);
+                let args = [vanilla_core::runtime::cuda::Arg::Ptr(a.dev_ptr()), vanilla_core::runtime::cuda::Arg::Ptr(x.dev_ptr()), vanilla_core::runtime::cuda::Arg::Ptr(z.dev_ptr()), u(m), u(n), u(k), u(k * m), u(k * n), u(m * n)];
+                let go = || k2.launch([n.div_ceil(bn) as u32, m.div_ceil(bm) as u32, b as u32], [nt, 1, 1], 0, &args).unwrap();
+                go();
+                gpu.synchronize().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..10 {
+                    go();
+                }
+                gpu.synchronize().unwrap();
+                let ms = t.elapsed().as_secs_f64() * 100.0;
+                let got = z.data();
+                let same = got.iter().zip(&want).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+                let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                println!("   {name}: {ms:.3} ms, {:.2} TFLOP/s, bits equal {:.1}%, max diff {err:.1e}", (2 * b * m * n * k) as f64 / ms / 1e9, 100.0 * same as f64 / want.len() as f64);
+            }
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--pool") {
         use vanilla_core::kernels::cuda_train::{max_pool, max_pool_backward};
         use vanilla_core::kernels::pool::PoolParams;

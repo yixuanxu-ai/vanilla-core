@@ -9,7 +9,7 @@
 
 use crate::kernels::activation::Activation;
 use crate::kernels::conv::{ConvGrads, ConvParams};
-use crate::kernels::cuda::{batched_matmul, kern, launch_n, IgemmConv};
+use crate::kernels::cuda::{batched_matmul, batched_matmul_sums, kern, launch_n, IgemmConv};
 use crate::kernels::norm::NormStats;
 use crate::kernels::pool::PoolParams;
 use crate::runtime::cuda::{Arg, Gpu};
@@ -91,12 +91,15 @@ pub fn set_fast_train_conv(on: bool) {
 }
 
 /// The Winograd tile (4: F(4x4, 3x3), 2: F(2x2, 3x3)) for a 3x3 stride-1 conv in training, from the shape alone:
-/// groups 1, dilation 1, padding at most 2, enough channels, and at least 32 tiles (F(2x2) where F(4x4) has too few).
+/// groups 1, dilation 1, padding at most 2, enough channels, and at least 32 tiles. F(2x2) (about 4e-7 relative error,
+/// as direct convs) unless the image is large: F(4x4) (up to about 1e-5, as cuDNN's training convs) only from 12x12
+/// outputs, where it is markedly faster (at 8x8 the two take the same time on a GTX 1050).
 fn wino_tile(c: usize, m: usize, n: usize, oh: usize, ow: usize, pd: [usize; 2]) -> Option<usize> {
     if !FAST_TRAIN_CONV.load(std::sync::atomic::Ordering::Relaxed) || c < 32 || m < 32 || pd[0] > 2 || pd[1] > 2 {
         return None;
     }
-    [4, 2].into_iter().find(|&f| n * oh.div_ceil(f) * ow.div_ceil(f) >= 32)
+    let big = oh.min(ow) >= 12;
+    [4, 2].into_iter().filter(|&f| f == 2 || big).find(|&f| n * oh.div_ceil(f) * ow.div_ceil(f) >= 32)
 }
 
 /// The kernels of one Winograd tile size: filter, input, output, dy and filter-gradient transforms.
@@ -119,17 +122,18 @@ fn wino(f: usize, x: &Tensor, w: &Tensor, flip: bool, m: usize, bias: Option<&Te
     let t = n * th * tw;
     let uu = Tensor::empty_cuda([nx, c, m]);
     let ft = if f == 4 { "vk_wino4_filter_t" } else { "vk_wino2_filter_t" };
-    ck(ck(kern(ft)).launch([m.div_ceil(32) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(w), p(&uu), u(m), u(c), Arg::U32(flip as u32)]));
+    ck(ck(kern(ft)).launch([m.div_ceil(32) as u32, c.div_ceil(8) as u32, 1], [256, 1, 1], 0, &[p(w), p(&uu), u(m), u(c), Arg::U32(flip as u32)]));
     let _ = k[0];
     let v = Tensor::empty_cuda([nx, c, t]);
     run(k[1], c * t, &[p(x), p(&v), u(c), u(h), u(wd), u(th), u(tw), u(t), u(pd[0]), u(pd[1]), u(c * t)]);
     let mb = Tensor::empty_cuda([nx, m, t]);
     // few tiles: the transposed product (the tiles on the GEMM's M side, where narrow tiles exist); the same sums
     let tr = t < m;
+    // one-level sums over the channels: Winograd is only taken in fast mode, whose bar is cuDNN's training error
     if tr {
-        ck(batched_matmul(v.dev_ptr(), uu.dev_ptr(), mb.dev_ptr(), nx, t, m, c));
+        ck(batched_matmul_sums(v.dev_ptr(), uu.dev_ptr(), mb.dev_ptr(), nx, t, m, c, true));
     } else {
-        ck(batched_matmul(uu.dev_ptr(), v.dev_ptr(), mb.dev_ptr(), nx, m, t, c));
+        ck(batched_matmul_sums(uu.dev_ptr(), v.dev_ptr(), mb.dev_ptr(), nx, m, t, c, true));
     }
     let y = Tensor::empty_cuda([n, m, oh, ow]);
     run(k[2], m * t, &[p(&mb), opt(bias), p(&y), u(m), u(t), u(th), u(tw), u(oh), u(ow), u(m * t), Arg::U32(tr as u32)]);
@@ -248,7 +252,7 @@ fn wino_dw(f: usize, x: &Tensor, dy: &Tensor, m: usize, pd: [usize; 2]) -> Tenso
     }
     let dw = Tensor::empty_cuda([m, c, 3, 3]);
     let dt = if f == 4 { "vk_wino4_dfilter_t" } else { "vk_wino2_dfilter_t" };
-    ck(ck(kern(dt)).launch([m.div_ceil(32) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(&du), p(&dw), u(m), u(c)]));
+    ck(ck(kern(dt)).launch([m.div_ceil(8) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(&du), p(&dw), u(m), u(c)]));
     let _ = kn[4];
     dw
 }

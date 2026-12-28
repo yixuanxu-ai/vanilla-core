@@ -439,21 +439,26 @@ __device__ __forceinline__ void conv_igemm(const ConvArgs p) {
     store(0);
     __syncthreads();
     int buf = 0;
+    // fragments double-buffered in registers: the shared loads of step kk + 1 overlap the FMAs of step kk
+    float fa[2][TM], fb[2][TN];
+    auto frag = [&](int s, int kk) {
+        // with 8 per thread, the two groups of 4 sit half a tile apart: conflict-free 16-byte shared loads
+#pragma unroll
+        for (int i = 0; i < TM; i += 4) *(float4*)&fa[s][i] = *(const float4*)&As[buf][kk][row_of<BM, TM>(ty, i)];
+#pragma unroll
+        for (int j = 0; j < TN; j += 4) *(float4*)&fb[s][j] = *(const float4*)&Bs[buf][kk][row_of<BN, TN>(tx, j)];
+    };
     for (unsigned kt = k0; kt < kend; kt += BK) {
         bool more = kt + BK < kend;
         if (more) load(kt + BK);
+        frag(0, 0);
 #pragma unroll
         for (int kk = 0; kk < BK; kk++) {
-            float a[TM], b[TN];
-            // with 8 per thread, the two groups of 4 sit half a tile apart: conflict-free 16-byte shared loads
-#pragma unroll
-            for (int i = 0; i < TM; i += 4) *(float4*)&a[i] = *(const float4*)&As[buf][kk][row_of<BM, TM>(ty, i)];
-#pragma unroll
-            for (int j = 0; j < TN; j += 4) *(float4*)&b[j] = *(const float4*)&Bs[buf][kk][row_of<BN, TN>(tx, j)];
+            if (kk + 1 < BK) frag((kk + 1) & 1, kk + 1);
 #pragma unroll
             for (int i = 0; i < TM; i++)
 #pragma unroll
-                for (int j = 0; j < TN; j++) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+                for (int j = 0; j < TN; j++) acc[i][j] = fmaf(fa[kk & 1][i], fb[kk & 1][j], acc[i][j]);
         }
         if (more) store(buf ^ 1);
         // two-level sum: every 64 of K (fixed positions, the same for every tile shape) the partial joins the total,
@@ -2128,61 +2133,58 @@ extern "C" __global__ void vk_bn_bapply(const float* __restrict__ x, const float
 // ---------------------------------------------------------------------------------------------------------------------
 template <int F>
 __device__ __forceinline__ void filt_t(const float* __restrict__ w, float* U, unsigned M, unsigned C, int flip) {
+    // a block: 32 m x 8 c filters, one a thread (m fastest, for the writes of U [NX*NX][C][M])
     constexpr int NX = F + 2;
-    __shared__ float g[32][32 * 9 + 1];
-    const unsigned m0 = blockIdx.x * 32, c0 = blockIdx.y * 32, tid = threadIdx.x;
-    // flip: rows are c of w [C][M][9] (filter (m, c) = w[c][m] rotated); else rows are m of w [M][C][9]
-    for (unsigned e = tid; e < 32 * 32 * 9; e += 256) {
-        const unsigned row = e / (32 * 9), col = e - row * (32 * 9);
-        if (flip) {
-            const unsigned c = c0 + row, m = m0 + col / 9;
-            if (c < C && m < M) g[col / 9][row * 9 + 8 - col % 9] = w[((size_t)c * M + m0) * 9 + col];
-        } else {
-            const unsigned m = m0 + row, c = c0 + col / 9;
-            if (m < M && c < C) g[row][col] = w[((size_t)m * C + c0) * 9 + col];
+    __shared__ float g[8][32 * 9 + 1];
+    const unsigned m0 = blockIdx.x * 32, c0 = blockIdx.y * 8, tid = threadIdx.x;
+    if (flip) {
+        // w [C][M][9]: 8 rows (c) of 32 x 9 contiguous taps; filter (m, c) = w[c][m] rotated
+        for (unsigned e = tid; e < 8 * 32 * 9; e += 256) {
+            const unsigned row = e / (32 * 9), col = e - row * (32 * 9), c = c0 + row, m = m0 + col / 9;
+            if (c < C && m < M) g[row][(col / 9) * 9 + 8 - col % 9] = w[((size_t)c * M + m0) * 9 + col];
+        }
+    } else {
+        // w [M][C][9]: 32 rows (m) of 8 x 9 contiguous taps
+        for (unsigned e = tid; e < 32 * 8 * 9; e += 256) {
+            const unsigned row = e / (8 * 9), col = e - row * (8 * 9), m = m0 + row, c = c0 + col / 9;
+            if (m < M && c < C) g[col / 9][row * 9 + col % 9] = w[((size_t)m * C + c0) * 9 + col];
         }
     }
     __syncthreads();
-    const unsigned ml = tid % 32, m = m0 + ml;
+    const unsigned ml = tid % 32, cl = tid / 32, m = m0 + ml, c = c0 + cl;
+    if (m >= M || c >= C) return;
+    float gg[3][3];
+#pragma unroll
+    for (int u = 0; u < 9; u++) gg[u / 3][u % 3] = g[cl][ml * 9 + u];
+    float t[NX][3];
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+        const float col[3] = {gg[0][j], gg[1][j], gg[2][j]};
+        float o[NX];
+        if (F == 4) g6(col, o); else g4(col, o);
+#pragma unroll
+        for (int a = 0; a < NX; a++) t[a][j] = o[a];
+    }
     const size_t s = (size_t)C * M;
-#pragma unroll 1
-    for (unsigned cl = tid / 32; cl < 32; cl += 8) {
-        const unsigned c = c0 + cl;
-        if (m >= M || c >= C) continue;
-        float gg[3][3];
+    float* up = U + (size_t)c * M + m;
 #pragma unroll
-        for (int u = 0; u < 9; u++) gg[u / 3][u % 3] = g[ml][cl * 9 + u];
-        float t[NX][3];
+    for (int a = 0; a < NX; a++) {
+        float o[NX];
+        if (F == 4) g6(t[a], o); else g4(t[a], o);
 #pragma unroll
-        for (int j = 0; j < 3; j++) {
-            const float col[3] = {gg[0][j], gg[1][j], gg[2][j]};
-            float o[NX];
-            if (F == 4) g6(col, o); else g4(col, o);
-#pragma unroll
-            for (int a = 0; a < NX; a++) t[a][j] = o[a];
-        }
-        float* up = U + (size_t)c * M + m;
-#pragma unroll
-        for (int a = 0; a < NX; a++) {
-            float o[NX];
-            if (F == 4) g6(t[a], o); else g4(t[a], o);
-#pragma unroll
-            for (int b = 0; b < NX; b++) up[(a * NX + b) * s] = o[b];
-        }
+        for (int b = 0; b < NX; b++) up[(a * NX + b) * s] = o[b];
     }
 }
 
 template <int F>
 __device__ __forceinline__ void dfilt_t(const float* __restrict__ dU, float* dw, unsigned M, unsigned C) {
+    // a block: 8 m x 32 c filters, one a thread (c fastest, for the reads of dU [NX*NX][M][C])
     constexpr int NX = F + 2;
-    __shared__ float g[32][32 * 9 + 1];
-    const unsigned m0 = blockIdx.x * 32, c0 = blockIdx.y * 32, tid = threadIdx.x;
-    const unsigned cl = tid % 32, c = c0 + cl;  // c fastest: dU [NX*NX][M][C] read in rows
+    __shared__ float g[8][32 * 9 + 1];
+    const unsigned m0 = blockIdx.x * 8, c0 = blockIdx.y * 32, tid = threadIdx.x;
+    const unsigned cl = tid % 32, ml = tid / 32, c = c0 + cl, m = m0 + ml;
     const size_t s = (size_t)M * C;
-#pragma unroll 1
-    for (unsigned ml = tid / 32; ml < 32; ml += 8) {
-        const unsigned m = m0 + ml;
-        if (m >= M || c >= C) continue;
+    if (m < M && c < C) {
         const float* up = dU + (size_t)m * C + c;
         float u[NX][NX];
 #pragma unroll
@@ -2206,10 +2208,10 @@ __device__ __forceinline__ void dfilt_t(const float* __restrict__ dU, float* dw,
         }
     }
     __syncthreads();
-    // rows of 32 filters x 9 taps, contiguous in dw [M][C][9]
-    for (unsigned e = tid; e < 32 * 32 * 9; e += 256) {
-        const unsigned row = e / (32 * 9), col = e - row * (32 * 9), m = m0 + row, cc = c0 + col / 9;
-        if (m < M && cc < C) dw[((size_t)m * C + c0) * 9 + col] = g[row][col];
+    // 8 rows (m) of 32 filters x 9 taps, contiguous in dw [M][C][9]
+    for (unsigned e = tid; e < 8 * 32 * 9; e += 256) {
+        const unsigned row = e / (32 * 9), col = e - row * (32 * 9), mm = m0 + row, cc = c0 + col / 9;
+        if (mm < M && cc < C) dw[((size_t)mm * C + c0) * 9 + col] = g[row][col];
     }
 }
 
@@ -2426,3 +2428,120 @@ extern "C" __global__ void vk_bn_wbapply(const float* __restrict__ x, const floa
         }
     });
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Plain GEMM, y[z] [M][N] = at[z]^T [K][M] . x[z] [K][N] for z = blockIdx.z (the batch strides in elements), M and N
+// multiples of 4 and every row 16-byte aligned: float4 global loads straight into shared memory (no offset table),
+// fragments double-buffered in registers, one barrier per K tile. FOLD: the two-level sums of conv_igemm (each output
+// adds its k terms in order from 0 within each 64, then joins the total): the same bits as vk_bgemm_*.
+// ---------------------------------------------------------------------------------------------------------------------
+template <int BM, int BN, int TM, int TN, int BK, bool FOLD>
+__device__ __forceinline__ void gemm_tn(const float* __restrict__ at, const float* __restrict__ x, float* __restrict__ y, unsigned M, unsigned N,
+                                        unsigned K, size_t abs, size_t xbs, size_t ybs) {
+    constexpr int NT = (BM / TM) * (BN / TN);
+    constexpr int A4 = BK * BM / 4 / NT, B4 = BK * BN / 4 / NT;  // float4 loads a thread makes per tile
+    static_assert(A4 >= 1 && B4 >= 1 && 64 % BK == 0, "tile shape");
+    __shared__ __align__(16) float As[2][BK][BM];
+    __shared__ __align__(16) float Bs[2][BK][BN];
+    const unsigned z = blockIdx.z, tid = threadIdx.x, tx = tid % (BN / TN), ty = tid / (BN / TN);
+    const unsigned m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    at += z * abs;
+    x += z * xbs;
+    y += z * ybs;
+    // loader: float4 index f -> (row f / (B/4), column 4 * (f % (B/4)))
+    float4 ra[A4], rb[B4];
+    auto load = [&](unsigned kt) {
+#pragma unroll
+        for (int i = 0; i < A4; i++) {
+            const unsigned f = tid + i * NT, r = f / (BM / 4), cc = (f % (BM / 4)) * 4, k = kt + r, m = m0 + cc;
+            ra[i] = (k < K && m < M) ? __ldg(reinterpret_cast<const float4*>(at + (size_t)k * M + m)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int i = 0; i < B4; i++) {
+            const unsigned f = tid + i * NT, r = f / (BN / 4), cc = (f % (BN / 4)) * 4, k = kt + r, n = n0 + cc;
+            rb[i] = (k < K && n < N) ? __ldg(reinterpret_cast<const float4*>(x + (size_t)k * N + n)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < A4; i++) {
+            const unsigned f = tid + i * NT;
+            *reinterpret_cast<float4*>(&As[buf][f / (BM / 4)][(f % (BM / 4)) * 4]) = ra[i];
+        }
+#pragma unroll
+        for (int i = 0; i < B4; i++) {
+            const unsigned f = tid + i * NT;
+            *reinterpret_cast<float4*>(&Bs[buf][f / (BN / 4)][(f % (BN / 4)) * 4]) = rb[i];
+        }
+    };
+    float acc[TM][TN], tot_[FOLD ? TM : 1][FOLD ? TN : 1];
+    float (&tot)[TM][TN] = *reinterpret_cast<float (*)[TM][TN]>(FOLD ? (float*)tot_ : (float*)acc);
+#pragma unroll
+    for (int i = 0; i < TM; i++)
+#pragma unroll
+        for (int j = 0; j < TN; j++) acc[i][j] = tot[i][j] = 0.0f;
+    load(0);
+    store(0);
+    __syncthreads();
+    int buf = 0;
+    float fa[2][TM], fb[2][TN];
+    auto frag = [&](int s, int kk) {
+#pragma unroll
+        for (int i = 0; i < TM; i += 4) *reinterpret_cast<float4*>(&fa[s][i]) = *reinterpret_cast<const float4*>(&As[buf][kk][row_of<BM, TM>(ty, i)]);
+#pragma unroll
+        for (int j = 0; j < TN; j += 4) *reinterpret_cast<float4*>(&fb[s][j]) = *reinterpret_cast<const float4*>(&Bs[buf][kk][row_of<BN, TN>(tx, j)]);
+    };
+    for (unsigned kt = 0; kt < K; kt += BK) {
+        const bool more = kt + BK < K;
+        if (more) load(kt + BK);
+        frag(0, 0);
+#pragma unroll
+        for (int kk = 0; kk < BK; kk++) {
+            if (kk + 1 < BK) frag((kk + 1) & 1, kk + 1);
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+#pragma unroll
+                for (int j = 0; j < TN; j++) acc[i][j] = fmaf(fa[kk & 1][i], fb[kk & 1][j], acc[i][j]);
+        }
+        if (more) store(buf ^ 1);
+        if (FOLD && ((kt / BK) % (64 / BK) == 64 / BK - 1 || !more)) {
+#pragma unroll
+            for (int i = 0; i < TM; i++)
+#pragma unroll
+                for (int j = 0; j < TN; j++) {
+                    tot[i][j] += acc[i][j];
+                    acc[i][j] = 0.0f;
+                }
+        }
+        __syncthreads();
+        buf ^= 1;
+    }
+#pragma unroll
+    for (int i = 0; i < TM; i++) {
+        const unsigned m = m0 + row_of<BM, TM>(ty, i);
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < TN; j += 4) {
+            const unsigned n = n0 + row_of<BN, TN>(tx, j);
+            if (n < N) *reinterpret_cast<float4*>(y + (size_t)m * N + n) = make_float4(tot[i][j], tot[i][j + 1], tot[i][j + 2], tot[i][j + 3]);
+        }
+    }
+}
+
+#define GEMM_PARAMS const float* __restrict__ at, const float* __restrict__ x, float* __restrict__ y, unsigned M, unsigned N, unsigned K, \
+    unsigned abs, unsigned xbs, unsigned ybs
+#define GEMM_ARGS at, x, y, M, N, K, abs, xbs, ybs
+// two-level (the bits of vk_bgemm_*)
+extern "C" __global__ void __launch_bounds__(256) vk_gemm_128x128(GEMM_PARAMS) { gemm_tn<128, 128, 8, 8, 8, true>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_gemm_64x128(GEMM_PARAMS) { gemm_tn<64, 128, 4, 8, 16, true>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_gemm_128x64(GEMM_PARAMS) { gemm_tn<128, 64, 8, 4, 16, true>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_gemm_64x64(GEMM_PARAMS) { gemm_tn<64, 64, 4, 4, 16, true>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(128) vk_gemm_64x128t(GEMM_PARAMS) { gemm_tn<64, 128, 8, 8, 8, true>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(128) vk_gemm_128x64t(GEMM_PARAMS) { gemm_tn<128, 64, 8, 8, 8, true>(GEMM_ARGS); }
+// single-level
+extern "C" __global__ void __launch_bounds__(256) vk_gemm1_128x128(GEMM_PARAMS) { gemm_tn<128, 128, 8, 8, 8, false>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_gemm1_64x128(GEMM_PARAMS) { gemm_tn<64, 128, 4, 8, 16, false>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_gemm1_128x64(GEMM_PARAMS) { gemm_tn<128, 64, 8, 4, 16, false>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(256) vk_gemm1_64x64(GEMM_PARAMS) { gemm_tn<64, 64, 4, 4, 16, false>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(128) vk_gemm1_64x128t(GEMM_PARAMS) { gemm_tn<64, 128, 8, 8, 8, false>(GEMM_ARGS); }
+extern "C" __global__ void __launch_bounds__(128) vk_gemm1_128x64t(GEMM_PARAMS) { gemm_tn<128, 64, 8, 8, 8, false>(GEMM_ARGS); }
