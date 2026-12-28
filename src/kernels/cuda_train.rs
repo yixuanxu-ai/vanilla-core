@@ -399,24 +399,36 @@ pub fn batch_norm_train(x: &Tensor, gamma: Option<&Tensor>, beta: Option<&Tensor
         }
         None => (Arg::Ptr(0), Arg::Ptr(0)),
     };
-    let (ppc, chunks) = bn_chunks(n, plane);
+    let cnt = n * plane;
+    let (len, chunks) = bn_chunks(c, cnt);
     let ws = Tensor::empty_cuda([4 * c * chunks]); // (f64, f64) per chunk
-    let grid = [c as u32, chunks as u32, 1];
-    ck(ck(kern("vk_bn_part")).launch(grid, [256, 1, 1], 0, &[p(&x), p(&ws), u(n), u(c), u(plane), u(ppc)]));
     let y = Tensor::empty_cuda(x.shape());
-    ck(ck(kern("vk_bn_apply")).launch(
+    let vec = Arg::U32((plane % 4 == 0 && aligned(&[&x, &y])) as u32);
+    let warps = (c * chunks) as u32;
+    let grid = [warps.div_ceil(8), 1, 1];
+    ck(ck(kern("vk_bn_wpart")).launch(grid, [256, 1, 1], 0, &[p(&x), p(&ws), u(c), u(plane), u(cnt), u(len), u(chunks), vec]));
+    ck(ck(kern("vk_bn_wapply")).launch(
         grid,
         [256, 1, 1],
         0,
-        &[p(&x), p(&y), p(&ws), u(n), u(c), u(plane), u(ppc), opt(g.as_ref()), opt(b.as_ref()), Arg::F32(eps), Arg::F32(momentum), rm, rv, p(&mean), p(&inv), Arg::U32(relu as u32)],
+        &[p(&x), p(&y), p(&ws), u(c), u(plane), u(cnt), u(len), u(chunks), vec, opt(g.as_ref()), opt(b.as_ref()), Arg::F32(eps), Arg::F32(momentum), rm, rv, p(&mean), p(&inv), Arg::U32(relu as u32)],
     ));
     Some((y, NormStats { mean, invstd: inv }))
 }
 
-/// Batch-norm chunks: whole planes, about 4096 values each (all of a channel when it is small): (planes per chunk, chunks).
-fn bn_chunks(n: usize, plane: usize) -> (usize, usize) {
-    let ppc = (4096 / plane.max(1)).clamp(1, n.max(1));
-    (ppc, n.div_ceil(ppc))
+/// Batch-norm chunks, a warp each: up to 2048 values (64 a lane), fewer while that leaves under 640 warps to keep the GPU
+/// busy; a multiple of 128 (whole float4 groups for every lane). From the shape only: (values per chunk, chunks).
+fn bn_chunks(c: usize, cnt: usize) -> (usize, usize) {
+    let mut len = 2048;
+    while len > 128 && c * cnt.div_ceil(len) < 640 {
+        len /= 2;
+    }
+    (len, cnt.div_ceil(len).max(1))
+}
+
+/// Every buffer starts on a 16-byte boundary (float4 access).
+fn aligned(ts: &[&Tensor]) -> bool {
+    ts.iter().all(|t| t.dev_ptr() % 16 == 0)
 }
 
 /// `relu?(x * scale[c] + shift[c])` (eval-mode batch norm).
@@ -443,16 +455,22 @@ pub fn batch_norm_backward(x: &Tensor, dy: &Tensor, gamma: Option<&Tensor>, stat
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let (dg, db) = (Tensor::empty_cuda([c]), Tensor::empty_cuda([c]));
-    let (ppc, chunks) = bn_chunks(n, plane);
+    let cnt = n * plane;
+    let (len, chunks) = bn_chunks(c, cnt);
     let ws = Tensor::empty_cuda([4 * c * chunks]); // (f64, f64) per chunk
-    let grid = [c as u32, chunks as u32, 1];
-    ck(ck(kern("vk_bn_bpart")).launch(grid, [256, 1, 1], 0, &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&ws), u(n), u(c), u(plane), u(ppc)]));
     let dx = need_dx.then(|| Tensor::empty_cuda(x.shape()));
-    ck(ck(kern("vk_bn_bapply")).launch(
+    let mut all = vec![&x, &dy];
+    all.extend(ro.as_ref());
+    all.extend(dx.as_ref());
+    let vec = Arg::U32((plane % 4 == 0 && aligned(&all)) as u32);
+    let warps = (c * chunks) as u32;
+    let grid = [warps.div_ceil(8), 1, 1];
+    ck(ck(kern("vk_bn_wbpart")).launch(grid, [256, 1, 1], 0, &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&ws), u(c), u(plane), u(cnt), u(len), u(chunks), vec]));
+    ck(ck(kern("vk_bn_wbapply")).launch(
         grid,
         [256, 1, 1],
         0,
-        &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&inv), opt(g.as_ref()), p(&ws), u(n), u(c), u(plane), u(ppc), p(&dg), p(&db), opt(dx.as_ref())],
+        &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&inv), opt(g.as_ref()), p(&ws), u(c), u(plane), u(cnt), u(len), u(chunks), vec, p(&dg), p(&db), opt(dx.as_ref())],
     ));
     Some((dx, dg, db))
 }
@@ -687,6 +705,29 @@ mod tests {
     }
 
     /// Batch-norm input gradient in float64 (batch statistics, eps 1e-5).
+    /// Running mean and variance after one update from (0, 1) with momentum `mo`, in float64 (unbiased variance).
+    fn running_f64(x: &Tensor, mo: f64) -> (Vec<f64>, Vec<f64>) {
+        let (n, c, hw) = (x.dim(0), x.dim(1), x.dim(2) * x.dim(3));
+        let d = x.data();
+        let (mut ms, mut vs) = (vec![], vec![]);
+        for ci in 0..c {
+            let v: Vec<f64> = (0..n).flat_map(|ni| d[(ni * c + ci) * hw..][..hw].iter().map(|&v| v as f64)).collect();
+            let m = v.len() as f64;
+            let mean = v.iter().sum::<f64>() / m;
+            let var = v.iter().map(|&a| (a - mean) * (a - mean)).sum::<f64>() / m;
+            ms.push(mo * mean);
+            vs.push((1.0 - mo) + mo * var * if m > 1.0 { m / (m - 1.0) } else { 1.0 });
+        }
+        (ms, vs)
+    }
+
+    /// max |a - f| / max |f|
+    fn err_vs(a: &Tensor, f: &[f64]) -> f64 {
+        let d = a.data();
+        let s = f.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+        d.iter().zip(f).map(|(&a, &f)| (a as f64 - f).abs()).fold(0.0, f64::max) / s
+    }
+
     fn bn_dx_f64(x: &Tensor, dy: &Tensor, g: &Tensor, relu_out: Option<&Tensor>) -> Vec<f64> {
         let (n, c) = (x.dim(0), x.dim(1));
         let plane = x.numel() / (n * c);
@@ -761,7 +802,7 @@ mod tests {
             return;
         }
         let mut r = Rng::new(8);
-        for &(n, c, h, w) in &[(2usize, 3usize, 5usize, 7usize), (8, 64, 14, 14), (2, 16, 1, 1), (4, 32, 9, 9)] {
+        for &(n, c, h, w) in &[(2usize, 3usize, 5usize, 7usize), (8, 64, 14, 14), (2, 16, 1, 1), (4, 32, 9, 9), (8, 4, 128, 128), (3, 5, 6, 10)] {
             let x = Tensor::randn([n, c, h, w], &mut r);
             let (g, b) = (Tensor::rand_uniform([c], 0.5, 1.5, &mut r), Tensor::randn([c], &mut r));
             for relu in [false, true] {
@@ -771,7 +812,13 @@ mod tests {
                 let (y2, st2) = crate::kernels::norm::batch_norm_train(&dev(&x), Some(&dev(&g)), Some(&dev(&b)), 1e-5, 0.1, Some((&mut rm2, &mut rv2)), relu);
                 assert!(y2.is_cuda() && rm2.is_cuda());
                 assert!(rel(&y2, &y) < 2e-6, "bn fwd {n}x{c}x{h}x{w} {:.2e}", rel(&y2, &y));
-                assert!(rel(&rm2, &rm) < 1e-6 && rel(&rv2, &rv) < 1e-6);
+                // running statistics against float64 (means near 0: the CPU's f32 sums are no reference): the GPU is
+                // as close as the CPU, or within 1e-6 of the f64 values' scale
+                let (fm, fv) = running_f64(&x, 0.1);
+                for (cpu, gpu, f) in [(&rm, &rm2, &fm), (&rv, &rv2, &fv)] {
+                    let (ec, eg) = (err_vs(cpu, f), err_vs(gpu, f));
+                    assert!(eg <= ec.max(1e-6) * 1.5, "running stats {n}x{c}x{h}x{w}: gpu {eg:.2e} cpu {ec:.2e}");
+                }
                 let dy = Tensor::randn(x.dims().to_vec(), &mut r);
                 let ro = relu.then(|| y.clone());
                 let ro2 = relu.then(|| y2.clone());

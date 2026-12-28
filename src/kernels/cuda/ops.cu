@@ -2217,3 +2217,212 @@ extern "C" __global__ void __launch_bounds__(256) vk_wino4_filter_t(const float*
 extern "C" __global__ void __launch_bounds__(256) vk_wino2_filter_t(const float* __restrict__ w, float* U, unsigned M, unsigned C, int flip) { filt_t<2>(w, U, M, C, flip); }
 extern "C" __global__ void __launch_bounds__(256) vk_wino4_dfilter_t(const float* __restrict__ dU, float* dw, unsigned M, unsigned C) { dfilt_t<4>(dU, dw, M, C); }
 extern "C" __global__ void __launch_bounds__(256) vk_wino2_dfilter_t(const float* __restrict__ dU, float* dw, unsigned M, unsigned C) { dfilt_t<2>(dU, dw, M, C); }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Batch norm, a warp per (channel, chunk): a chunk is `len` consecutive values of the channel in (n, h, w) order, read
+// as float4 when planes are a multiple of 4. Partials: two-level sums per lane, then a fixed-order warp sum in f64; the
+// warps that apply a channel all add its partials the same way (deterministic, the same values everywhere).
+// ---------------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ double warp_sum_d(double v) {
+    for (int o = 16; o > 0; o /= 2) v += __shfl_down_sync(0xffffffffu, v, o);
+    return __shfl_sync(0xffffffffu, v, 0);
+}
+
+// call f(offset of value e, e) for the values of chunk z in this lane: groups of 4 when vec
+template <class F>
+__device__ __forceinline__ void bn_lane_each(unsigned C, unsigned plane, unsigned cnt, unsigned len, unsigned c, unsigned z, bool vec, F f) {
+    const unsigned lane = threadIdx.x % 32, e0 = z * len, e1 = min(cnt, e0 + len);
+    if (vec) {
+        for (unsigned e = e0 + lane * 4; e < e1; e += 128) {
+            const unsigned n = e / plane;
+            f(((size_t)n * C + c) * plane + (e - n * plane), 4);
+        }
+    } else {
+        for (unsigned e = e0 + lane; e < e1; e += 32) {
+            const unsigned n = e / plane;
+            f(((size_t)n * C + c) * plane + (e - n * plane), 1);
+        }
+    }
+}
+
+// the channel's partials summed in a fixed order by every lane of the warp
+__device__ __forceinline__ double2 bn_total(const double2* ws, unsigned c, unsigned chunks) {
+    const unsigned lane = threadIdx.x % 32;
+    double a = 0.0, b = 0.0;
+    for (unsigned i = lane; i < chunks; i += 32) {
+        a += ws[(size_t)c * chunks + i].x;
+        b += ws[(size_t)c * chunks + i].y;
+    }
+    return make_double2(warp_sum_d(a), warp_sum_d(b));
+}
+
+// The lane's values of chunk z in rounds of 64 (16 float4, or 64 singles): f(offset, count) for each piece, then
+// fold() after each round. The folds sit at a fixed place outside the per-value code: a per-value "fold every 64" test
+// becomes predicated f64 work on every value (slow where f64 runs at 1/32 rate).
+template <class F, class G>
+__device__ __forceinline__ void bn_rounds(unsigned C, unsigned plane, unsigned cnt, unsigned len, unsigned c, unsigned z, bool vec, F f, G fold) {
+    const unsigned lane = threadIdx.x % 32, e0 = z * len, e1 = min(cnt, e0 + len);
+    const unsigned step = vec ? 128 : 32, per = vec ? 4 : 1;
+    for (unsigned r = e0; r < e1; r += 64 * 32) {
+#pragma unroll 4
+        for (unsigned j = 0; j < 64 / 4; j++) {
+            if (vec) {
+                const unsigned e = r + lane * 4 + j * step;
+                if (e < e1) {
+                    const unsigned n = e / plane;
+                    f(((size_t)n * C + c) * plane + (e - n * plane), 4);
+                }
+            } else {
+#pragma unroll
+                for (unsigned q = 0; q < 4; q++) {
+                    const unsigned e = r + lane + (j * 4 + q) * step;
+                    if (e < e1) {
+                        const unsigned n = e / plane;
+                        f(((size_t)n * C + c) * plane + (e - n * plane), 1);
+                    }
+                }
+            }
+        }
+        (void)per;
+        fold();
+    }
+}
+
+extern "C" __global__ void vk_bn_wpart(const float* __restrict__ x, double2* ws, unsigned C, unsigned plane, unsigned cnt, unsigned len,
+                                       unsigned chunks, int vec) {
+    const unsigned w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (w >= C * chunks) return;
+    const unsigned c = w / chunks, z = w % chunks;
+    const float k = __ldg(x + (size_t)c * plane);
+    float a = 0.0f, b = 0.0f;
+    double ta = 0.0, tb = 0.0;
+    bn_rounds(C, plane, cnt, len, c, z, vec, [&](size_t o, int n) {
+        if (n == 4) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(x + o));
+            const float d[4] = {v.x - k, v.y - k, v.z - k, v.w - k};
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                a += d[i];
+                b += d[i] * d[i];
+            }
+        } else {
+            const float d = __ldg(x + o) - k;
+            a += d;
+            b += d * d;
+        }
+    }, [&] {
+        ta += (double)a;
+        tb += (double)b;
+        a = b = 0.0f;
+    });
+    const double sa = warp_sum_d(ta), sb = warp_sum_d(tb);
+    if (threadIdx.x % 32 == 0) ws[w] = make_double2(sa, sb);
+}
+
+extern "C" __global__ void vk_bn_wapply(const float* __restrict__ x, float* y, const double2* __restrict__ ws, unsigned C, unsigned plane, unsigned cnt,
+                                        unsigned len, unsigned chunks, int vec, const float* gamma, const float* beta, float eps, float momentum,
+                                        float* rmean, float* rvar, float* mean_out, float* invstd_out, int relu) {
+    const unsigned w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (w >= C * chunks) return;
+    const unsigned c = w / chunks, z = w % chunks;
+    const double2 t = bn_total(ws, c, chunks);
+    const double m = (double)cnt, k = (double)__ldg(x + (size_t)c * plane);
+    const double mu_s = t.x / m, mean = k + mu_s, var = fmax(t.y / m - mu_s * mu_s, 0.0);
+    const double inv = 1.0 / sqrt(var + (double)eps);
+    const float sc = (float)(inv * (gamma ? (double)gamma[c] : 1.0));
+    const float sf = (float)((beta ? (double)beta[c] : 0.0) - mean * (double)sc);
+    if (z == 0 && threadIdx.x % 32 == 0) {
+        mean_out[c] = (float)mean;
+        invstd_out[c] = (float)inv;
+        if (rmean) {
+            const double unbias = m > 1.0 ? m / (m - 1.0) : 1.0, mo = (double)momentum;
+            rmean[c] = (float)((1.0 - mo) * (double)rmean[c] + mo * mean);
+            rvar[c] = (float)((1.0 - mo) * (double)rvar[c] + mo * var * unbias);
+        }
+    }
+    bn_lane_each(C, plane, cnt, len, c, z, vec, [&](size_t o, int n) {
+        if (n == 4) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(x + o));
+            float4 r = make_float4(fmaf(v.x, sc, sf), fmaf(v.y, sc, sf), fmaf(v.z, sc, sf), fmaf(v.w, sc, sf));
+            if (relu) r = make_float4(fmaxf(r.x, 0.0f), fmaxf(r.y, 0.0f), fmaxf(r.z, 0.0f), fmaxf(r.w, 0.0f));
+            *reinterpret_cast<float4*>(y + o) = r;
+        } else {
+            const float r = fmaf(__ldg(x + o), sc, sf);
+            y[o] = relu ? fmaxf(r, 0.0f) : r;
+        }
+    });
+}
+
+// the masked gradient: dy where the fused relu passed, else 0
+__device__ __forceinline__ float bn_g(float g, const float* relu_out, size_t o) { return (relu_out && !(__ldg(relu_out + o) > 0.0f)) ? 0.0f : g; }
+
+extern "C" __global__ void vk_bn_wbpart(const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ relu_out,
+                                        const float* __restrict__ mean, double2* ws, unsigned C, unsigned plane, unsigned cnt, unsigned len,
+                                        unsigned chunks, int vec) {
+    const unsigned w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (w >= C * chunks) return;
+    const unsigned c = w / chunks, z = w % chunks;
+    const float mu = mean[c];
+    float a = 0.0f, b = 0.0f;
+    double ta = 0.0, tb = 0.0;
+    bn_rounds(C, plane, cnt, len, c, z, vec, [&](size_t o, int n) {
+        if (n == 4) {
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + o)), gv = __ldg(reinterpret_cast<const float4*>(dy + o));
+            float4 rv = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            if (relu_out) rv = __ldg(reinterpret_cast<const float4*>(relu_out + o));
+            const float xs[4] = {xv.x, xv.y, xv.z, xv.w}, gs[4] = {gv.x, gv.y, gv.z, gv.w}, rs[4] = {rv.x, rv.y, rv.z, rv.w};
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float g = rs[i] > 0.0f ? gs[i] : 0.0f;
+                a += g;
+                b += g * (xs[i] - mu);
+            }
+        } else {
+            const float g = bn_g(__ldg(dy + o), relu_out, o);
+            a += g;
+            b += g * (__ldg(x + o) - mu);
+        }
+    }, [&] {
+        ta += (double)a;
+        tb += (double)b;
+        a = b = 0.0f;
+    });
+    const double sa = warp_sum_d(ta), sb = warp_sum_d(tb);
+    if (threadIdx.x % 32 == 0) ws[w] = make_double2(sa, sb);
+}
+
+extern "C" __global__ void vk_bn_wbapply(const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ relu_out,
+                                         const float* __restrict__ mean, const float* __restrict__ invstd, const float* __restrict__ gamma,
+                                         const double2* __restrict__ ws, unsigned C, unsigned plane, unsigned cnt, unsigned len, unsigned chunks,
+                                         int vec, float* dgamma, float* dbeta, float* dx) {
+    const unsigned w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (w >= C * chunks) return;
+    const unsigned c = w / chunks, z = w % chunks;
+    const double2 t = bn_total(ws, c, chunks);
+    const float s1 = (float)t.x, s2 = (float)(t.y * (double)invstd[c]);
+    if (z == 0 && threadIdx.x % 32 == 0) {
+        dbeta[c] = s1;
+        dgamma[c] = s2;
+    }
+    if (!dx) return;
+    const float m = (float)cnt, mu = mean[c], inv = invstd[c], kk = __fmul_rn(gamma ? gamma[c] : 1.0f, inv);
+    const float mdy = __fdiv_rn(s1, m), mdyx = __fdiv_rn(s2, m);
+    bn_lane_each(C, plane, cnt, len, c, z, vec, [&](size_t o, int n) {
+        if (n == 4) {
+            const float4 xv = __ldg(reinterpret_cast<const float4*>(x + o)), gv = __ldg(reinterpret_cast<const float4*>(dy + o));
+            const float xs[4] = {xv.x, xv.y, xv.z, xv.w}, gs[4] = {gv.x, gv.y, gv.z, gv.w};
+            float r[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float g = bn_g(gs[i], relu_out, o + i);
+                const float xh = __fmul_rn(__fsub_rn(xs[i], mu), inv);
+                r[i] = __fmul_rn(kk, __fsub_rn(__fsub_rn(g, mdy), __fmul_rn(xh, mdyx)));
+            }
+            *reinterpret_cast<float4*>(dx + o) = make_float4(r[0], r[1], r[2], r[3]);
+        } else {
+            const float g = bn_g(__ldg(dy + o), relu_out, o);
+            const float xh = __fmul_rn(__fsub_rn(__ldg(x + o), mu), inv);
+            dx[o] = __fmul_rn(kk, __fsub_rn(__fsub_rn(g, mdy), __fmul_rn(xh, mdyx)));
+        }
+    });
+}

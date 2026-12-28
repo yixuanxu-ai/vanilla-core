@@ -119,6 +119,7 @@ driver_api! {
     cuMemsetD32 = "cuMemsetD32_v2": fn(DevPtr, c_uint, usize);
     cuMemAllocManaged = "cuMemAllocManaged": fn(*mut DevPtr, usize, c_uint);
     cuMemcpyDtoDAsync = "cuMemcpyDtoDAsync_v2": fn(DevPtr, DevPtr, usize, CuStream);
+    cuMemcpyHtoDAsync = "cuMemcpyHtoDAsync_v2": fn(DevPtr, *const c_void, usize, CuStream);
     cuMemsetD32Async = "cuMemsetD32Async": fn(DevPtr, c_uint, usize, CuStream);
     cuMemPrefetchAsync = "cuMemPrefetchAsync": fn(DevPtr, usize, CuDevice, CuStream);
     cuMemAdvise = "cuMemAdvise": fn(DevPtr, usize, c_int, CuDevice);
@@ -385,10 +386,14 @@ impl Gpu {
         r
     }
 
-    /// Copy `n` f32 from the host to a device (or managed) address; returns when done.
+    /// Copy `n` f32 from the host to a device (or managed) address, queued after the work before it. `src` may be
+    /// reused once this returns: pageable memory is staged by the driver before the call returns, without waiting
+    /// for the queued kernels (a plain cuMemcpyHtoD would wait for all of them).
     pub fn copy_from_host(&self, dst: DevPtr, src: &[f32]) -> Result<()> {
         self.bind()?;
-        self.check(unsafe { (self.api.cuMemcpyHtoD)(dst, src.as_ptr() as *const c_void, src.len() * 4) }, "cuMemcpyHtoD")
+        let r = self.check(unsafe { (self.api.cuMemcpyHtoDAsync)(dst, src.as_ptr() as *const c_void, src.len() * 4, std::ptr::null_mut()) }, "cuMemcpyHtoDAsync");
+        LAUNCHED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        r
     }
 
     /// Copy from a device (or managed) address to the host, after the queued work.
