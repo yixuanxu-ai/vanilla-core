@@ -424,6 +424,12 @@ DONE:
     s
 }
 
+/// The PTX of the GEMM module (for inspection: `examples/gpu.rs --dump-ptx`).
+#[doc(hidden)]
+pub fn gemm_module_ptx() -> String {
+    format!(".version 6.0\n.target sm_50\n.address_size 64\n\n{}{}{}{}", sgemm_ptx("vc_sgemm_128", BIG), sgemm_ptx("vc_sgemm_64", SMALL), splitk_reduce_ptx(), misc_ptx())
+}
+
 struct Kernels {
     _module: Module,
     big: Kernel,
@@ -635,6 +641,535 @@ impl GpuConv {
         sgemm(self.cout, ohw, kk, self.w.ptr, kk, cp, ohw, kk * ohw, y.buf.ptr, ohw, self.cout * ohw, n, epi)?;
         Ok(y)
     }
+}
+
+impl GpuConv {
+    /// The conv into `y` (`[n, cout, oh, ow]`), reading `x` (`[n, cin, h, w]`): the executor's entry point, which owns the
+    /// buffers. ReLU (or nothing) is fused; `Ok(false)` means this conv's activation must be applied afterwards.
+    pub fn run_into(&self, x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
+        let ks = kernels()?;
+        let gpu = Gpu::get()?;
+        let [n, c, h, w] = dims;
+        assert_eq!(c, self.cin, "GpuConv: channel mismatch");
+        let [oh, ow] = self.out_hw(h, w);
+        let (ohw, kk) = (oh * ow, c * self.k[0] * self.k[1]);
+        let epi = GpuEpilogue { bias: self.b.ptr, residual: residual.unwrap_or(0), relu: self.relu };
+        if self.k == [1, 1] && self.s == [1, 1] && self.p == [0, 0] {
+            return sgemm(self.cout, ohw, kk, self.w.ptr, kk, x, ohw, c * h * w, y, ohw, self.cout * ohw, n, epi);
+        }
+        let need = n * kk * ohw;
+        let mut cols = COLS.lock().unwrap();
+        if cols.as_ref().map_or(true, |b| b.len < need) {
+            *cols = Some(gpu.alloc(need)?);
+        }
+        let cp = cols.as_ref().unwrap().ptr;
+        let u = |v: usize| Arg::U32(v as u32);
+        launch_1d(
+            &ks.im2col,
+            need,
+            &[Arg::Ptr(x), Arg::Ptr(cp), u(c), u(h), u(w), u(self.k[0]), u(self.k[1]), u(oh), u(ow), u(self.s[0]), u(self.s[1]), u(self.p[0]), u(self.p[1]), u(self.d[0]), u(self.d[1]), u(need)],
+        )?;
+        sgemm(self.cout, ohw, kk, self.w.ptr, kk, cp, ohw, kk * ohw, y, ohw, self.cout * ohw, n, epi)
+    }
+
+    pub fn out_hw(&self, h: usize, w: usize) -> [usize; 2] {
+        [(h + 2 * self.p[0] - self.d[0] * (self.k[0] - 1) - 1) / self.s[0] + 1, (w + 2 * self.p[1] - self.d[1] * (self.k[1] - 1) - 1) / self.s[1] + 1]
+    }
+
+    pub fn cout(&self) -> usize {
+        self.cout
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph ops: the kernels of ops.cu (compiled to ops.ptx by tools/gen_ptx.sh)
+// ---------------------------------------------------------------------------
+
+/// Activation codes of `act()` in ops.cu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActCode {
+    pub code: i32,
+    pub a: f32,
+    pub b: f32,
+}
+
+impl ActCode {
+    pub const NONE: ActCode = ActCode { code: 0, a: 0.0, b: 0.0 };
+    pub fn of_act(a: Act) -> ActCode {
+        match a {
+            Act::None => ActCode::NONE,
+            Act::Relu => ActCode { code: 1, a: 0.0, b: 0.0 },
+            Act::Relu6 => ActCode { code: 2, a: 0.0, b: 0.0 },
+            Act::LeakyRelu(s) => ActCode { code: 3, a: s, b: 0.0 },
+        }
+    }
+}
+
+pub struct Ops {
+    _module: Module,
+    pub unary: Kernel,
+    pub affine: Kernel,
+    pub binary4: Kernel,
+    pub concat_part: Kernel,
+    pub upsample: Kernel,
+    pub pad: Kernel,
+    pub maxpool: Kernel,
+    pub avgpool: Kernel,
+    pub plane_mean: Kernel,
+    pub softmax: Kernel,
+    pub transpose: Kernel,
+    pub gconv: Kernel,
+    /// Implicit-GEMM conv tiles (BM x BN): 128x128, 64x128, 128x64, 64x64, 32x256.
+    /// 128x128, 64x128, 128x64, 64x64, 32x256; then 64x128, 128x64, 64x64, 32x256 with 16 rows of K per tile.
+    pub igemm: [Kernel; 9],
+    pub igemm_reduce: Kernel,
+    pub igemm1: [Kernel; 5],
+    /// `igemm` with a fused input batch norm.
+    pub igemmp: [Kernel; 5],
+    /// The same three families for 1x1 convolutions (stride 1, no padding, plane % 4 == 0): 16-byte input loads.
+    pub igemmo: [Kernel; 9],
+    pub igemmpo: [Kernel; 5],
+    pub igemm1o: [Kernel; 5],
+    pub dwconv: Kernel,
+    /// Grouped 3x3 convolutions with 4, 8, 16 outputs per group.
+    pub gconv3: [Kernel; 3],
+    /// Batched GEMM tiles (as `igemm`), one GEMM per blockIdx.z.
+    pub bgemm: [Kernel; 5],
+    pub bgemm1: [Kernel; 5],
+    /// Winograd GEMMs with the input transform fused: two-level, single-level (K <= 64), with a fused batch norm.
+    pub wgemm: [Kernel; 5],
+    pub wgemm1: [Kernel; 5],
+    pub wgemmp: [Kernel; 5],
+    pub wino_in: Kernel,
+    pub wino_out: Kernel,
+    /// Depthwise 3x3 / 5x5 at stride 1 / 2.
+    pub dwconv_k: [[Kernel; 2]; 2],
+}
+
+/// (BM, BN, threads) of the conv/GEMM tiles.
+const IGEMM_TILES: [(usize, usize, u32); 9] =
+    [(128, 128, 256), (64, 128, 256), (128, 64, 256), (64, 64, 256), (32, 256, 256), (64, 128, 256), (128, 64, 256), (64, 64, 256), (32, 256, 256)];
+/// Tiles every kernel family has (the rest: `igemm` only).
+const BASE_TILES: usize = 5;
+
+/// A dense 2-d convolution (groups = 1) by implicit GEMM, with any activation (and a second one) fused.
+pub struct IgemmConv {
+    wt: DevBuf,
+    b: DevBuf,
+    cin: usize,
+    cout: usize,
+    k: [usize; 2],
+    s: [usize; 2],
+    p: [usize; 2],
+    d: [usize; 2],
+    acts: [ActCode; 2],
+    /// Per input size (h, w): the k-offset table. Per (n, h, w): the fastest tile.
+    ktabs: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<DevBuf>>>,
+    tiles: std::sync::Mutex<std::collections::HashMap<(usize, usize, usize), usize>>,
+    /// A per-channel affine (+ relu) applied to the input as it is read: (scale, shift) per k, and relu.
+    pre: Option<(DevBuf, bool)>,
+}
+
+/// A 3x3 stride-1 convolution (groups = 1, dilation 1) by Winograd F(2x2, 3x3): 2.25x fewer multiplies than direct.
+/// The filter transform `U = G g G^T` is done in f64 and rounded once; the data transforms are adds and subtracts.
+pub struct WinoConv {
+    u: DevBuf,
+    b: DevBuf,
+    zeros: DevBuf,
+    cin: usize,
+    cout: usize,
+    p: [usize; 2],
+    acts: [ActCode; 2],
+    ktabs: std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<DevBuf>>>,
+    tiles: std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+    /// scale, shift, relu, and (scale, shift) per channel padded for the fused GEMMs
+    pre: Option<(DevBuf, DevBuf, bool, DevBuf)>,
+}
+
+impl WinoConv {
+    /// Whether a convolution can run this way.
+    pub fn fits(weight: &Tensor, p: &ConvParams) -> bool {
+        let wd = weight.dims();
+        wd.len() == 4 && wd[2] == 3 && wd[3] == 3 && p.groups == 1 && p.stride[1..] == [1, 1] && p.dilation[1..] == [1, 1] && p.padding[1] <= 2 && p.padding[2] <= 2
+    }
+
+    pub fn new(weight: &Tensor, bias: &Tensor, p: &ConvParams, acts: [ActCode; 2]) -> Result<WinoConv> {
+        assert!(Self::fits(weight, p));
+        let wd = weight.dims();
+        let (m, c) = (wd[0], wd[1]);
+        const G: [[f64; 3]; 4] = [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0]];
+        let w = weight.data();
+        // u[xi][ci][m]
+        let mut u = vec![0.0f32; 16 * c * m];
+        for mo in 0..m {
+            for ci in 0..c {
+                let g = &w[(mo * c + ci) * 9..][..9];
+                let mut gg = [[0.0f64; 3]; 4]; // G g
+                for i in 0..4 {
+                    for j in 0..3 {
+                        gg[i][j] = (0..3).map(|k| G[i][k] * g[k * 3 + j] as f64).sum();
+                    }
+                }
+                for i in 0..4 {
+                    for j in 0..4 {
+                        let v: f64 = (0..3).map(|k| gg[i][k] * G[j][k]).sum(); // (G g) G^T
+                        u[((i * 4 + j) * c + ci) * m + mo] = v as f32;
+                    }
+                }
+            }
+        }
+        let gpu = Gpu::get()?;
+        Ok(WinoConv {
+            u: gpu.upload(&u)?,
+            b: gpu.upload(bias.data())?,
+            zeros: gpu.alloc_zeroed(m)?,
+            cin: c,
+            cout: m,
+            p: [p.padding[1], p.padding[2]],
+            acts,
+            ktabs: Default::default(),
+            tiles: Default::default(),
+            pre: None,
+        })
+    }
+
+    /// As `IgemmConv::set_pre`.
+    pub fn set_pre(&mut self, scale: &[f32], shift: &[f32], relu: bool) -> Result<()> {
+        assert!(scale.len() == self.cin && shift.len() == self.cin);
+        let g = Gpu::get()?;
+        let mut ss: Vec<f32> = scale.iter().zip(shift).flat_map(|(a, b)| [*a, *b]).collect();
+        ss.extend([0.0f32; 32]);
+        self.pre = Some((g.upload(scale)?, g.upload(shift)?, relu, g.upload(&ss)?));
+        Ok(())
+    }
+
+    pub fn out_hw(&self, h: usize, w: usize) -> [usize; 2] {
+        [h + 2 * self.p[0] - 2, w + 2 * self.p[1] - 2]
+    }
+
+    pub fn run_into(&self, x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
+        let [n, c, h, w] = dims;
+        assert_eq!(c, self.cin, "WinoConv: channel mismatch");
+        let [oh, ow] = self.out_hw(h, w);
+        let (th, tw) = (oh.div_ceil(2), ow.div_ceil(2));
+        let t = n * th * tw;
+        let gpu = Gpu::get()?;
+        let o = ops()?;
+        let mb = gpu.alloc(16 * self.cout * t)?;
+        let u = |v: usize| Arg::U32(v as u32);
+        let (ps, pf, pr) = self.pre.as_ref().map_or((0, 0, false), |p| (p.0.ptr, p.1.ptr, p.2));
+        let ktab = {
+            let mut m = self.ktabs.lock().unwrap();
+            match m.get(&t) {
+                Some(b) => b.clone(),
+                None => {
+                    let mut tab = Vec::with_capacity((c + 8) * 4);
+                    for ci in 0..c {
+                        tab.extend([f32::from_bits((ci * t) as u32), 0.0, 0.0, 0.0]);
+                    }
+                    tab.extend(std::iter::repeat(0.0f32).take(16 * 4));
+                    let b = std::sync::Arc::new(gpu.upload(&tab)?);
+                    m.insert(t, b.clone());
+                    b
+                }
+            }
+        };
+        // option = tile + 5 * fused. Fused: the GEMMs read the image and form the transformed input themselves (no V
+        // buffer); otherwise vk_wino_in writes V first. The same operations either way: the same bits.
+        let run = |opt: usize| -> Result<()> {
+            let (tile, fused) = (opt % BASE_TILES, opt >= BASE_TILES);
+            let (bm, bn, nt) = IGEMM_TILES[tile];
+            let grid = [t.div_ceil(bn) as u32, self.cout.div_ceil(bm) as u32, 16];
+            if fused {
+                let (ss, relu) = self.pre.as_ref().map_or((0, false), |p| (p.3.ptr, p.2));
+                let args = [
+                    Arg::Ptr(x), Arg::Ptr(self.u.ptr), Arg::Ptr(self.zeros.ptr), Arg::Ptr(0), Arg::Ptr(mb.ptr), Arg::Ptr(0), Arg::Ptr(ktab.ptr),
+                    u(self.cout), u(t), u(c), u(c * h * w), u(h), u(w), u(th * tw), u(tw), u(1), u(1), u(self.p[0]), u(self.p[1]), u(c),
+                    Arg::U32(0), Arg::F32(0.0), Arg::F32(0.0), Arg::U32(0), Arg::F32(0.0), Arg::F32(0.0), Arg::Ptr(ss), Arg::U32(relu as u32),
+                    u(0), u(c * self.cout), u(self.cout * t),
+                ];
+                let ks = if self.pre.is_some() { &o.wgemmp } else if c <= 64 { &o.wgemm1 } else { &o.wgemm };
+                return ks[tile].launch(grid, [nt, 1, 1], 0, &args);
+            }
+            let v = gpu.alloc(16 * c * t)?;
+            launch_n(&o.wino_in, c * t, &[Arg::Ptr(x), Arg::Ptr(v.ptr), u(c), u(h), u(w), u(th), u(tw), u(t), u(self.p[0]), u(self.p[1]), u(c * t), Arg::Ptr(ps), Arg::Ptr(pf), Arg::U32(pr as u32)])?;
+            let args = [
+                Arg::Ptr(v.ptr), Arg::Ptr(self.u.ptr), Arg::Ptr(self.zeros.ptr), Arg::Ptr(0), Arg::Ptr(mb.ptr), Arg::Ptr(0), Arg::Ptr(ktab.ptr),
+                u(self.cout), u(t), u(c), u(c * t), u(1), u(t), u(t), u(t), u(1), u(1), u(0), u(0), u(c),
+                Arg::U32(0), Arg::F32(0.0), Arg::F32(0.0), Arg::U32(0), Arg::F32(0.0), Arg::F32(0.0), Arg::Ptr(0), Arg::U32(0),
+                u(c * t), u(c * self.cout), u(self.cout * t),
+            ];
+            // K = channels <= 64: single-level sums, the same bits
+            let ks = if c <= 64 { &o.bgemm1 } else { &o.bgemm };
+            ks[tile].launch(grid, [nt, 1, 1], 0, &args)
+        };
+        let known = self.tiles.lock().unwrap().get(&t).copied();
+        let opt = match known {
+            Some(k) => k,
+            None => {
+                // every option gives the same bits; keep the fastest
+                let mut best = (f32::INFINITY, 0);
+                for k in 0..2 * BASE_TILES {
+                    run(k)?;
+                    let mut ms = f32::INFINITY;
+                    for _ in 0..3 {
+                        ms = ms.min(gpu.time_ms(|| run(k))?);
+                    }
+                    if ms < best.0 {
+                        best = (ms, k);
+                    }
+                }
+                if std::env::var_os("VANILLA_CUDA_TILES").is_some() {
+                    eprintln!("wino {}->{} T={t}: tile {:?} fused {}", self.cin, self.cout, IGEMM_TILES[best.1 % BASE_TILES], best.1 >= BASE_TILES);
+                }
+                self.tiles.lock().unwrap().insert(t, best.1);
+                best.1
+            }
+        };
+        run(opt)?;
+        let fused = opt >= BASE_TILES;
+        let [a1, a2] = self.acts;
+        launch_n(
+            &o.wino_out,
+            self.cout * t,
+            &[Arg::Ptr(mb.ptr), Arg::Ptr(self.b.ptr), Arg::Ptr(residual.unwrap_or(0)), Arg::Ptr(y), u(self.cout), u(t), u(th), u(tw), u(oh), u(ow), u(self.cout * t),
+              Arg::U32(a1.code as u32), Arg::F32(a1.a), Arg::F32(a1.b), Arg::U32(a2.code as u32), Arg::F32(a2.a), Arg::F32(a2.b), Arg::U32(fused as u32)],
+        )
+    }
+}
+
+/// Split-K workspace for the conv kernels.
+static IGEMM_WS: std::sync::Mutex<Option<DevBuf>> = std::sync::Mutex::new(None);
+
+impl IgemmConv {
+    /// `weight` `[cout, cin, kh, kw]`; `acts` applied in order after bias and residual.
+    pub fn new(weight: &Tensor, bias: &Tensor, p: &ConvParams, acts: [ActCode; 2]) -> Result<IgemmConv> {
+        let wd = weight.dims();
+        assert!(wd.len() == 4 && p.groups == 1);
+        let (m, k) = (wd[0], wd[1] * wd[2] * wd[3]);
+        // Wt [K, M]
+        let w = weight.data();
+        let mut wt = vec![0.0f32; k * m];
+        for (r, row) in w.chunks(k).enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                wt[c * m + r] = *v;
+            }
+        }
+        let gpu = Gpu::get()?;
+        Ok(IgemmConv {
+            wt: gpu.upload(&wt)?,
+            b: gpu.upload(bias.data())?,
+            cin: wd[1],
+            cout: wd[0],
+            k: [wd[2], wd[3]],
+            s: [p.stride[1], p.stride[2]],
+            p: [p.padding[1], p.padding[2]],
+            d: [p.dilation[1], p.dilation[2]],
+            acts,
+            ktabs: Default::default(),
+            tiles: Default::default(),
+            pre: None,
+        })
+    }
+
+    /// Read the input through `relu?(x * scale[c] + shift[c])` (a batch norm before the conv), padding still 0.
+    pub fn set_pre(&mut self, scale: &[f32], shift: &[f32], relu: bool) -> Result<()> {
+        assert!(scale.len() == self.cin && shift.len() == self.cin);
+        let per = self.k[0] * self.k[1];
+        let mut v = Vec::with_capacity((self.cin * per + 8) * 2);
+        for c in 0..self.cin {
+            for _ in 0..per {
+                v.extend([scale[c], shift[c]]);
+            }
+        }
+        v.extend([0.0f32; 32]);
+        self.pre = Some((Gpu::get()?.upload(&v)?, relu));
+        Ok(())
+    }
+
+    pub fn out_hw(&self, h: usize, w: usize) -> [usize; 2] {
+        [(h + 2 * self.p[0] - self.d[0] * (self.k[0] - 1) - 1) / self.s[0] + 1, (w + 2 * self.p[1] - self.d[1] * (self.k[1] - 1) - 1) / self.s[1] + 1]
+    }
+
+    fn ktab(&self, h: usize, w: usize) -> Result<std::sync::Arc<DevBuf>> {
+        let mut t = self.ktabs.lock().unwrap();
+        if let Some(b) = t.get(&(h, w)) {
+            return Ok(b.clone());
+        }
+        let (kh, kw) = (self.k[0], self.k[1]);
+        let mut v = Vec::with_capacity(self.cin * kh * kw * 4);
+        for ci in 0..self.cin {
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    let (dy, dx) = (ky * self.d[0], kx * self.d[1]);
+                    for x in [(ci * h * w + dy * w + dx) as u32, dy as u32, dx as u32, 0] {
+                        v.push(f32::from_bits(x));
+                    }
+                }
+            }
+        }
+        // 8 zero entries past K: the kernel loads one tile ahead without bounds checks (the values are masked)
+        v.extend(std::iter::repeat(0.0f32).take(16 * 4));
+        let b = std::sync::Arc::new(Gpu::get()?.upload(&v)?);
+        t.insert((h, w), b.clone());
+        Ok(b)
+    }
+
+    /// K splits, from the shape alone (never from timing, so results never depend on it): enough blocks of the
+    /// smallest tile to fill a GPU, each with at least 256 of K.
+    fn splits(&self, n_pix: usize) -> usize {
+        let kk = self.cin * self.k[0] * self.k[1];
+        let blocks = self.cout.div_ceil(64) * n_pix.div_ceil(64);
+        let mut s = 1;
+        while blocks * s < 48 && kk / (s * 2) >= 256 && s < 16 {
+            s *= 2;
+        }
+        s
+    }
+
+    /// `y` (`[n, cout, oh, ow]`) from `x` (`[n, cin, h, w]`), with the bias, the residual and the activations.
+    pub fn run_into(&self, x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
+        let [n, c, h, w] = dims;
+        assert_eq!(c, self.cin, "IgemmConv: channel mismatch");
+        let tile = {
+            let known = self.tiles.lock().unwrap().get(&(n, h, w)).copied();
+            match known {
+                Some(t) => t,
+                None => {
+                    // time each tile (they give identical bits) and keep the fastest
+                    let gpu = Gpu::get()?;
+                    let mut best = (f32::INFINITY, 0);
+                    let kk = c * self.k[0] * self.k[1];
+                    let n_tiles = if self.pre.is_some() || kk <= 64 { BASE_TILES } else { IGEMM_TILES.len() };
+                    for t in 0..n_tiles {
+                        self.launch(t, x, dims, residual, y)?;
+                        let mut ms = f32::INFINITY;
+                        for _ in 0..3 {
+                            ms = ms.min(gpu.time_ms(|| self.launch(t, x, dims, residual, y))?);
+                        }
+                        if ms < best.0 {
+                            best = (ms, t);
+                        }
+                    }
+                    if std::env::var_os("VANILLA_CUDA_TILES").is_some() {
+                        eprintln!("igemm {}->{} k{}x{} n{n} {h}x{w}: tile {:?}", self.cin, self.cout, self.k[0], self.k[1], IGEMM_TILES[best.1]);
+                    }
+                    self.tiles.lock().unwrap().insert((n, h, w), best.1);
+                    best.1
+                }
+            }
+        };
+        self.launch(tile, x, dims, residual, y)
+    }
+
+    fn launch(&self, tile: usize, x: DevPtr, dims: [usize; 4], residual: Option<DevPtr>, y: DevPtr) -> Result<()> {
+        let o = ops()?;
+        let [n, c, h, w] = dims;
+        let [oh, ow] = self.out_hw(h, w);
+        let (m, n_pix, kk) = (self.cout, n * oh * ow, c * self.k[0] * self.k[1]);
+        let splits = self.splits(n_pix);
+        // split points at multiples of 64: the fold points of every tile variant line up
+        let kc = (kk.div_ceil(splits)).div_ceil(64) * 64;
+        let splits = kk.div_ceil(kc);
+        let ktab = self.ktab(h, w)?;
+        let mut ws_guard = IGEMM_WS.lock().unwrap();
+        let ws = if splits > 1 {
+            let need = splits * m * n_pix;
+            if ws_guard.as_ref().map_or(true, |b| b.len < need) {
+                *ws_guard = Some(Gpu::get()?.alloc(need)?);
+            }
+            ws_guard.as_ref().unwrap().ptr
+        } else {
+            0
+        };
+        let u = |v: usize| Arg::U32(v as u32);
+        let [a1, a2] = self.acts;
+        let args = [
+            Arg::Ptr(x), Arg::Ptr(self.wt.ptr), Arg::Ptr(self.b.ptr), Arg::Ptr(residual.unwrap_or(0)), Arg::Ptr(y), Arg::Ptr(ws), Arg::Ptr(ktab.ptr),
+            u(m), u(n_pix), u(kk), u(c * h * w), u(h), u(w), u(oh * ow), u(ow), u(self.s[0]), u(self.s[1]), u(self.p[0]), u(self.p[1]), u(kc),
+            Arg::U32(a1.code as u32), Arg::F32(a1.a), Arg::F32(a1.b), Arg::U32(a2.code as u32), Arg::F32(a2.a), Arg::F32(a2.b),
+            Arg::Ptr(self.pre.as_ref().map_or(0, |p| p.0.ptr)), Arg::U32(self.pre.as_ref().is_some_and(|p| p.1) as u32),
+        ];
+        let (bm, bn, nt) = IGEMM_TILES[tile];
+        // with K <= 64 the two-level sum folds once, at the end, into zero: the single-level kernels give the same bits
+        // (a fused batch norm: the two-level kernels with it, whatever K is)
+        let one = self.k == [1, 1] && self.s == [1, 1] && self.p == [0, 0] && (oh * ow) % 4 == 0;
+        let ks: &[Kernel] = match (self.pre.is_some(), kk <= 64, one) {
+            (true, _, false) => &o.igemmp,
+            (true, _, true) => &o.igemmpo,
+            (false, true, false) => &o.igemm1,
+            (false, true, true) => &o.igemm1o,
+            (false, false, false) => &o.igemm,
+            (false, false, true) => &o.igemmo,
+        };
+        ks[tile].launch([n_pix.div_ceil(bn) as u32, m.div_ceil(bm) as u32, splits as u32], [nt, 1, 1], 0, &args)?;
+        if splits > 1 {
+            let mut a = args.to_vec();
+            a.push(u(splits));
+            launch_n(&o.igemm_reduce, m * n_pix, &a)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn ops() -> Result<&'static Ops> {
+    static K: OnceLock<std::result::Result<Ops, String>> = OnceLock::new();
+    K.get_or_init(|| {
+        let go = || -> Result<Ops> {
+            let m = Gpu::get()?.load_ptx(include_str!("cuda/ops.ptx"))?;
+            let f = |n: &str| m.function(n);
+            Ok(Ops {
+                unary: f("vk_unary")?,
+                affine: f("vk_affine")?,
+                binary4: f("vk_binary4")?,
+                concat_part: f("vk_concat_part")?,
+                upsample: f("vk_upsample")?,
+                pad: f("vk_pad")?,
+                maxpool: f("vk_maxpool")?,
+                avgpool: f("vk_avgpool")?,
+                plane_mean: f("vk_plane_mean")?,
+                softmax: f("vk_softmax")?,
+                transpose: f("vk_transpose")?,
+                gconv: f("vk_gconv")?,
+                igemm: [f("vk_igemm_128x128")?, f("vk_igemm_64x128")?, f("vk_igemm_128x64")?, f("vk_igemm_64x64")?, f("vk_igemm_32x256")?,
+                    f("vk_igemm_64x128k16")?, f("vk_igemm_128x64k16")?, f("vk_igemm_64x64k16")?, f("vk_igemm_32x256k16")?],
+                igemm_reduce: f("vk_igemm_reduce")?,
+                igemm1: [f("vk_igemm1_128x128")?, f("vk_igemm1_64x128")?, f("vk_igemm1_128x64")?, f("vk_igemm1_64x64")?, f("vk_igemm1_32x256")?],
+                igemmp: [f("vk_igemmp_128x128")?, f("vk_igemmp_64x128")?, f("vk_igemmp_128x64")?, f("vk_igemmp_64x64")?, f("vk_igemmp_32x256")?],
+                igemmo: [
+                    f("vk_igemmo_128x128")?, f("vk_igemmo_64x128")?, f("vk_igemmo_128x64")?, f("vk_igemmo_64x64")?, f("vk_igemmo_32x256")?,
+                    f("vk_igemmo_64x128k16")?, f("vk_igemmo_128x64k16")?, f("vk_igemmo_64x64k16")?, f("vk_igemmo_32x256k16")?,
+                ],
+                igemmpo: [f("vk_igemmpo_128x128")?, f("vk_igemmpo_64x128")?, f("vk_igemmpo_128x64")?, f("vk_igemmpo_64x64")?, f("vk_igemmpo_32x256")?],
+                igemm1o: [f("vk_igemm1o_128x128")?, f("vk_igemm1o_64x128")?, f("vk_igemm1o_128x64")?, f("vk_igemm1o_64x64")?, f("vk_igemm1o_32x256")?],
+                dwconv: f("vk_dwconv")?,
+                gconv3: [f("vk_gconv3_4")?, f("vk_gconv3_8")?, f("vk_gconv3_16")?],
+                bgemm: [f("vk_bgemm_128x128")?, f("vk_bgemm_64x128")?, f("vk_bgemm_128x64")?, f("vk_bgemm_64x64")?, f("vk_bgemm_32x256")?],
+                bgemm1: [f("vk_bgemm1_128x128")?, f("vk_bgemm1_64x128")?, f("vk_bgemm1_128x64")?, f("vk_bgemm1_64x64")?, f("vk_bgemm1_32x256")?],
+                wgemm: [f("vk_wgemm_128x128")?, f("vk_wgemm_64x128")?, f("vk_wgemm_128x64")?, f("vk_wgemm_64x64")?, f("vk_wgemm_32x256")?],
+                wgemm1: [f("vk_wgemm1_128x128")?, f("vk_wgemm1_64x128")?, f("vk_wgemm1_128x64")?, f("vk_wgemm1_64x64")?, f("vk_wgemm1_32x256")?],
+                wgemmp: [f("vk_wgemmp_128x128")?, f("vk_wgemmp_64x128")?, f("vk_wgemmp_128x64")?, f("vk_wgemmp_64x64")?, f("vk_wgemmp_32x256")?],
+                wino_in: f("vk_wino_in")?,
+                wino_out: f("vk_wino_out")?,
+                dwconv_k: [[f("vk_dwconv3s1")?, f("vk_dwconv3s2")?], [f("vk_dwconv5s1")?, f("vk_dwconv5s2")?]],
+                _module: m,
+            })
+        };
+        go().map_err(|e| e.0)
+    })
+    .as_ref()
+    .map_err(|e| crate::runtime::cuda::CudaError(e.clone()))
+}
+
+/// Grid for a grid-stride elementwise kernel over `n` items.
+pub fn launch_n(k: &Kernel, n: usize, args: &[Arg]) -> Result<()> {
+    let blocks = n.div_ceil(256).clamp(1, 65535) as u32;
+    k.launch([blocks, 1, 1], [256, 1, 1], 0, args)
+}
+
+/// One warp per item (`vk_plane_mean`, `vk_softmax`).
+pub fn launch_warps(k: &Kernel, items: usize, args: &[Arg]) -> Result<()> {
+    k.launch([items.div_ceil(8).max(1) as u32, 1, 1], [256, 1, 1], 0, args)
 }
 
 /// Square max-pool (kernel `k`, stride `s`, padding `p`, floor mode) on `[n, c, h, w]`.

@@ -26,6 +26,9 @@ use std::collections::HashMap;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+mod gpu;
+pub use gpu::GpuModel;
+
 #[derive(Clone)]
 enum Src {
     Val(usize),

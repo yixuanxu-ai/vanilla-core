@@ -345,6 +345,7 @@ impl Module {
 }
 
 /// A kernel argument, passed by value.
+#[derive(Clone, Copy, Debug)]
 pub enum Arg {
     Ptr(DevPtr),
     U32(u32),
