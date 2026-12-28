@@ -74,6 +74,59 @@ fn main() {
         }
         return;
     }
+    if std::env::args().any(|a| a == "--bn") {
+        use vanilla_core::kernels::norm::{batch_norm_backward, batch_norm_train};
+        use vanilla_core::tensor::device::Device;
+        for &(n, c, h) in &[(16usize, 64usize, 64usize), (16, 64, 32), (16, 128, 16), (16, 256, 8), (16, 512, 4)] {
+            let mut rng = Rng::new(1);
+            let x = Tensor::randn([n, c, h, h], &mut rng).to(Device::Cuda);
+            let dy = Tensor::randn([n, c, h, h], &mut rng).to(Device::Cuda);
+            let (g, b) = (Tensor::ones([c]).to(Device::Cuda), Tensor::zeros([c]).to(Device::Cuda));
+            let (mut rm, mut rv) = (Tensor::zeros([c]).to(Device::Cuda), Tensor::ones([c]).to(Device::Cuda));
+            let (y, st) = batch_norm_train(&x, Some(&g), Some(&b), 1e-5, 0.1, Some((&mut rm, &mut rv)), true);
+            let time = |f: &mut dyn FnMut()| {
+                f();
+                gpu.synchronize().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    f();
+                }
+                gpu.synchronize().unwrap();
+                t.elapsed().as_secs_f64() * 50.0
+            };
+            let tf = time(&mut || drop(batch_norm_train(&x, Some(&g), Some(&b), 1e-5, 0.1, Some((&mut rm, &mut rv)), true)));
+            let tb = time(&mut || drop(batch_norm_backward(&x, &dy, Some(&g), &st, Some(&y), true)));
+            let mb = (n * c * h * h * 4) as f64 / 1e6;
+            println!("bn {n}x{c}x{h}x{h} ({mb:.1} MB): fwd {tf:.3} ms  bwd {tb:.3} ms");
+        }
+        return;
+    }
+    if std::env::args().any(|a| a == "--pool") {
+        use vanilla_core::kernels::cuda_train::{max_pool, max_pool_backward};
+        use vanilla_core::kernels::pool::PoolParams;
+        use vanilla_core::tensor::device::Device;
+        let mut rng = Rng::new(1);
+        let x = Tensor::randn([16, 64, 64, 64], &mut rng).to(Device::Cuda);
+        let prm = PoolParams::uniform(2, 3, 2, 1);
+        let (y, idx) = max_pool(&x, &prm).unwrap();
+        let dy = Tensor::randn(y.dims().to_vec(), &mut rng).to(Device::Cuda);
+        for name in ["fw", "bw", "relu"] {
+            let f = || match name {
+                "fw" => drop(max_pool(&x, &prm)),
+                "bw" => drop(max_pool_backward(x.dims(), &idx, &dy, &prm)),
+                _ => drop(vanilla_core::kernels::activation::activation(&x, vanilla_core::kernels::activation::Activation::Relu)),
+            };
+            f();
+            gpu.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                f();
+            }
+            gpu.synchronize().unwrap();
+            println!("max pool {name}: {:.3} ms", t.elapsed().as_secs_f64() * 50.0);
+        }
+        return;
+    }
     if std::env::args().any(|a| a == "--train") {
         // training convs (forward, dx, dw on GPU tensors) against float64, and their time; as bench cudnn_train_acc.py
         use vanilla_core::kernels::conv::{conv_backward, conv_forward, ConvParams};

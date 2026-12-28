@@ -118,7 +118,9 @@ fn wino(f: usize, x: &Tensor, w: &Tensor, flip: bool, m: usize, bias: Option<&Te
     let (th, tw) = (oh.div_ceil(f), ow.div_ceil(f));
     let t = n * th * tw;
     let uu = Tensor::empty_cuda([nx, c, m]);
-    run(k[0], m * c, &[p(w), p(&uu), u(m), u(c), u(m * c), Arg::U32(flip as u32)]);
+    let ft = if f == 4 { "vk_wino4_filter_t" } else { "vk_wino2_filter_t" };
+    ck(ck(kern(ft)).launch([m.div_ceil(32) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(w), p(&uu), u(m), u(c), Arg::U32(flip as u32)]));
+    let _ = k[0];
     let v = Tensor::empty_cuda([nx, c, t]);
     run(k[1], c * t, &[p(x), p(&v), u(c), u(h), u(wd), u(th), u(tw), u(t), u(pd[0]), u(pd[1]), u(c * t)]);
     let mb = Tensor::empty_cuda([nx, m, t]);
@@ -245,7 +247,9 @@ fn wino_dw(f: usize, x: &Tensor, dy: &Tensor, m: usize, pd: [usize; 2]) -> Tenso
         run("vk_sum_splits_b", nx * m * c, &[p(&out), p(&du), u(m * c), u(splits), u(nx * m * c)]);
     }
     let dw = Tensor::empty_cuda([m, c, 3, 3]);
-    run(kn[4], m * c, &[p(&du), p(&dw), u(m), u(c), u(m * c)]);
+    let dt = if f == 4 { "vk_wino4_dfilter_t" } else { "vk_wino2_dfilter_t" };
+    ck(ck(kern(dt)).launch([m.div_ceil(32) as u32, c.div_ceil(32) as u32, 1], [256, 1, 1], 0, &[p(&du), p(&dw), u(m), u(c)]));
+    let _ = kn[4];
     dw
 }
 
@@ -382,7 +386,7 @@ pub fn batch_norm_train(x: &Tensor, gamma: Option<&Tensor>, beta: Option<&Tensor
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let (g, b) = (gamma.map(dev), beta.map(dev));
-    let (scale, shift, mean, inv) = (Tensor::empty_cuda([c]), Tensor::empty_cuda([c]), Tensor::empty_cuda([c]), Tensor::empty_cuda([c]));
+    let (mean, inv) = (Tensor::empty_cuda([c]), Tensor::empty_cuda([c]));
     let (rm, rv) = match running {
         Some((rm, rv)) => {
             if !rm.is_cuda() {
@@ -395,15 +399,24 @@ pub fn batch_norm_train(x: &Tensor, gamma: Option<&Tensor>, beta: Option<&Tensor
         }
         None => (Arg::Ptr(0), Arg::Ptr(0)),
     };
-    ck(ck(kern("vk_bn_stats")).launch(
-        [c as u32, 1, 1],
+    let (ppc, chunks) = bn_chunks(n, plane);
+    let ws = Tensor::empty_cuda([4 * c * chunks]); // (f64, f64) per chunk
+    let grid = [c as u32, chunks as u32, 1];
+    ck(ck(kern("vk_bn_part")).launch(grid, [256, 1, 1], 0, &[p(&x), p(&ws), u(n), u(c), u(plane), u(ppc)]));
+    let y = Tensor::empty_cuda(x.shape());
+    ck(ck(kern("vk_bn_apply")).launch(
+        grid,
         [256, 1, 1],
         0,
-        &[p(&x), u(n), u(c), u(plane), opt(g.as_ref()), opt(b.as_ref()), Arg::F32(eps), Arg::F32(momentum), rm, rv, p(&scale), p(&shift), p(&mean), p(&inv)],
+        &[p(&x), p(&y), p(&ws), u(n), u(c), u(plane), u(ppc), opt(g.as_ref()), opt(b.as_ref()), Arg::F32(eps), Arg::F32(momentum), rm, rv, p(&mean), p(&inv), Arg::U32(relu as u32)],
     ));
-    let y = Tensor::empty_cuda(x.shape());
-    run("vk_affine", x.numel(), &[p(&x), p(&y), p(&scale), p(&shift), u(x.numel()), u(c), u(plane), Arg::U32(relu as u32)]);
     Some((y, NormStats { mean, invstd: inv }))
+}
+
+/// Batch-norm chunks: whole planes, about 4096 values each (all of a channel when it is small): (planes per chunk, chunks).
+fn bn_chunks(n: usize, plane: usize) -> (usize, usize) {
+    let ppc = (4096 / plane.max(1)).clamp(1, n.max(1));
+    (ppc, n.div_ceil(ppc))
 }
 
 /// `relu?(x * scale[c] + shift[c])` (eval-mode batch norm).
@@ -430,16 +443,17 @@ pub fn batch_norm_backward(x: &Tensor, dy: &Tensor, gamma: Option<&Tensor>, stat
     let (n, c) = (x.dim(0), x.dim(1));
     let plane = x.numel() / (n * c).max(1);
     let (dg, db) = (Tensor::empty_cuda([c]), Tensor::empty_cuda([c]));
-    ck(ck(kern("vk_bn_bwd_sums")).launch([c as u32, 1, 1], [256, 1, 1], 0, &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&inv), u(n), u(c), u(plane), p(&dg), p(&db)]));
-    let dx = need_dx.then(|| {
-        let dx = Tensor::empty_cuda(x.shape());
-        run(
-            "vk_bn_dx",
-            x.numel(),
-            &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&inv), opt(g.as_ref()), p(&dg), p(&db), Arg::F32((n * plane) as f32), u(x.numel()), u(c), u(plane), p(&dx)],
-        );
-        dx
-    });
+    let (ppc, chunks) = bn_chunks(n, plane);
+    let ws = Tensor::empty_cuda([4 * c * chunks]); // (f64, f64) per chunk
+    let grid = [c as u32, chunks as u32, 1];
+    ck(ck(kern("vk_bn_bpart")).launch(grid, [256, 1, 1], 0, &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&ws), u(n), u(c), u(plane), u(ppc)]));
+    let dx = need_dx.then(|| Tensor::empty_cuda(x.shape()));
+    ck(ck(kern("vk_bn_bapply")).launch(
+        grid,
+        [256, 1, 1],
+        0,
+        &[p(&x), p(&dy), opt(ro.as_ref()), p(&mean), p(&inv), opt(g.as_ref()), p(&ws), u(n), u(c), u(plane), u(ppc), p(&dg), p(&db), opt(dx.as_ref())],
+    ));
     Some((dx, dg, db))
 }
 
@@ -505,13 +519,16 @@ pub fn max_pool_backward(x_dims: &[usize], idx: &Tensor, dy: &Tensor, prm: &Pool
     let dy = dev(dy);
     let dx = Tensor::empty_cuda(x_dims.to_vec());
     let (h, w, oh, ow) = (x_dims[2], x_dims[3], dy.dim(2), dy.dim(3));
-    let rows = x_dims[0] * x_dims[1] * h;
-    ck(ck(kern("vk_maxpool_bw")).launch(
-        [rows as u32, w.div_ceil(128) as u32, 1],
-        [128.min(w.next_power_of_two()).max(32) as u32, 1, 1],
-        0,
+    let name = match (prm.kernel[1], prm.kernel[2], prm.stride[1], prm.stride[2]) {
+        (3, 3, 2, 2) => "vk_maxpool_bw_k3s2",
+        (2, 2, 2, 2) => "vk_maxpool_bw_k2s2",
+        _ => "vk_maxpool_bw",
+    };
+    run(
+        name,
+        dx.numel(),
         &[p(&dy), p(idx), p(&dx), u(dx.numel()), u(h), u(w), u(oh), u(ow), u(prm.kernel[1]), u(prm.kernel[2]), u(prm.stride[1]), u(prm.stride[2]), u(prm.padding[1]), u(prm.padding[2])],
-    ));
+    );
     dx
 }
 

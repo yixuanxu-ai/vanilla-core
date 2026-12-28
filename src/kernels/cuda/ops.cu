@@ -1272,27 +1272,41 @@ extern "C" __global__ void vk_maxpool_fw(const float* __restrict__ x, float* y, 
 }
 
 // dx[pl][j] = sum of dy over the outputs whose argmax is j (outputs in order, as the CPU's scatter adds them).
-// One thread per input column of one row: blockIdx.x = plane * H + row (grid.x has room for any batch).
-extern "C" __global__ void vk_maxpool_bw(const float* __restrict__ dy, const unsigned* __restrict__ idx, float* dx, unsigned total, unsigned H, unsigned W,
-                                         unsigned OH, unsigned OW, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw) {
-    const unsigned row = blockIdx.x, iy = row % H, pl = row / H;
-    // outputs whose window holds (iy, ix): oy*sh - ph <= iy < oy*sh - ph + kh (the argmax test does the rest)
-    const int ly = (int)iy + (int)ph + 1 - (int)kh;
-    const int oy0 = ly <= 0 ? 0 : (ly + (int)sh - 1) / (int)sh, oy1 = min((int)OH - 1, ((int)iy + (int)ph) / (int)sh);
-    const size_t base = (size_t)pl * OH * OW;
-    for (unsigned ix = blockIdx.y * blockDim.x + threadIdx.x; ix < W; ix += gridDim.y * blockDim.x) {
-        const unsigned j = iy * W + ix;
-        const int lx = (int)ix + (int)pw + 1 - (int)kw;
-        const int ox0 = lx <= 0 ? 0 : (lx + (int)sw - 1) / (int)sw, ox1 = min((int)OW - 1, ((int)ix + (int)pw) / (int)sw);
+// One thread per input element; the windows that hold it are found by stepping over the kernel taps (KH, KW, SH, SW
+// given at compile time for the common pools, 0 for "read from the arguments").
+template <int KH, int KW, int SH, int SW>
+__device__ __forceinline__ void maxpool_bw_t(const float* __restrict__ dy, const unsigned* __restrict__ idx, float* dx, unsigned total, unsigned H,
+                                             unsigned W, unsigned OH, unsigned OW, unsigned kh_, unsigned kw_, unsigned sh_, unsigned sw_, unsigned ph,
+                                             unsigned pw) {
+    const int kh = KH ? KH : (int)kh_, kw = KW ? KW : (int)kw_, sh = SH ? SH : (int)sh_, sw = SW ? SW : (int)sw_;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+        const unsigned ix = i % W, r = i / W, iy = r % H, pl = r / H, j = iy * W + ix;
+        const size_t base = (size_t)pl * OH * OW;
         float s = 0.0f;
-        for (int oy = oy0; oy <= oy1; oy++)
-            for (int ox = ox0; ox <= ox1; ox++) {
-                const size_t o = base + oy * OW + ox;
+        // outputs oy with oy*sh - ph + ky = iy for a tap ky, in increasing oy (decreasing ky)
+#pragma unroll
+        for (int ky = kh - 1; ky >= 0; ky--) {
+            const int ty = (int)iy + (int)ph - ky;
+            if (ty < 0 || ty % sh != 0 || ty / sh >= (int)OH) continue;
+            const int oy = ty / sh;
+#pragma unroll
+            for (int kx = kw - 1; kx >= 0; kx--) {
+                const int tx = (int)ix + (int)pw - kx;
+                if (tx < 0 || tx % sw != 0 || tx / sw >= (int)OW) continue;
+                const size_t o = base + oy * OW + tx / sw;
                 if (__ldg(idx + o) == j) s += __ldg(dy + o);
             }
-        dx[(size_t)row * W + ix] = s;
+        }
+        dx[i] = s;
     }
 }
+
+#define MPB_PARAMS const float* __restrict__ dy, const unsigned* __restrict__ idx, float* dx, unsigned total, unsigned H, unsigned W, unsigned OH, \
+    unsigned OW, unsigned kh, unsigned kw, unsigned sh, unsigned sw, unsigned ph, unsigned pw
+#define MPB_ARGS dy, idx, dx, total, H, W, OH, OW, kh, kw, sh, sw, ph, pw
+extern "C" __global__ void vk_maxpool_bw(MPB_PARAMS) { maxpool_bw_t<0, 0, 0, 0>(MPB_ARGS); }
+extern "C" __global__ void vk_maxpool_bw_k3s2(MPB_PARAMS) { maxpool_bw_t<3, 3, 2, 2>(MPB_ARGS); }
+extern "C" __global__ void vk_maxpool_bw_k2s2(MPB_PARAMS) { maxpool_bw_t<2, 2, 2, 2>(MPB_ARGS); }
 
 // dx[i] = dy[i / plane] * inv
 extern "C" __global__ void vk_gap_bw(const float* __restrict__ dy, float* dx, unsigned total, unsigned plane, float inv) {
@@ -1963,3 +1977,243 @@ extern "C" __global__ void vk_wino2_dfilter(const float* __restrict__ dU, float*
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Batch norm in chunks: grid (C, chunks), a chunk being `ppc` whole planes (or all of a small channel). Partial sums per
+// chunk (two-level: f32 over 64 terms, then f64), then every block adds its channel's partials in chunk order (the same
+// values in every block, deterministic) and normalises its chunk. Forward statistics in one pass, shifted by the
+// channel's first value (as the CPU computes them): two reads of x and one write; backward three reads and one write.
+// ---------------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ double2 block_sum_d2(double a, double b, double2* sh) {
+    for (int o = 16; o > 0; o /= 2) {
+        a += __shfl_down_sync(0xffffffffu, a, o);
+        b += __shfl_down_sync(0xffffffffu, b, o);
+    }
+    const unsigned lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+    __syncthreads();
+    if (lane == 0) sh[wid] = make_double2(a, b);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double2 t = make_double2(0.0, 0.0);
+        for (unsigned w = 0; w < blockDim.x / 32; w++) {
+            t.x += sh[w].x;
+            t.y += sh[w].y;
+        }
+        sh[32] = t;
+    }
+    __syncthreads();
+    return sh[32];
+}
+
+// visit the elements of chunk z of channel c: f(offset)
+template <class F>
+__device__ __forceinline__ void chunk_each(unsigned N, unsigned C, unsigned plane, unsigned ppc, unsigned c, unsigned z, F f) {
+    const unsigned n0 = z * ppc, n1 = min(N, n0 + ppc);
+    if (plane >= 128) {
+        for (unsigned n = n0; n < n1; n++) {
+            const size_t base = ((size_t)n * C + c) * plane;
+            for (unsigned j = threadIdx.x; j < plane; j += blockDim.x) f(base + j);
+        }
+    } else {
+        const unsigned cnt = (n1 - n0) * plane;
+        for (unsigned e = threadIdx.x; e < cnt; e += blockDim.x) {
+            const unsigned n = n0 + e / plane;
+            f(((size_t)n * C + c) * plane + (e - (n - n0) * plane));
+        }
+    }
+}
+
+// partials: ws[c][z] = (sum (x - k), sum (x - k)^2), k = x of the channel's first element
+extern "C" __global__ void vk_bn_part(const float* __restrict__ x, double2* ws, unsigned N, unsigned C, unsigned plane, unsigned ppc) {
+    __shared__ double2 sh[33];
+    const unsigned c = blockIdx.x, z = blockIdx.y;
+    const float k = x[(size_t)c * plane];
+    Sum2 a, b;
+    chunk_each(N, C, plane, ppc, c, z, [&](size_t o) {
+        const float d = x[o] - k;
+        a.add(d);
+        b.add(d * d);
+    });
+    const double2 t = block_sum_d2(a.get(), b.get(), sh);
+    if (threadIdx.x == 0) ws[(size_t)c * gridDim.y + z] = t;
+}
+
+extern "C" __global__ void vk_bn_apply(const float* __restrict__ x, float* y, const double2* __restrict__ ws, unsigned N, unsigned C, unsigned plane,
+                                       unsigned ppc, const float* gamma, const float* beta, float eps, float momentum, float* rmean, float* rvar,
+                                       float* mean_out, float* invstd_out, int relu) {
+    __shared__ float ss[2];
+    const unsigned c = blockIdx.x, z = blockIdx.y;
+    if (threadIdx.x == 0) {
+        double s = 0.0, q = 0.0;
+        for (unsigned i = 0; i < gridDim.y; i++) {
+            s += ws[(size_t)c * gridDim.y + i].x;
+            q += ws[(size_t)c * gridDim.y + i].y;
+        }
+        const double m = (double)N * plane, k = (double)x[(size_t)c * plane];
+        const double mu_s = s / m, mean = k + mu_s, var = fmax(q / m - mu_s * mu_s, 0.0);
+        const double inv = 1.0 / sqrt(var + (double)eps);
+        const float sc = (float)(inv * (gamma ? (double)gamma[c] : 1.0));
+        ss[0] = sc;
+        ss[1] = (float)((beta ? (double)beta[c] : 0.0) - mean * (double)sc);
+        if (z == 0) {
+            mean_out[c] = (float)mean;
+            invstd_out[c] = (float)inv;
+            if (rmean) {
+                const double unbias = m > 1.0 ? m / (m - 1.0) : 1.0, mo = (double)momentum;
+                rmean[c] = (float)((1.0 - mo) * (double)rmean[c] + mo * mean);
+                rvar[c] = (float)((1.0 - mo) * (double)rvar[c] + mo * var * unbias);
+            }
+        }
+    }
+    __syncthreads();
+    const float sc = ss[0], sf = ss[1];
+    chunk_each(N, C, plane, ppc, c, z, [&](size_t o) {
+        const float v = fmaf(x[o], sc, sf);  // as vk_affine
+        y[o] = relu ? fmaxf(v, 0.0f) : v;
+    });
+}
+
+// backward partials: (sum dy', sum dy' (x - mean))
+extern "C" __global__ void vk_bn_bpart(const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ relu_out,
+                                       const float* __restrict__ mean, double2* ws, unsigned N, unsigned C, unsigned plane, unsigned ppc) {
+    __shared__ double2 sh[33];
+    const unsigned c = blockIdx.x, z = blockIdx.y;
+    const float mu = mean[c];
+    Sum2 a, b;
+    chunk_each(N, C, plane, ppc, c, z, [&](size_t o) {
+        float g = dy[o];
+        if (relu_out && !(relu_out[o] > 0.0f)) g = 0.0f;
+        a.add(g);
+        b.add(g * (x[o] - mu));
+    });
+    const double2 t = block_sum_d2(a.get(), b.get(), sh);
+    if (threadIdx.x == 0) ws[(size_t)c * gridDim.y + z] = t;
+}
+
+extern "C" __global__ void vk_bn_bapply(const float* __restrict__ x, const float* __restrict__ dy, const float* __restrict__ relu_out,
+                                        const float* __restrict__ mean, const float* __restrict__ invstd, const float* __restrict__ gamma,
+                                        const double2* __restrict__ ws, unsigned N, unsigned C, unsigned plane, unsigned ppc, float* dgamma, float* dbeta,
+                                        float* dx) {
+    __shared__ float sv[2];
+    const unsigned c = blockIdx.x, z = blockIdx.y;
+    if (threadIdx.x == 0) {
+        double s1 = 0.0, s2 = 0.0;
+        for (unsigned i = 0; i < gridDim.y; i++) {
+            s1 += ws[(size_t)c * gridDim.y + i].x;
+            s2 += ws[(size_t)c * gridDim.y + i].y;
+        }
+        sv[0] = (float)s1;
+        sv[1] = (float)(s2 * (double)invstd[c]);
+        if (z == 0) {
+            dbeta[c] = sv[0];
+            dgamma[c] = sv[1];
+        }
+    }
+    __syncthreads();
+    if (!dx) return;
+    const float mu = mean[c], inv = invstd[c], kk = __fmul_rn(gamma ? gamma[c] : 1.0f, inv), m = (float)(N * plane);
+    const float mdy = __fdiv_rn(sv[0], m), mdyx = __fdiv_rn(sv[1], m);
+    chunk_each(N, C, plane, ppc, c, z, [&](size_t o) {
+        float g = dy[o];
+        if (relu_out && !(relu_out[o] > 0.0f)) g = 0.0f;
+        const float xh = __fmul_rn(__fsub_rn(x[o], mu), inv);
+        dx[o] = __fmul_rn(kk, __fsub_rn(__fsub_rn(g, mdy), __fmul_rn(xh, mdyx)));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Winograd filter transforms through shared memory: a block of 256 takes 32 (m) x 32 (c) filters; their 9 taps are read
+// as contiguous rows, then each thread transforms 4 filters and the (f+2)^2 outputs of 32 consecutive m are written
+// together. The same arithmetic as vk_wino{2,4}_filter / _dfilter.
+// ---------------------------------------------------------------------------------------------------------------------
+template <int F>
+__device__ __forceinline__ void filt_t(const float* __restrict__ w, float* U, unsigned M, unsigned C, int flip) {
+    constexpr int NX = F + 2;
+    __shared__ float g[32][32 * 9 + 1];
+    const unsigned m0 = blockIdx.x * 32, c0 = blockIdx.y * 32, tid = threadIdx.x;
+    // flip: rows are c of w [C][M][9] (filter (m, c) = w[c][m] rotated); else rows are m of w [M][C][9]
+    for (unsigned e = tid; e < 32 * 32 * 9; e += 256) {
+        const unsigned row = e / (32 * 9), col = e - row * (32 * 9);
+        if (flip) {
+            const unsigned c = c0 + row, m = m0 + col / 9;
+            if (c < C && m < M) g[col / 9][row * 9 + 8 - col % 9] = w[((size_t)c * M + m0) * 9 + col];
+        } else {
+            const unsigned m = m0 + row, c = c0 + col / 9;
+            if (m < M && c < C) g[row][col] = w[((size_t)m * C + c0) * 9 + col];
+        }
+    }
+    __syncthreads();
+    const unsigned ml = tid % 32, m = m0 + ml;
+    const size_t s = (size_t)C * M;
+#pragma unroll 1
+    for (unsigned cl = tid / 32; cl < 32; cl += 8) {
+        const unsigned c = c0 + cl;
+        if (m >= M || c >= C) continue;
+        float gg[3][3];
+#pragma unroll
+        for (int u = 0; u < 9; u++) gg[u / 3][u % 3] = g[ml][cl * 9 + u];
+        float t[NX][3];
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const float col[3] = {gg[0][j], gg[1][j], gg[2][j]};
+            float o[NX];
+            if (F == 4) g6(col, o); else g4(col, o);
+#pragma unroll
+            for (int a = 0; a < NX; a++) t[a][j] = o[a];
+        }
+        float* up = U + (size_t)c * M + m;
+#pragma unroll
+        for (int a = 0; a < NX; a++) {
+            float o[NX];
+            if (F == 4) g6(t[a], o); else g4(t[a], o);
+#pragma unroll
+            for (int b = 0; b < NX; b++) up[(a * NX + b) * s] = o[b];
+        }
+    }
+}
+
+template <int F>
+__device__ __forceinline__ void dfilt_t(const float* __restrict__ dU, float* dw, unsigned M, unsigned C) {
+    constexpr int NX = F + 2;
+    __shared__ float g[32][32 * 9 + 1];
+    const unsigned m0 = blockIdx.x * 32, c0 = blockIdx.y * 32, tid = threadIdx.x;
+    const unsigned cl = tid % 32, c = c0 + cl;  // c fastest: dU [NX*NX][M][C] read in rows
+    const size_t s = (size_t)M * C;
+#pragma unroll 1
+    for (unsigned ml = tid / 32; ml < 32; ml += 8) {
+        const unsigned m = m0 + ml;
+        if (m >= M || c >= C) continue;
+        const float* up = dU + (size_t)m * C + c;
+        float u[NX][NX];
+#pragma unroll
+        for (int a = 0; a < NX * NX; a++) u[a / NX][a % NX] = __ldg(up + a * s);
+        float t[3][NX];
+#pragma unroll
+        for (int b = 0; b < NX; b++) {
+            float col[NX], o[3];
+#pragma unroll
+            for (int a = 0; a < NX; a++) col[a] = u[a][b];
+            if (F == 4) gt6(col, o); else gt4(col, o);
+#pragma unroll
+            for (int a = 0; a < 3; a++) t[a][b] = o[a];
+        }
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+            float o[3];
+            if (F == 4) gt6(t[a], o); else gt4(t[a], o);
+#pragma unroll
+            for (int b = 0; b < 3; b++) g[ml][cl * 9 + a * 3 + b] = o[b];
+        }
+    }
+    __syncthreads();
+    // rows of 32 filters x 9 taps, contiguous in dw [M][C][9]
+    for (unsigned e = tid; e < 32 * 32 * 9; e += 256) {
+        const unsigned row = e / (32 * 9), col = e - row * (32 * 9), m = m0 + row, cc = c0 + col / 9;
+        if (m < M && cc < C) dw[((size_t)m * C + c0) * 9 + col] = g[row][col];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) vk_wino4_filter_t(const float* __restrict__ w, float* U, unsigned M, unsigned C, int flip) { filt_t<4>(w, U, M, C, flip); }
+extern "C" __global__ void __launch_bounds__(256) vk_wino2_filter_t(const float* __restrict__ w, float* U, unsigned M, unsigned C, int flip) { filt_t<2>(w, U, M, C, flip); }
+extern "C" __global__ void __launch_bounds__(256) vk_wino4_dfilter_t(const float* __restrict__ dU, float* dw, unsigned M, unsigned C) { dfilt_t<4>(dU, dw, M, C); }
+extern "C" __global__ void __launch_bounds__(256) vk_wino2_dfilter_t(const float* __restrict__ dU, float* dw, unsigned M, unsigned C) { dfilt_t<2>(dU, dw, M, C); }
