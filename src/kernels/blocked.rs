@@ -584,10 +584,10 @@ impl BlockedConv {
         Some(BlockedConv { w, bias: b, cin, cout, k: [kh, kw], s: s2, p: p2, d: d2, depthwise, wino, groups, act })
     }
 
-    /// A dense conv with fewer than 8 inputs and a real window (a 3-channel stem): runs blocked from plain input,
+    /// A dense conv with fewer than 8 inputs (a 3-channel stem, 1x1 included): runs blocked from plain input,
     /// reading only its channels of the one input block.
     pub fn small_cin_stem(&self) -> bool {
-        self.cin < CB && !self.depthwise && self.groups == 1 && self.k != [1, 1]
+        self.cin < CB && !self.depthwise && self.groups == 1
     }
 
     /// Can [`BlockedConv::run_plain`] read this conv's plain input in place? Stems with 1 or 3 input channels: the
@@ -702,7 +702,7 @@ impl BlockedConv {
         // filter set reuses an L2-resident slice of the input (otherwise each set streams the
         // whole input from L3/DRAM again).
         let in_bytes = h * w * g.cinb * CB * 4;
-        if g.k == [1, 1] && g.p == [0, 0] && g.s == [1, 1] && self.groups == 1 && in_bytes > 512 * 1024 {
+        if g.k == [1, 1] && g.p == [0, 0] && g.s == [1, 1] && self.groups == 1 && g.ci == CB && in_bytes > 512 * 1024 {
             let hw = h * w;
             let chunk = ((96 * 1024) / (g.cinb * CB * 4) / 6 * 6).max(24);
             let chunks = hw.div_ceil(chunk);
@@ -791,7 +791,8 @@ impl BlockedConv {
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn conv_set<V: V8>(g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
-    if g.k == [1, 1] && g.p == [0, 0] {
+    // the 1x1 kernels read whole input blocks: stems (fewer channels, maybe plain input) take the row tiler below
+    if g.k == [1, 1] && g.p == [0, 0] && g.ci == CB {
         return match fsz {
             2 => pw_rows::<V, 2>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
             _ => pw_rows::<V, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
@@ -811,6 +812,7 @@ unsafe fn conv_set<V: V8>(g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn pw_pixels<V: V8>(g: &Geo, fsz: usize, x: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, count: usize, act: Act) {
+    assert!(res.is_null() || res != out as *const f32, "pw: residual must not be the output (partial sums are kept there)");
     let a = PwArgs { cinb: g.cinb, xs_icb: g.h * g.w * CB, w0, ws_f, os_f: g.oh * g.ow * CB, bias, res, out, act };
     match fsz {
         2 => pw_span::<V, 2, 8>(&a, x, 0, count, CB as isize),
@@ -1121,6 +1123,7 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
 #[allow(clippy::too_many_arguments)]
 unsafe fn pw_rows<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
     let (xs_icb, os_f) = (g.h * g.w * CB, g.oh * g.ow * CB);
+    assert!(res.is_null() || res != out as *const f32, "pw: residual must not be the output (partial sums are kept there)");
     let pw = PwArgs { cinb: g.cinb, xs_icb, w0, ws_f, os_f, bias, res, out, act };
     if g.s == [1, 1] {
         // output pixel i reads input pixel i
@@ -1172,17 +1175,14 @@ unsafe fn pw_span<V: V8, const F: usize, const XS: isize>(a: &PwArgs, x0: *const
 #[inline(always)]
 unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const S: usize>(a: &PwArgs, x: *const f32, xs_px: isize, o: usize) {
     let xs_px = if XS != 0 { XS } else { xs_px };
-    // Two-level sum: a fresh chain per 8 input blocks (64 channels), folded into `tot` (bias first). One chain over
-    // every input channel (up to 2048 in Winograd's GEMMs) cost ResNet-18 ~1.4x its error vs float64.
+    // Two-level sum: a fresh chain per 8 input blocks (64 channels), added to a running total (bias first). One chain
+    // over every input channel (up to 2048 in Winograd's GEMMs) cost ResNet-18 ~1.4x its error vs float64. The total
+    // lives in this tile's own output, not in registers: P*F more vectors than there are registers would be spilled
+    // to the stack, and on the main thread (stack at a random offset in its page) the spills alias the streamed
+    // buffers mod 4 KB: Winograd's GEMMs ran 1.4x slower in some processes (Ivy Bridge).
     const FOLD: usize = 8;
     let mut acc = [[[V::zero(); F]; P]; S];
-    let mut tot = [[V::zero(); F]; P];
-    for (f, v) in tot[0].iter_mut().enumerate() {
-        *v = V::ld(a.bias.add(f * CB));
-    }
-    for p in 1..P {
-        tot[p] = tot[0];
-    }
+    let mut folded = false;
     for icb in 0..a.cinb {
         if icb > 0 && icb % FOLD == 0 {
             for p in 0..P {
@@ -1191,9 +1191,11 @@ unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const 
                     for sidx in 1..S {
                         v = V::add(v, acc[sidx][p][f]);
                     }
-                    tot[p][f] = V::add(tot[p][f], v);
+                    let po = a.out.add(o + f * a.os_f + p * CB);
+                    V::add(if folded { V::ld(po) } else { V::ld(a.bias.add(f * CB)) }, v).st(po);
                 }
             }
+            folded = true;
             acc = [[[V::zero(); F]; P]; S];
         }
         let xp = x.add(icb * a.xs_icb);
@@ -1232,8 +1234,8 @@ unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const 
             for sidx in 1..S {
                 v = V::add(v, acc[sidx][p][f]);
             }
-            let mut v = V::add(tot[p][f], v);
             let off = o + f * a.os_f + p * CB;
+            let mut v = V::add(if folded { V::ld(a.out.add(off)) } else { V::ld(a.bias.add(f * CB)) }, v);
             if !a.res.is_null() {
                 v = V::add(v, V::ld(a.res.add(off)));
             }
@@ -1536,7 +1538,7 @@ mod tests {
         // (a 4-channel stem must not read plain input: see reads_plain)
         let four = BlockedConv::new(&Tensor::randn([8, 4, 3, 3], &mut r), &Tensor::randn([8], &mut r), &ConvParams::uniform(2, 1, 1, 1, 1), Act::None).unwrap();
         assert!(four.small_cin_stem() && !four.reads_plain());
-        for &(cin, cout, k, s, p, h, w, n) in &[(3, 64, 3, 2, 0, 33, 29, 1), (3, 32, 3, 2, 1, 40, 41, 2), (3, 64, 7, 2, 3, 37, 35, 1), (3, 64, 11, 4, 2, 50, 47, 1), (1, 16, 3, 1, 1, 19, 23, 2), (3, 24, 5, 1, 2, 17, 15, 1)] {
+        for &(cin, cout, k, s, p, h, w, n) in &[(3, 64, 3, 2, 0, 33, 29, 1), (3, 32, 3, 2, 1, 40, 41, 2), (3, 64, 7, 2, 3, 37, 35, 1), (3, 64, 11, 4, 2, 50, 47, 1), (1, 16, 3, 1, 1, 19, 23, 2), (3, 24, 5, 1, 2, 17, 15, 1), (3, 96, 1, 1, 0, 37, 31, 2), (3, 64, 1, 2, 0, 33, 29, 1)] {
             let x = Tensor::randn([n, cin, h, w], &mut r);
             let wt = Tensor::randn([cout, cin, k, k], &mut r);
             let b = Tensor::randn([cout], &mut r);
@@ -1549,6 +1551,12 @@ mod tests {
                     let want = bc.run_isa(isa, &to_blocked(&x), rs);
                     let got = bc.run_plain_isa(isa, &x, rs);
                     let what = format!("{isa:?} {cin}->{cout} k{k} s{s} p{p} {h}x{w} n{n} res={}", rs.is_some());
+                    // and both against the plain (non-blocked) conv
+                    let rp = rs.map(from_blocked);
+                    let plain = crate::kernels::conv::conv_forward_fused(&x, &wt, Some(&b), rp.as_ref(), &ConvParams::uniform(2, s, p, 1, 1), Act::Relu, None);
+                    let scale = plain.data().iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let diff = from_blocked(&got).data().iter().zip(plain.data()).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(diff <= 1e-5 * scale, "{what}: differs from the plain conv by {diff} (scale {scale})");
                     if isa == Isa::Avx2Fma && s == 1 {
                         // the blocked route takes the flat tiles there (other tile splits, other roundings)
                         let scale = want.t.data().iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -2039,9 +2047,10 @@ impl BlockedConv {
         let (th, tw) = (oh.div_ceil(2), ow.div_ceil(2));
         let tiles = n * th * tw;
         let g = WinoGeo { cinb, coutb, h, w, oh, ow, th, tw, p, tiles };
-        let mut v = vec![0.0f32; 16 * cinb * tiles * CB];
+        // a tensor: 64-byte aligned (a Vec is only 4-byte aligned, and 32-byte loads that split cache lines are slow)
+        let mut v = Tensor::zeros([16 * cinb * tiles * CB]);
         let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
-        let vp = SyncPtr(v.as_mut_ptr());
+        let vp = SyncPtr(v.data_mut().as_mut_ptr());
         let tin = 64;
         let ichunks = tiles.div_ceil(tin);
         parallel_for(cinb * ichunks, |i| {
@@ -2079,10 +2088,16 @@ impl BlockedConv {
             WINO_SCRATCH.with(|sc| {
                 let mut sc = sc.borrow_mut();
                 let need = 16 * 2 * tc * CB;
-                if sc.len() < need {
-                    sc.resize(need, 0.0);
+                // The local M starts on a page boundary with at least 4 KB unused on each side: the Vec shares the
+                // heap with whatever the process put next to it, and a neighbour another core writes (false sharing)
+                // cost phase B 40% from Python on Ivy Bridge (2.84 ms vs 2.04 for conv 64->64 56x56, 2 threads).
+                const PAD: usize = 1024; // floats
+                if sc.len() < need + 2 * PAD {
+                    sc.resize(need + 2 * PAD, 0.0);
                 }
-                let mb = sc.as_mut_ptr();
+                let base = sc.as_mut_ptr();
+                // SAFETY: align_offset to 4096 bytes of an f32 pointer is under 1024 elements, inside the padding
+                let mb = unsafe { base.add(base.align_offset(4096).min(PAD)) };
                 let ms = nb * tc * CB; // between positions in the local M
                 // SAFETY: V, U and the local M; each task writes its own blocks and tiles of the output
                 unsafe {
