@@ -1,4 +1,4 @@
-//! One blocked conv layer, timed: `convbench CIN COUT H W K STRIDE PAD [--threads N] [--groups G]`.
+//! One blocked conv layer, timed: `convbench CIN COUT H W K STRIDE PAD [--threads N] [--groups G] [--plain]`.
 //! Prints the median ms and GFLOP/s of `BlockedConv::run` (input already in the blocked layout), for kernel tuning.
 use std::time::Instant;
 use vanilla_core::kernels::blocked::{to_blocked, BlockedConv};
@@ -16,7 +16,10 @@ fn main() {
     }
     let groups = a.iter().position(|x| x == "--groups").map_or(1, |i| a[i + 1].parse::<usize>().unwrap());
     let mut r = Rng::new(1);
-    let x = to_blocked(&Tensor::randn([1, cin, h, w], &mut r));
+    let xp = Tensor::randn([1, cin, h, w], &mut r);
+    let x = to_blocked(&xp);
+    // --plain: time the conversion from NCHW too, as a model's first conv does
+    let plain = a.iter().any(|v| v == "--plain");
     let wt = Tensor::randn([cout, cin / groups, k, k], &mut r);
     let b = Tensor::randn([cout], &mut r);
     let bc = BlockedConv::new(&wt, &b, &ConvParams::uniform(2, s, p, 1, groups), Act::Relu).unwrap();
@@ -29,7 +32,11 @@ fn main() {
     let t0 = Instant::now();
     while ts.len() < 10 || t0.elapsed().as_secs_f64() < 1.0 {
         let t = Instant::now();
-        std::hint::black_box(bc.run(&x, None));
+        if plain {
+            std::hint::black_box(bc.run(&to_blocked(&xp), None));
+        } else {
+            std::hint::black_box(bc.run(&x, None));
+        }
         ts.push(t.elapsed().as_secs_f64() * 1e3);
     }
     ts.sort_by(f64::total_cmp);

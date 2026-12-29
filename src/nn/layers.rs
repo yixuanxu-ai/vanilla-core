@@ -71,6 +71,16 @@ impl FusedConv {
 
     /// Like [`FusedConv::run_feat`], borrowing its operands (they may have other users).
     pub fn run_feat_ref(&self, x: &Feat, residual: Option<&Feat>) -> Feat {
+        if let (Some(bc), Feat::Plain(t)) = (&self.blocked, x) {
+            if bc.reads_plain() && t.ndim() == 4 {
+                // a stem reads its plain input in place
+                let rb = residual.map(|r| match r {
+                    Feat::Blocked(b) => std::borrow::Cow::Borrowed(b),
+                    Feat::Plain(t) => std::borrow::Cow::Owned(blocked::to_blocked(t)),
+                });
+                return Feat::Blocked(bc.run_plain(t, rb.as_deref()));
+            }
+        }
         if let Some(bc) = &self.blocked {
             if x.is_blocked() || bc.cin >= blocked::CB || bc.small_cin_stem() {
                 let xb = match x {
@@ -93,6 +103,16 @@ impl FusedConv {
     /// layout when there are enough input channels to fill a block (a 3-channel stem runs on
     /// the plain path and hands a plain result to the next layer, which converts it once).
     pub fn run_feat(&self, x: Feat, residual: Option<Feat>) -> Feat {
+        if let (Some(bc), Feat::Plain(t)) = (&self.blocked, &x) {
+            if bc.reads_plain() && t.ndim() == 4 {
+                // a stem reads its plain input in place
+                let r = residual.map(|r| match r.into_blocked() {
+                    Feat::Blocked(b) => b,
+                    Feat::Plain(_) => unreachable!("blocked conv residual is 4-d"),
+                });
+                return Feat::Blocked(bc.run_plain(t, r.as_ref()));
+            }
+        }
         if let Some(bc) = &self.blocked {
             if x.is_blocked() || bc.cin >= blocked::CB || bc.small_cin_stem() {
                 let as_blocked = |f: Feat| match f.into_blocked() {

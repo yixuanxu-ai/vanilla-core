@@ -310,14 +310,18 @@ pub fn to_blocked(x: &Tensor) -> Blocked {
     let mut out = Tensor::empty([n, cb, h, w, CB]);
     let xp = crate::runtime::parallel::SyncConstPtr(x.as_ptr());
     let op = SyncPtr(out.data_mut().as_mut_ptr());
-    parallel_for(n * cb, |t| {
-        let (img, b) = (t / cb, t % cb);
+    // planes split into pixel chunks too: a 3-channel input is a single plane (one task, one thread, otherwise)
+    let chunk = conv_chunk(hw);
+    let chunks = hw.div_ceil(chunk);
+    parallel_for(n * cb * chunks, |t| {
+        let (plane, ch) = (t / chunks, t % chunks);
+        let (img, b) = (plane / cb, plane % cb);
         let lanes = CB.min(c - b * CB);
-        // SAFETY: task t writes only its own [img, b] plane; reads are in bounds.
+        // SAFETY: task t writes only pixels of its chunk of its own [img, b] plane; reads are in bounds.
         unsafe {
             let src = xp.get().add((img * c + b * CB) * hw);
-            let dst = op.get().add(t * hw * CB);
-            for i in 0..hw {
+            let dst = op.get().add(plane * hw * CB);
+            for i in ch * chunk..((ch + 1) * chunk).min(hw) {
                 let o = dst.add(i * CB);
                 for l in 0..lanes {
                     *o.add(l) = *src.add(l * hw + i);
@@ -331,6 +335,11 @@ pub fn to_blocked(x: &Tensor) -> Blocked {
     Blocked { t: out, c }
 }
 
+/// Pixels per task of a layout conversion: whole planes when there are enough of them, else chunks of at least 2048.
+fn conv_chunk(hw: usize) -> usize {
+    hw.div_ceil(num_threads().max(1) * 2).max(2048).min(hw.max(1))
+}
+
 /// Blocked -> NCHW.
 pub fn from_blocked(b: &Blocked) -> Tensor {
     let [n, c, h, w] = b.dims();
@@ -339,16 +348,19 @@ pub fn from_blocked(b: &Blocked) -> Tensor {
     let mut out = Tensor::empty([n, c, h, w]);
     let xp = crate::runtime::parallel::SyncConstPtr(b.t.as_ptr());
     let op = SyncPtr(out.data_mut().as_mut_ptr());
-    parallel_for(n * cb, |t| {
-        let (img, blk) = (t / cb, t % cb);
+    let chunk = conv_chunk(hw);
+    let chunks = hw.div_ceil(chunk);
+    parallel_for(n * cb * chunks, |t| {
+        let (plane, ch) = (t / chunks, t % chunks);
+        let (img, blk) = (plane / cb, plane % cb);
         let lanes = CB.min(c - blk * CB);
-        // SAFETY: task t writes only the channels of its own block.
+        // SAFETY: task t writes only its chunk of the channels of its own block.
         unsafe {
-            let src = xp.get().add(t * hw * CB);
+            let src = xp.get().add(plane * hw * CB);
             let dst = op.get().add((img * c + blk * CB) * hw);
             for l in 0..lanes {
                 let d = dst.add(l * hw);
-                for i in 0..hw {
+                for i in ch * chunk..((ch + 1) * chunk).min(hw) {
                     *d.add(i) = *src.add(i * CB + l);
                 }
             }
@@ -416,6 +428,10 @@ struct Geo {
     /// Input channels in use per block: 8, or fewer for a conv with under 8 inputs (a 3-channel stem), whose block's
     /// other lanes are zero and skipped.
     ci: usize,
+    /// Input pixel stride and channel stride, in floats: 8 and 1 in the blocked layout; 1 and `h * w` for a stem reading
+    /// its plain NCHW input directly (only with `ci` under 8, on the row tiler).
+    pxs: usize,
+    cs: usize,
     h: usize,
     w: usize,
     oh: usize,
@@ -487,6 +503,58 @@ impl BlockedConv {
         self.cin < CB && !self.depthwise && self.groups == 1 && self.k != [1, 1]
     }
 
+    /// Can [`BlockedConv::run_plain`] read this conv's plain input in place? Stems with 1 or 3 input channels: the
+    /// kernel has exact-channel instances only for those (others read the zero lanes of a blocked input instead, which
+    /// a plain input does not have).
+    pub fn reads_plain(&self) -> bool {
+        self.small_cin_stem() && (self.cin == 1 || self.cin == 3)
+    }
+
+    /// A [`BlockedConv::reads_plain`] stem on plain NCHW input, read in place (no conversion to the blocked layout):
+    /// `act(conv(x) + bias + residual)`, blocked.
+    pub fn run_plain(&self, x: &Tensor, residual: Option<&Blocked>) -> Blocked {
+        self.run_plain_isa(kernel_isa(), x, residual)
+    }
+
+    pub(crate) fn run_plain_isa(&self, isa: Isa, x: &Tensor, residual: Option<&Blocked>) -> Blocked {
+        assert!(self.reads_plain(), "run_plain: only for stems with 1 or 3 input channels");
+        let d = x.dims();
+        assert!(d.len() == 4 && d[1] == self.cin, "run_plain: expects [n, {}, h, w], got {d:?}", self.cin);
+        let (n, h, w) = (d[0], d[2], d[3]);
+        let (oh, ow) = self.out_hw(h, w);
+        let coutb = self.cout.div_ceil(CB);
+        if let Some(r) = residual {
+            assert_eq!(r.dims(), [n, self.cout, oh, ow], "blocked conv: residual shape");
+        }
+        let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
+        let g = Geo { cinb: 1, ci: self.cin, pxs: 1, cs: h * w, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
+        let xp = crate::runtime::parallel::SyncConstPtr(x.as_ptr());
+        let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
+        let op = SyncPtr(out.data_mut().as_mut_ptr());
+        let (wp, bp, act) = (crate::runtime::parallel::SyncConstPtr(self.w.data().as_ptr()), crate::runtime::parallel::SyncConstPtr(self.bias.as_ptr()), self.act);
+        let ws_f = self.k[0] * self.k[1] * CB * CB;
+        let per = coutb.div_ceil(2);
+        let sets: Vec<(usize, usize)> = (0..per).map(|s| (s * coutb / per, (s + 1) * coutb / per)).collect();
+        let nsets = sets.len();
+        let rpt = rows_per_task(n * nsets * oh, oh);
+        let chunks = oh.div_ceil(rpt);
+        parallel_for(n * nsets * chunks, |t| {
+            let ch = t % chunks;
+            let (img, si) = (t / chunks / nsets, t / chunks % nsets);
+            let (b0, b1) = sets[si];
+            let (r0, r1) = (ch * rpt, ((ch + 1) * rpt).min(oh));
+            let plane = oh * ow * CB;
+            // SAFETY: each task writes rows r0..r1 of output blocks b0..b1 of one image; reads its image's channels.
+            unsafe {
+                let x_n = xp.get().add(img * self.cin * h * w);
+                let o = op.get().add((img * coutb + b0) * plane);
+                let r = offset_or_null(rp.get(), (img * coutb + b0) * plane);
+                conv_entry(isa, &g, b1 - b0, x_n, wp.get().add(b0 * ws_f), ws_f, bp.get().add(b0 * CB), r, o, r0, r1, act);
+            }
+        });
+        Blocked { t: out, c: self.cout }
+    }
+
     /// Output spatial size for an `h x w` input.
     pub fn out_hw(&self, h: usize, w: usize) -> (usize, usize) {
         let o = |i: usize, a: usize| (i + 2 * self.p[a] - self.d[a] * (self.k[a] - 1) - 1) / self.s[a] + 1;
@@ -514,7 +582,7 @@ impl BlockedConv {
         let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
         let cinb_g = if self.depthwise { x.cb() } else { x.cb() / self.groups };
         let ci = if self.cin < CB && !self.depthwise { self.cin } else { CB };
-        let g = Geo { cinb: cinb_g, ci, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
+        let g = Geo { cinb: cinb_g, ci, pxs: CB, cs: 1, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
         let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
         let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
         let op = SyncPtr(out.data_mut().as_mut_ptr());
@@ -693,9 +761,10 @@ unsafe fn offset_or_null(p: *const f32, off: usize) -> *const f32 {
 unsafe fn conv_rows<V: V8, const F: usize, const C: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
     let (kh, kw) = (g.k[0], g.k[1]);
     let os_f = g.oh * g.ow * CB;
-    let xs_kw = (g.d[1] * CB) as isize;
-    let xs_kh = (g.d[0] * g.w * CB) as isize;
-    let row_px = (g.w * CB) as isize;
+    let pxs = if C == 8 { CB } else { g.pxs }; // input pixel stride (compile-time for full blocks)
+    let xs_kw = (g.d[1] * pxs) as isize;
+    let xs_kh = (g.d[0] * g.w * pxs) as isize;
+    let row_px = (g.w * pxs) as isize;
     let (il, ir) = interior(g.ow, kw, g.s[1], g.p[1], g.d[1], g.w);
     // Rows whose kernel window is fully inside the input.
     let (rl, rr) = interior(g.oh, kh, g.s[0], g.p[0], g.d[0], g.h);
@@ -706,7 +775,7 @@ unsafe fn conv_rows<V: V8, const F: usize, const C: usize>(g: &Geo, x_n: *const 
         let (first, last) = (icb == 0, icb + 1 == g.cinb);
         let xb = x_n.add(icb * g.h * g.w * CB);
         let wb = w0.add(icb * kh * kw * CB * CB);
-        let t = Taps { xs_kh, xs_kw, kw, ws_f, os_f, bias, res, out, first, last, act };
+        let t = Taps { xs_kh, xs_kw, kw, ws_f, os_f, bias, res, out, first, last, act, cs: g.cs as isize };
         let span = |x0: *const f32, xs_px: isize, o0: usize, os_px: usize, count: usize, kh_n: usize, kw_lo: usize, kw_hi: usize, w_row: *const f32| {
             conv_span::<V, F, C>(&t, x0, xs_px, o0, os_px, count, kh_n, kw_lo, kw_hi, w_row)
         };
@@ -715,12 +784,12 @@ unsafe fn conv_rows<V: V8, const F: usize, const C: usize>(g: &Geo, x_n: *const 
             let x_row = xb.wrapping_offset((py(r) + (kh_lo * g.d[0]) as isize) * row_px);
             let w_row = wb.add(kh_lo * kw * CB * CB);
             // Interior columns of every row, tiled along the row.
-            span(x_row.wrapping_offset(px(il) * CB as isize), (g.s[1] * CB) as isize, (r * g.ow + il) * CB, CB, ir - il, kh_hi - kh_lo, 0, kw, w_row);
+            span(x_row.wrapping_offset(px(il) * pxs as isize), (g.s[1] * pxs) as isize, (r * g.ow + il) * CB, CB, ir - il, kh_hi - kh_lo, 0, kw, w_row);
             // Edge columns of rows clipped at the top or bottom: one pixel at a time.
             if r < ra || r >= rb {
                 for c in (0..il).chain(ir..g.ow) {
                     let (lo, hi) = tap_range(px(c), kw, g.d[1], g.w);
-                    span(x_row.wrapping_offset(px(c) * CB as isize), 0, (r * g.ow + c) * CB, CB, 1, kh_hi - kh_lo, lo, hi, w_row);
+                    span(x_row.wrapping_offset(px(c) * pxs as isize), 0, (r * g.ow + c) * CB, CB, 1, kh_hi - kh_lo, lo, hi, w_row);
                 }
             }
         }
@@ -728,8 +797,8 @@ unsafe fn conv_rows<V: V8, const F: usize, const C: usize>(g: &Geo, x_n: *const 
         if ra < rb {
             for c in (0..il).chain(ir..g.ow) {
                 let (lo, hi) = tap_range(px(c), kw, g.d[1], g.w);
-                let x0 = xb.wrapping_offset(py(ra) * row_px + px(c) * CB as isize);
-                span(x0, (g.s[0] * g.w * CB) as isize, (ra * g.ow + c) * CB, g.ow * CB, rb - ra, kh, lo, hi, wb);
+                let x0 = xb.wrapping_offset(py(ra) * row_px + px(c) * pxs as isize);
+                span(x0, (g.s[0] * g.w * pxs) as isize, (ra * g.ow + c) * CB, g.ow * CB, rb - ra, kh, lo, hi, wb);
             }
         }
     }
@@ -749,7 +818,7 @@ unsafe fn conv_flat<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const 
         let (first, last) = (icb == 0, icb + 1 == g.cinb);
         let xb = x_n.add(icb * g.h * g.w * CB);
         let wb = w0.add(icb * kh * kw * CB * CB);
-        let t = Taps { xs_kh, xs_kw, kw, ws_f, os_f, bias, res, out, first, last, act };
+        let t = Taps { xs_kh, xs_kw, kw, ws_f, os_f, bias, res, out, first, last, act, cs: 1 };
         let mut i = p0;
         while i + 6 <= p1 {
             let offs: [isize; 6] = std::array::from_fn(|k| in_off(i + k) - in_off(i));
@@ -821,6 +890,8 @@ unsafe fn conv_tile_off<V: V8, const F: usize, const P: usize, const S: usize>(t
 
 /// Per-input-block constants shared by every tile of [`conv_rows`].
 struct Taps {
+    /// input channel stride (1 in the blocked layout; used only with fewer than 8 channels)
+    cs: isize,
     xs_kh: isize,
     xs_kw: isize,
     kw: usize,
@@ -845,7 +916,7 @@ unsafe fn conv_span<V: V8, const F: usize, const C: usize>(t: &Taps, x0: *const 
     macro_rules! tile {
         ($p:literal, $xs:expr) => {{
             let o = o0 + i * os_px;
-            conv_tile::<V, F, $p, { $xs }, { if $p >= 6 { 1 } else if $p >= 3 { 2 } else { 4 } }, C>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
+            conv_tile::<V, F, $p, { $xs }, { if $p >= 6 { 1 } else if $p >= 3 { 2 } else { 4 } }, C>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act, t.cs);
             i += $p;
         }};
     }
@@ -900,7 +971,10 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
     first: bool,
     last: bool,
     act: Act,
+    cs: isize,
 ) {
+    // input channel stride: 1 in the blocked layout (full blocks); plain NCHW stems pass h * w
+    let cs = if C == 8 { 1 } else { cs };
     // pixel stride: compile-time when XS != 0
     let xs_px = if XS != 0 { XS } else { xs_px };
     // Small tiles have too few accumulators to hide the add latency, so the channel sum is
@@ -928,7 +1002,7 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
                         *v = V::ld(wp.add(f * ws_f + c * CB));
                     }
                     for (p, a) in acs.iter_mut().enumerate() {
-                        let b = V::splat(xp.wrapping_offset(p as isize * xs_px + c as isize));
+                        let b = V::splat(xp.wrapping_offset(p as isize * xs_px + c as isize * cs));
                         for (f, v) in a.iter_mut().enumerate() {
                             *v = V::fma(b, wv[f], *v);
                         }
@@ -1355,6 +1429,39 @@ pub fn global_avg_pool(x: &Blocked) -> Tensor {
 mod tests {
     use super::*;
     use crate::tensor::rng::Rng;
+
+    /// Stems on plain input (`run_plain`) give exactly the blocked path's result, on every ISA.
+    #[test]
+    fn plain_stem_matches_blocked() {
+        let mut r = Rng::new(5);
+        // (a 4-channel stem must not read plain input: see reads_plain)
+        let four = BlockedConv::new(&Tensor::randn([8, 4, 3, 3], &mut r), &Tensor::randn([8], &mut r), &ConvParams::uniform(2, 1, 1, 1, 1), Act::None).unwrap();
+        assert!(four.small_cin_stem() && !four.reads_plain());
+        for &(cin, cout, k, s, p, h, w, n) in &[(3, 64, 3, 2, 0, 33, 29, 1), (3, 32, 3, 2, 1, 40, 41, 2), (3, 64, 7, 2, 3, 37, 35, 1), (3, 64, 11, 4, 2, 50, 47, 1), (1, 16, 3, 1, 1, 19, 23, 2), (3, 24, 5, 1, 2, 17, 15, 1)] {
+            let x = Tensor::randn([n, cin, h, w], &mut r);
+            let wt = Tensor::randn([cout, cin, k, k], &mut r);
+            let b = Tensor::randn([cout], &mut r);
+            let bc = BlockedConv::new(&wt, &b, &ConvParams::uniform(2, s, p, 1, 1), Act::Relu).unwrap();
+            assert!(bc.small_cin_stem());
+            let (oh, ow) = bc.out_hw(h, w);
+            let res = to_blocked(&Tensor::randn([n, cout, oh, ow], &mut r));
+            for isa in isas() {
+                for rs in [None, Some(&res)] {
+                    let want = bc.run_isa(isa, &to_blocked(&x), rs);
+                    let got = bc.run_plain_isa(isa, &x, rs);
+                    let what = format!("{isa:?} {cin}->{cout} k{k} s{s} p{p} {h}x{w} n{n} res={}", rs.is_some());
+                    if isa == Isa::Avx2Fma && s == 1 {
+                        // the blocked route takes the flat tiles there (other tile splits, other roundings)
+                        let scale = want.t.data().iter().fold(0f32, |m, v| m.max(v.abs()));
+                        let diff = got.t.data().iter().zip(want.t.data()).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                        assert!(diff <= 1e-5 * scale, "{what}: differs by {diff} (scale {scale})");
+                    } else {
+                        assert_eq!(got.t.data(), want.t.data(), "{what}");
+                    }
+                }
+            }
+        }
+    }
 
     /// Winograd F(2x2) convs (random sizes, odd ones included; padding 0 and 1; batches; residual; activations), on
     /// every ISA: within the direct plain path's own error of a float64 direct conv (or 1e-6 of the output's scale).
@@ -1810,7 +1917,7 @@ impl BlockedConv {
         let vcp = crate::runtime::parallel::SyncConstPtr(v.as_ptr());
         let set = coutb * cinb * CB * CB;
         let ws_f = cinb * CB * CB;
-        let gg = Geo { cinb, ci: CB, h: 1, w: tiles, oh: 1, ow: tc, k: [1, 1], s: [1, 1], p: [0, 0], d: [1, 1] };
+        let gg = Geo { cinb, ci: CB, pxs: CB, cs: 1, h: 1, w: tiles, oh: 1, ow: tc, k: [1, 1], s: [1, 1], p: [0, 0], d: [1, 1] };
         let act = self.act;
         parallel_for(pairs * nch, |i| {
             let (pr, c) = (i / nch, i % nch);
