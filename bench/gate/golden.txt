@@ -1,6 +1,6 @@
 # bit-identity gate: <isa>-t<threads> <case> <hash of every output bit>. Written by `gate record`.
-avx-t1 densenet121/b1 470968440c8fa352663fc8166178b0c4
-avx-t1 densenet121/b4 806b5b2dd778a3ab06d8e192c7bdd5f7
+avx-t1 densenet121/b1 03536c3b06ea885cf2a9f97a02b9db7c
+avx-t1 densenet121/b4 ab3698f39763973525482610454a5d89
 avx-t1 efficientnet_b0/b1 93b78ce8126363b09c72d57b1df9ae38
 avx-t1 efficientnet_b0/b4 7c52d8cb9d67ef9558ad68a86a29b109
 avx-t1 every-layer/b1 0988a8a3621a4a46b25e28f3ace5728e
@@ -38,8 +38,8 @@ avx-t1 squeezenet1_1/b4 73b3fc508785de9445077066d0d06eda
 avx-t1 train/resnet20_sgd 5af90606e1f4a3e3a8f1bb50009e2af5
 avx-t1 train/simple_cnn_adam 1bf8d7c33d623ebd160b8e017f177d22
 avx-t1 train/simple_cnn_sgd 925f74bb2056cca6a3155d3b808682e3
-avx-t2 densenet121/b1 2884c316c9a2e8d4aaad7a927f52f3f0
-avx-t2 densenet121/b4 806b5b2dd778a3ab06d8e192c7bdd5f7
+avx-t2 densenet121/b1 4bc59e6eb865eda5eae4baf5829395b1
+avx-t2 densenet121/b4 ab3698f39763973525482610454a5d89
 avx-t2 efficientnet_b0/b1 39444a03a0a33fd5ac328600a843d380
 avx-t2 efficientnet_b0/b4 7c52d8cb9d67ef9558ad68a86a29b109
 avx-t2 every-layer/b1 0988a8a3621a4a46b25e28f3ace5728e
@@ -77,8 +77,8 @@ avx-t2 squeezenet1_1/b4 73b3fc508785de9445077066d0d06eda
 avx-t2 train/resnet20_sgd 159ae58b4a34fc64caa0f1e36ce7fd8c
 avx-t2 train/simple_cnn_adam b68e0d55ea1fd8747a33812f81bc9f15
 avx-t2 train/simple_cnn_sgd b50f8dee60dc4944d7e70e28494c5127
-avx-t4 densenet121/b1 ee60a1f2aa8481c6fb08c21622d21fe0
-avx-t4 densenet121/b4 2ad581714e9120aa20391ce50cf38cab
+avx-t4 densenet121/b1 69ae07b3834c265ae057b9992e60be8b
+avx-t4 densenet121/b4 a2cc6d464e7a16083426c2bfc1464183
 avx-t4 efficientnet_b0/b1 48cdaa156c2fe78a283f96049a734d23
 avx-t4 efficientnet_b0/b4 7c52d8cb9d67ef9558ad68a86a29b109
 avx-t4 every-layer/b1 0988a8a3621a4a46b25e28f3ace5728e

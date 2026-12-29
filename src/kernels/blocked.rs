@@ -1353,6 +1353,15 @@ mod tests {
 /// Channel concat of blocked activations that are each a whole number of blocks (same n, h, w): per image, the inputs'
 /// block runs one after another.
 pub fn concat(xs: &[&Blocked]) -> Blocked {
+    concat_map(xs, None)
+}
+
+/// [`concat`] then [`channel_affine`] in one pass (the same values as the two in turn).
+pub fn concat_affine(xs: &[&Blocked], scale: &[f32], shift: &[f32], relu: bool) -> Blocked {
+    concat_map(xs, Some((scale, shift, relu)))
+}
+
+fn concat_map(xs: &[&Blocked], aff: Option<(&[f32], &[f32], bool)>) -> Blocked {
     let (n, h, w) = (xs[0].n(), xs[0].h(), xs[0].w());
     debug_assert!(xs.iter().all(|b| b.c % CB == 0 && (b.n(), b.h(), b.w()) == (n, h, w)));
     let cb: usize = xs.iter().map(|b| b.cb()).sum();
@@ -1375,8 +1384,56 @@ pub fn concat(xs: &[&Blocked]) -> Blocked {
         let (i, k, at) = jobs[j];
         let len = xs[k].cb() * plane;
         let src = &srcs[k][i * len..(i + 1) * len];
-        // SAFETY: each job writes its own range of the output
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out.get().add((i * cb + at) * plane), len) };
+        let dst = unsafe { out.get().add((i * cb + at) * plane) };
+        match aff {
+            // SAFETY: each job writes its own range of the output
+            None => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len) },
+            Some((scale, shift, relu)) => {
+                let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+                for (bi, (dp, sp)) in dst.chunks_exact_mut(plane).zip(src.chunks_exact(plane)).enumerate() {
+                    let ch0 = (at + bi) * CB;
+                    let sc: [f32; CB] = std::array::from_fn(|l| scale[ch0 + l]);
+                    let sh: [f32; CB] = std::array::from_fn(|l| shift[ch0 + l]);
+                    for (d, s) in dp.chunks_exact_mut(CB).zip(sp.chunks_exact(CB)) {
+                        for l in 0..CB {
+                            let v = s[l] * sc[l] + sh[l];
+                            d[l] = if relu { v.max(0.0) } else { v };
+                        }
+                    }
+                }
+            }
+        }
     });
     Blocked { t, c: cb * CB }
+}
+
+/// `y = x * scale[c] + shift[c]` (then max with 0 when `relu`), in the blocked layout: the plain path's expression per
+/// value (a product then a sum, no fused multiply-add), so the same bits. Padding lanes get scale and shift 0.
+pub fn channel_affine(x: &Blocked, scale: &[f32], shift: &[f32], relu: bool) -> Blocked {
+    let (n, cb, h, w) = (x.n(), x.cb(), x.h(), x.w());
+    let plane = h * w * CB;
+    let mut t = Tensor::empty([n, cb, h, w, CB]);
+    let out = SyncPtr(t.data_mut().as_mut_ptr());
+    let xd = x.t.data();
+    parallel_for(n * cb, |i| {
+        let b = i % cb;
+        let mut sc = [0.0f32; CB];
+        let mut sh = [0.0f32; CB];
+        for l in 0..CB {
+            if let Some(&v) = scale.get(b * CB + l) {
+                sc[l] = v;
+                sh[l] = shift[b * CB + l];
+            }
+        }
+        let src = &xd[i * plane..(i + 1) * plane];
+        // SAFETY: each task writes its own plane
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.get().add(i * plane), plane) };
+        for (d, s) in dst.chunks_exact_mut(CB).zip(src.chunks_exact(CB)) {
+            for l in 0..CB {
+                let v = s[l] * sc[l] + sh[l];
+                d[l] = if relu { v.max(0.0) } else { v };
+            }
+        }
+    });
+    Blocked { t, c: x.c }
 }

@@ -87,6 +87,8 @@ enum Kern {
     ReduceMean(Vec<i64>, bool),
     Binary(BinOp),
     Concat(i64),
+    /// A channel concat whose only use is a channel affine (DenseNet's concat -> batch norm -> ReLU), in one pass.
+    ConcatAffine { axis: i64, scale: Vec<f32>, shift: Vec<f32>, relu: bool },
     Flatten(i64),
     Reshape(Vec<i64>),
     /// `act(x @ w^T + b)`, `w: [out, in]`
@@ -289,6 +291,7 @@ impl Model {
         }
         let graph_outputs: Vec<usize> = g.outputs.iter().filter_map(|o| slot.get(o).copied()).collect();
         fuse_upsample(&mut steps, &graph_outputs);
+        fuse_concat_affine(&mut steps, &graph_outputs);
         let mut outputs = Vec::new();
         for o in &g.outputs {
             outputs.push((
@@ -346,6 +349,7 @@ fn describe(k: &Kern) -> String {
                 Kern::ReduceMean(a, k) => format!("ReduceMean axes={a:?} keep={k}"),
                 Kern::Binary(op) => format!("{op:?}"),
                 Kern::Concat(a) => format!("Concat axis={a}"),
+                Kern::ConcatAffine { axis, relu, .. } => format!("Concat+ChannelAffine axis={axis} relu={relu}"),
                 Kern::Flatten(a) => format!("Flatten axis={a}"),
                 Kern::Reshape(s) => format!("Reshape {s:?}"),
                 Kern::Linear { w, q, act, .. } => format!("Linear{:?} act={act:?}{}", w.dims(), q.as_ref().map_or(String::new(), |q| format!(" [{}]", q.qt.name()))),
@@ -456,6 +460,29 @@ fn reshape(x: Tensor, shape: &[i64]) -> Result<Tensor> {
         return Err(format!("cannot reshape {:?} to {shape:?}", x.dims()));
     }
     Ok(x.reshape(&d))
+}
+
+/// A `Concat` followed by a `ChannelAffine` that is the concat's only use: one [`Kern::ConcatAffine`].
+fn fuse_concat_affine(steps: &mut Vec<Step>, graph_outputs: &[usize]) {
+    let uses = |steps: &[Step], v: usize| steps.iter().map(|s| s.ins.iter().filter(|i| matches!(i, Src::Val(x) if *x == v)).count()).sum::<usize>() + graph_outputs.iter().filter(|&&o| o == v).count();
+    let mut i = 0;
+    while i + 1 < steps.len() {
+        let fused = match (&steps[i].kern, &steps[i + 1].kern) {
+            (Kern::Concat(axis), Kern::Affine { scale, shift, relu })
+                if matches!(steps[i + 1].ins[..], [Src::Val(v)] if v == steps[i].out) && uses(steps, steps[i].out) == 1 =>
+            {
+                Some(Kern::ConcatAffine { axis: *axis, scale: scale.clone(), shift: shift.clone(), relu: *relu })
+            }
+            _ => None,
+        };
+        if let Some(kern) = fused {
+            let ins = steps[i].ins.clone();
+            let (name, out) = (steps[i + 1].name.clone(), steps[i + 1].out);
+            steps.drain(i..i + 2);
+            steps.insert(i, Step { name, kern, ins, out, free: vec![] });
+        }
+        i += 1;
+    }
 }
 
 /// Find `Reshape [-1, c, h, 1, w, 1] -> Mul (a constant [1, 1, 1, fh, 1, fw], every value exactly 1.0) -> Reshape
@@ -689,6 +716,11 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             }
         }
         Kern::Affine { scale, shift, relu } => {
+            if let Feat::Blocked(b) = &*get(vals, &ins[0]) {
+                if b.c == scale.len() {
+                    return Ok(Feat::Blocked(blocked::channel_affine(b, scale, shift, *relu)));
+                }
+            }
             let x = plain(vals, &ins[0]);
             if x.ndim() < 2 || x.dim(1) != scale.len() {
                 return Err(format!("batch norm over {} channels got {:?}", scale.len(), x.dims()));
@@ -764,13 +796,45 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
                 _ => Feat::Plain(binary(*op, &a.to_plain(), &b.to_plain())),
             }
         }
+        Kern::ConcatAffine { axis, scale, shift, relu } => {
+            let fs: Vec<_> = ins.iter().map(|s| get(vals, s)).collect();
+            let whole = |f: &Feat| match f {
+                Feat::Blocked(b) => b.c % blocked::CB == 0,
+                Feat::Plain(t) => t.ndim() == 4 && t.dim(1) % blocked::CB == 0,
+            };
+            let any_blocked = fs.iter().any(|f| matches!(&**f, Feat::Blocked(_)));
+            if any_blocked && fs.iter().all(|f| whole(f)) && axis_of(*axis, 4).ok() == Some(1) {
+                let conv: Vec<Option<Blocked>> = fs.iter().map(|f| match &**f { Feat::Plain(t) => Some(blocked::to_blocked(t)), _ => None }).collect();
+                let bs: Vec<&Blocked> = fs.iter().zip(&conv).map(|(f, c)| match (&**f, c) { (Feat::Blocked(b), _) => b, (_, Some(b)) => b, _ => unreachable!() }).collect();
+                let (n, h, w) = (bs[0].n(), bs[0].h(), bs[0].w());
+                let c: usize = bs.iter().map(|b| b.c).sum();
+                if bs.iter().all(|b| (b.n(), b.h(), b.w()) == (n, h, w)) && c == scale.len() {
+                    return Ok(Feat::Blocked(blocked::concat_affine(&bs, scale, shift, *relu)));
+                }
+            }
+            drop(fs);
+            // otherwise the two steps as they were
+            let ts: Vec<Tensor> = ins.iter().map(|s| plain(vals, s)).collect();
+            let a = axis_of(*axis, ts[0].ndim())?;
+            let x = concat(&ts, a)?;
+            if x.ndim() < 2 || x.dim(1) != scale.len() {
+                return Err(format!("batch norm over {} channels got {:?}", scale.len(), x.dims()));
+            }
+            Feat::Plain(norm::channel_affine(&x, scale, shift, *relu))
+        }
         Kern::Concat(axis) => {
             // blocked inputs along channels, each a whole number of blocks (no padding lanes): one copy per image, the
             // same values as the plain concat re-blocked
+            // (plain 4-d inputs among them are blocked first: an exact copy, cheaper than unblocking the rest)
             let fs: Vec<_> = ins.iter().map(|s| get(vals, s)).collect();
-            let all_blocked = fs.iter().all(|f| matches!(&**f, Feat::Blocked(b) if b.c % blocked::CB == 0));
-            if all_blocked && axis_of(*axis, 4).ok() == Some(1) {
-                let bs: Vec<&Blocked> = fs.iter().map(|f| match &**f { Feat::Blocked(b) => b, _ => unreachable!() }).collect();
+            let whole = |f: &Feat| match f {
+                Feat::Blocked(b) => b.c % blocked::CB == 0,
+                Feat::Plain(t) => t.ndim() == 4 && t.dim(1) % blocked::CB == 0,
+            };
+            let any_blocked = fs.iter().any(|f| matches!(&**f, Feat::Blocked(_)));
+            if any_blocked && fs.iter().all(|f| whole(f)) && axis_of(*axis, 4).ok() == Some(1) {
+                let conv: Vec<Option<Blocked>> = fs.iter().map(|f| match &**f { Feat::Plain(t) => Some(blocked::to_blocked(t)), _ => None }).collect();
+                let bs: Vec<&Blocked> = fs.iter().zip(&conv).map(|(f, c)| match (&**f, c) { (Feat::Blocked(b), _) => b, (_, Some(b)) => b, _ => unreachable!() }).collect();
                 let (n, h, w) = (bs[0].n(), bs[0].h(), bs[0].w());
                 if bs.iter().all(|b| (b.n(), b.h(), b.w()) == (n, h, w)) {
                     return Ok(Feat::Blocked(blocked::concat(&bs)));
