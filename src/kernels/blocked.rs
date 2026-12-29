@@ -388,7 +388,9 @@ fn rows_per_task(units: usize, rows: usize) -> usize {
 /// A conv (2-d, groups 1 or depthwise) with weights packed for the blocked kernels.
 pub struct BlockedConv {
     /// dense: `[coutb][cinb][kh][kw][8 ic][8 oc]`; depthwise: `[cb][kh][kw][8]`.
-    w: Vec<f32>,
+    /// 64-byte aligned (a `Tensor`): the kernels load 32-byte weight vectors, and unaligned ones that split a cache
+    /// line cost Zen 2 a second load.
+    w: Tensor,
     /// `coutb * 8`, zero-padded.
     bias: Vec<f32>,
     pub cin: usize,
@@ -399,7 +401,7 @@ pub struct BlockedConv {
     d: [usize; 2],
     depthwise: bool,
     /// Winograd F(2x2, 3x3) filters, for the 3x3 stride-1 convs that take it (see [`wino_fits`]).
-    wino: Option<Vec<f32>>,
+    wino: Option<Tensor>,
     /// Dense groups (each a multiple of 8 channels in and out); 1 for ordinary convs.
     groups: usize,
     pub act: Act,
@@ -408,6 +410,9 @@ pub struct BlockedConv {
 #[derive(Clone, Copy)]
 struct Geo {
     cinb: usize,
+    /// Input channels in use per block: 8, or fewer for a conv with under 8 inputs (a 3-channel stem), whose block's
+    /// other lanes are zero and skipped.
+    ci: usize,
     h: usize,
     w: usize,
     oh: usize,
@@ -461,8 +466,22 @@ impl BlockedConv {
         let mut b = vec![0.0f32; coutb * CB];
         b[..cout].copy_from_slice(&bias.data()[..cout]);
         let (s2, p2, d2) = ([p.stride[1], p.stride[2]], [p.padding[1], p.padding[2]], [p.dilation[1], p.dilation[2]]);
-        let wino = (wino_fits(cin, cout, [kh, kw], s2, p2, d2, p.groups) && !depthwise).then(|| wino_filters(src, cout, cin));
+        let wino = (wino_fits(cin, cout, [kh, kw], s2, p2, d2, p.groups) && !depthwise).then(|| {
+            let u = wino_filters(src, cout, cin);
+            let n = u.len();
+            Tensor::from_vec(u, [n])
+        });
+        let w = {
+            let n = w.len();
+            Tensor::from_vec(w, [n])
+        };
         Some(BlockedConv { w, bias: b, cin, cout, k: [kh, kw], s: s2, p: p2, d: d2, depthwise, wino, groups, act })
+    }
+
+    /// A dense conv with fewer than 8 inputs and a real window (a 3-channel stem): runs blocked from plain input,
+    /// reading only its channels of the one input block.
+    pub fn small_cin_stem(&self) -> bool {
+        self.cin < CB && !self.depthwise && self.groups == 1 && self.k != [1, 1]
     }
 
     /// Output spatial size for an `h x w` input.
@@ -484,18 +503,19 @@ impl BlockedConv {
         if let Some(r) = residual {
             assert_eq!(r.dims(), [n, self.cout, oh, ow], "blocked conv: residual shape");
         }
-        if let Some(u) = &self.wino {
+        if let Some(u) = self.wino.as_ref().map(|t| t.data()) {
             if wino_wins(isa, self.cin, h, w) {
                 return self.run_wino(isa, u, x, residual);
             }
         }
         let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
         let cinb_g = if self.depthwise { x.cb() } else { x.cb() / self.groups };
-        let g = Geo { cinb: cinb_g, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
+        let ci = if self.cin < CB && !self.depthwise { self.cin } else { CB };
+        let g = Geo { cinb: cinb_g, ci, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
         let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
         let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
         let op = SyncPtr(out.data_mut().as_mut_ptr());
-        let (wp, bp, act) = (crate::runtime::parallel::SyncConstPtr(self.w.as_ptr()), crate::runtime::parallel::SyncConstPtr(self.bias.as_ptr()), self.act);
+        let (wp, bp, act) = (crate::runtime::parallel::SyncConstPtr(self.w.data().as_ptr()), crate::runtime::parallel::SyncConstPtr(self.bias.as_ptr()), self.act);
         if self.depthwise {
             let rpt = rows_per_task(n * coutb * oh, oh);
             let chunks = oh.div_ceil(rpt);
@@ -547,7 +567,9 @@ impl BlockedConv {
         // Small feature maps (7x7): most columns are edge columns, which the row tiler
         // runs one pixel at a time. Instead zero-pad the input once and tile the flattened
         // output pixels across row boundaries, so almost every tile is 6 pixels wide.
-        if g.s == [1, 1] && g.p != [0, 0] && ow < 10 && self.groups == 1 {
+        // With FMA (Zen 2) the flat tiles also beat the row tiler on big maps: 101 vs 57 GFLOP/s per core on 64->64 56x56
+        // (the row tiler is the faster one on AVX without FMA, by about 10%).
+        if g.s == [1, 1] && g.p != [0, 0] && (ow < 10 || isa == Isa::Avx2Fma) && self.groups == 1 {
             let (hp, wpd) = (h + 2 * g.p[0], w + 2 * g.p[1]);
             let planes = n * g.cinb;
             let mut padded = vec![0.0f32; planes * hp * wpd * CB];
@@ -610,9 +632,14 @@ unsafe fn conv_set<V: V8>(g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, 
             _ => pw_rows::<V, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
         };
     }
-    match fsz {
-        2 => conv_rows::<V, 2>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
-        _ => conv_rows::<V, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+    // C: input channels per block that are read (stems with 1 or 3 inputs skip the zero lanes)
+    match (fsz, g.ci) {
+        (2, 3) => conv_rows::<V, 2, 3>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+        (_, 3) => conv_rows::<V, 1, 3>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+        (2, 1) => conv_rows::<V, 2, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+        (_, 1) => conv_rows::<V, 1, 1>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+        (2, _) => conv_rows::<V, 2, 8>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
+        _ => conv_rows::<V, 1, 8>(g, x_n, w0, ws_f, bias, res, out, r0, r1, act),
     }
 }
 /// `count` pixels of a stride-1 1x1 conv (pointers already at the first pixel).
@@ -653,7 +680,7 @@ unsafe fn offset_or_null(p: *const f32, off: usize) -> *const f32 {
 /// partial sums live in the (L1-resident) output rows between blocks.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn conv_rows<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
+unsafe fn conv_rows<V: V8, const F: usize, const C: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
     let (kh, kw) = (g.k[0], g.k[1]);
     let os_f = g.oh * g.ow * CB;
     let xs_kw = (g.d[1] * CB) as isize;
@@ -671,7 +698,7 @@ unsafe fn conv_rows<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const 
         let wb = w0.add(icb * kh * kw * CB * CB);
         let t = Taps { xs_kh, xs_kw, kw, ws_f, os_f, bias, res, out, first, last, act };
         let span = |x0: *const f32, xs_px: isize, o0: usize, os_px: usize, count: usize, kh_n: usize, kw_lo: usize, kw_hi: usize, w_row: *const f32| {
-            conv_span::<V, F>(&t, x0, xs_px, o0, os_px, count, kh_n, kw_lo, kw_hi, w_row)
+            conv_span::<V, F, C>(&t, x0, xs_px, o0, os_px, count, kh_n, kw_lo, kw_hi, w_row)
         };
         for r in r0..r1 {
             let (kh_lo, kh_hi) = tap_range(py(r), kh, g.d[0], g.h);
@@ -801,14 +828,14 @@ struct Taps {
 /// same kernel window: 6-wide tiles, then 3, then singles.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn conv_span<V: V8, const F: usize>(t: &Taps, x0: *const f32, xs_px: isize, o0: usize, os_px: usize, count: usize, kh_n: usize, kw_lo: usize, kw_hi: usize, w_row: *const f32) {
+unsafe fn conv_span<V: V8, const F: usize, const C: usize>(t: &Taps, x0: *const f32, xs_px: isize, o0: usize, os_px: usize, count: usize, kh_n: usize, kw_lo: usize, kw_hi: usize, w_row: *const f32) {
     let mut i = 0;
     // Full tiles get a compile-time pixel stride for the common strides 1 and 2: the six
     // broadcast addresses become immediate offsets of one register (~20% faster on AVX).
     macro_rules! tile {
         ($p:literal, $xs:expr) => {{
             let o = o0 + i * os_px;
-            conv_tile::<V, F, $p, { $xs }, { if $p >= 6 { 1 } else if $p >= 3 { 2 } else { 4 } }>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
+            conv_tile::<V, F, $p, { $xs }, { if $p >= 6 { 1 } else if $p >= 3 { 2 } else { 4 } }, C>(x0.wrapping_offset(i as isize * xs_px), xs_px, t.xs_kh, t.xs_kw, kh_n, kw_lo, kw_hi, w_row, t.ws_f, t.kw, t.out.add(o), os_px, t.os_f, t.bias, offset_or_null(t.res, o), t.first, t.last, t.act);
             i += $p;
         }};
     }
@@ -844,7 +871,7 @@ unsafe fn conv_span<V: V8, const F: usize>(t: &Taps, x0: *const f32, xs_px: isiz
 /// buffer; only taps in `kw_lo..kw_hi` are read).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, const S: usize>(
+unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, const S: usize, const C: usize>(
     x: *const f32,
     xs_px: isize,
     xs_kh: isize,
@@ -880,9 +907,12 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
             let wp = w.add((i * kw + j) * CB * CB);
             // Weights in registers, inputs streamed: P*F accumulators + F weights + 1
             // broadcast (15 of 16 registers for 6 x 2).
-            for c0 in (0..CB).step_by(S) {
+            for c0 in (0..C).step_by(S) {
                 for (sidx, acs) in acc.iter_mut().enumerate() {
                     let c = c0 + sidx;
+                    if c >= C {
+                        break; // C under 8 (a stem): no lanes past it
+                    }
                     let mut wv = [V::zero(); F];
                     for (f, v) in wv.iter_mut().enumerate() {
                         *v = V::ld(wp.add(f * ws_f + c * CB));
@@ -1317,7 +1347,7 @@ mod tests {
             let rb = res.as_ref().map(to_blocked);
             for isa in isas() {
                 // the Winograd path itself, on every ISA (run_isa picks it only where it wins)
-                let got = from_blocked(&bc.run_wino(isa, bc.wino.as_ref().unwrap(), &to_blocked(&x), rb.as_ref()));
+                let got = from_blocked(&bc.run_wino(isa, bc.wino.as_ref().unwrap().data(), &to_blocked(&x), rb.as_ref()));
                 let e = err(got.data());
                 assert!(e <= ep.max(1e-6) * 1.5, "case {case} {isa:?}: n{n} {cin}->{cout} {h}x{w} p{pd} {act:?} res={}: winograd {e:.2e}, direct {ep:.2e}", res.is_some());
             }
@@ -1714,7 +1744,7 @@ impl BlockedConv {
         let vcp = crate::runtime::parallel::SyncConstPtr(v.as_ptr());
         let set = coutb * cinb * CB * CB;
         let ws_f = cinb * CB * CB;
-        let gg = Geo { cinb, h: 1, w: tiles, oh: 1, ow: tc, k: [1, 1], s: [1, 1], p: [0, 0], d: [1, 1] };
+        let gg = Geo { cinb, ci: CB, h: 1, w: tiles, oh: 1, ow: tc, k: [1, 1], s: [1, 1], p: [0, 0], d: [1, 1] };
         let act = self.act;
         parallel_for(pairs * nch, |i| {
             let (pr, c) = (i / nch, i % nch);

@@ -72,7 +72,7 @@ impl FusedConv {
     /// Like [`FusedConv::run_feat`], borrowing its operands (they may have other users).
     pub fn run_feat_ref(&self, x: &Feat, residual: Option<&Feat>) -> Feat {
         if let Some(bc) = &self.blocked {
-            if x.is_blocked() || bc.cin >= blocked::CB {
+            if x.is_blocked() || bc.cin >= blocked::CB || bc.small_cin_stem() {
                 let xb = match x {
                     Feat::Blocked(b) => std::borrow::Cow::Borrowed(b),
                     Feat::Plain(t) => std::borrow::Cow::Owned(blocked::to_blocked(t)),
@@ -94,7 +94,7 @@ impl FusedConv {
     /// the plain path and hands a plain result to the next layer, which converts it once).
     pub fn run_feat(&self, x: Feat, residual: Option<Feat>) -> Feat {
         if let Some(bc) = &self.blocked {
-            if x.is_blocked() || bc.cin >= blocked::CB {
+            if x.is_blocked() || bc.cin >= blocked::CB || bc.small_cin_stem() {
                 let as_blocked = |f: Feat| match f.into_blocked() {
                     Feat::Blocked(b) => b,
                     Feat::Plain(_) => unreachable!("blocked conv input is 4-d"),

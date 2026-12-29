@@ -27,7 +27,7 @@ a.add_argument("--top", type=int, default=25)
 args = a.parse_args()
 dims = [int(d) for d in args.shape.split(",")]
 here = os.path.dirname(os.path.abspath(__file__))
-vn = os.path.join(here, "..", "target", "release", "examples", "vn")
+vn = os.environ.get("VN_BIN") or os.path.join(here, "..", "target", "release", "examples", "vn")  # VN_BIN: another build (Windows: vn.exe)
 
 # vanilla-core
 env = dict(os.environ, VANILLA_NUM_THREADS=str(args.threads))
