@@ -110,6 +110,8 @@ impl Feat {
 // ---------------------------------------------------------------------------
 
 pub(crate) trait V8: Copy {
+    /// Software-prefetch the 1x1 kernel's next input tile (measured: a 2.3x gain on Zen 2 with FMA, neutral without).
+    const PREFETCH: bool = false;
     unsafe fn zero() -> Self;
     unsafe fn ld(p: *const f32) -> Self;
     unsafe fn st(self, p: *mut f32);
@@ -184,11 +186,12 @@ impl V8 for S8 {
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! x86_v8 {
-    ($name:ident, $fma:expr) => {
+    ($name:ident, $fma:expr, $prefetch:expr) => {
         #[derive(Clone, Copy)]
         pub(crate) struct $name(std::arch::x86_64::__m256);
 
         impl V8 for $name {
+            const PREFETCH: bool = $prefetch;
             #[inline(always)]
             unsafe fn zero() -> Self {
                 $name(std::arch::x86_64::_mm256_setzero_ps())
@@ -250,9 +253,9 @@ macro_rules! x86_v8 {
 }
 
 #[cfg(target_arch = "x86_64")]
-x86_v8!(Avx2V, std::arch::x86_64::_mm256_fmadd_ps);
+x86_v8!(Avx2V, std::arch::x86_64::_mm256_fmadd_ps, true);
 #[cfg(target_arch = "x86_64")]
-x86_v8!(AvxV, |a, b, c| std::arch::x86_64::_mm256_add_ps(std::arch::x86_64::_mm256_mul_ps(a, b), c));
+x86_v8!(AvxV, |a, b, c| std::arch::x86_64::_mm256_add_ps(std::arch::x86_64::_mm256_mul_ps(a, b), c), false);
 
 /// Define `$name(isa, args..)`, which calls the generic `$generic::<V>(args..)` from a function
 /// compiled for that ISA's target features, so the `#[inline(always)]` kernels and their
@@ -569,20 +572,27 @@ impl BlockedConv {
         // output pixels across row boundaries, so almost every tile is 6 pixels wide.
         // With FMA (Zen 2) the flat tiles also beat the row tiler on big maps: 101 vs 57 GFLOP/s per core on 64->64 56x56
         // (the row tiler is the faster one on AVX without FMA, by about 10%).
-        if g.s == [1, 1] && g.p != [0, 0] && (ow < 10 || isa == Isa::Avx2Fma) && self.groups == 1 {
+        // (unpadded stride-1 convs too with FMA: 56 -> ~100 GFLOP/s per core; they need no copy)
+        let flat = g.s == [1, 1] && self.groups == 1 && ((g.p != [0, 0] && ow < 10) || (isa == Isa::Avx2Fma && g.k != [1, 1]));
+        if flat {
             let (hp, wpd) = (h + 2 * g.p[0], w + 2 * g.p[1]);
             let planes = n * g.cinb;
-            let mut padded = vec![0.0f32; planes * hp * wpd * CB];
-            let src = x.t.data();
-            for pl in 0..planes {
-                for r in 0..h {
-                    let d = ((pl * hp + r + g.p[0]) * wpd + g.p[1]) * CB;
-                    let s0 = (pl * h + r) * w * CB;
-                    padded[d..d + w * CB].copy_from_slice(&src[s0..s0 + w * CB]);
+            let padded = if g.p != [0, 0] {
+                let mut padded = vec![0.0f32; planes * hp * wpd * CB];
+                let src = x.t.data();
+                for pl in 0..planes {
+                    for r in 0..h {
+                        let d = ((pl * hp + r + g.p[0]) * wpd + g.p[1]) * CB;
+                        let s0 = (pl * h + r) * w * CB;
+                        padded[d..d + w * CB].copy_from_slice(&src[s0..s0 + w * CB]);
+                    }
                 }
-            }
+                Some(padded)
+            } else {
+                None
+            };
             let gp = Geo { h: hp, w: wpd, p: [0, 0], ..g };
-            let pp = crate::runtime::parallel::SyncConstPtr(padded.as_ptr());
+            let pp = crate::runtime::parallel::SyncConstPtr(padded.as_ref().map_or(x.t.as_ptr(), |v| v.as_ptr()));
             let rpt = rows_per_task(n * nsets * oh, oh);
             let chunks = oh.div_ceil(rpt);
             parallel_for(n * nsets * chunks, |t| {
@@ -1016,6 +1026,18 @@ unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const 
     for icb in 0..a.cinb {
         let xp = x.add(icb * a.xs_icb);
         let wp = a.w0.add(icb * CB * CB);
+        if V::PREFETCH && P == 6 {
+            // the next tile's input lines of this block (8 planes are read at once: too many streams for the hardware
+            // prefetcher on Zen 2)
+            #[cfg(target_arch = "x86_64")]
+            {
+                // 6 pixels at stride xs_px floats: 3 lines at stride 1, 6 at stride 2
+                let lines = ((6 * xs_px as usize * 4).div_ceil(64)).min(6);
+                for l in 0..lines {
+                    std::arch::x86_64::_mm_prefetch(xp.offset(6 * xs_px + l as isize * 16) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                }
+            }
+        }
         for c0 in (0..CB).step_by(S) {
             for (sidx, acs) in acc.iter_mut().enumerate() {
                 let c = c0 + sidx;
@@ -1068,11 +1090,55 @@ unsafe fn dw_rows<V: V8>(g: &Geo, x: *const f32, w: *const f32, bias: *const f32
             tile(c, 1, lo, hi);
         }
         let mut c = il;
+        // 3x3 stride 1: 8-pixel tiles that load each input vector once per kernel row (same sums, same order). Measured
+        // 1.3-1.7x on Zen 2 and up to 1.4x on Ivy Bridge; at stride 2 they were slower (Zen 2 8.1 -> 6.8 GFLOP/s), so not there.
+        if kw == 3 && g.d[1] == 1 && g.s[1] == 1 {
+            while c + 8 <= ir {
+                dw_tile3::<V, 8, 1>(g, x, w, bv, res, out, r, ih0, kh_lo, kh_hi, c, act);
+                c += 8;
+            }
+        }
         while c < ir {
             let n = P.min(ir - c);
             tile(c, n, 0, kw);
             c += n;
         }
+    }
+}
+
+/// `P` interior depthwise output pixels `c..c+P` of row `r` for a 3-wide kernel at stride `S`: per kernel row, each of
+/// the `(P-1)*S + 3` input vectors is loaded once and fed to every tap that reads it. Each output's sum runs over the
+/// taps in the same order as [`dw_tile`] (rows, then columns), so the results are identical.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_tile3<V: V8, const P: usize, const S: usize>(g: &Geo, x: *const f32, w: *const f32, bv: V, res: *const f32, out: *mut f32, r: usize, ih0: isize, kh_lo: usize, kh_hi: usize, c: usize, act: Act) {
+    let x0 = (c * S) as isize - g.p[1] as isize;
+    let mut acc = [bv; P];
+    for i in kh_lo..kh_hi {
+        let row = x.wrapping_offset((ih0 + (i * g.d[0]) as isize) * (g.w * CB) as isize + x0 * CB as isize);
+        let wv = [V::ld(w.add(i * 3 * CB)), V::ld(w.add((i * 3 + 1) * CB)), V::ld(w.add((i * 3 + 2) * CB))];
+        // q: input column from x0; output p reads columns p*S + j. For a fixed p, q rises with j, so the taps stay in order.
+        let mut q = 0;
+        while q < (P - 1) * S + 3 {
+            let xv = V::ld(row.wrapping_offset((q * CB) as isize));
+            let mut j = 0;
+            while j < 3 {
+                if q >= j && (q - j) % S == 0 && (q - j) / S < P {
+                    let p = (q - j) / S;
+                    acc[p] = V::fma(xv, wv[j], acc[p]);
+                }
+                j += 1;
+            }
+            q += 1;
+        }
+    }
+    for (p, a) in acc.iter().enumerate() {
+        let o = (r * g.ow + c + p) * CB;
+        let mut v = *a;
+        if !res.is_null() {
+            v = V::add(v, V::ld(res.add(o)));
+        }
+        v.act(act).st(out.add(o));
     }
 }
 

@@ -1,4 +1,4 @@
-//! One blocked conv layer, timed: `convbench CIN COUT H W K STRIDE PAD [--threads N]`.
+//! One blocked conv layer, timed: `convbench CIN COUT H W K STRIDE PAD [--threads N] [--groups G]`.
 //! Prints the median ms and GFLOP/s of `BlockedConv::run` (input already in the blocked layout), for kernel tuning.
 use std::time::Instant;
 use vanilla_core::kernels::blocked::{to_blocked, BlockedConv};
@@ -14,13 +14,14 @@ fn main() {
     if let Some(i) = a.iter().position(|x| x == "--threads") {
         parallel::set_num_threads(a[i + 1].parse().unwrap());
     }
+    let groups = a.iter().position(|x| x == "--groups").map_or(1, |i| a[i + 1].parse::<usize>().unwrap());
     let mut r = Rng::new(1);
     let x = to_blocked(&Tensor::randn([1, cin, h, w], &mut r));
-    let wt = Tensor::randn([cout, cin, k, k], &mut r);
+    let wt = Tensor::randn([cout, cin / groups, k, k], &mut r);
     let b = Tensor::randn([cout], &mut r);
-    let bc = BlockedConv::new(&wt, &b, &ConvParams::uniform(2, s, p, 1, 1), Act::Relu).unwrap();
+    let bc = BlockedConv::new(&wt, &b, &ConvParams::uniform(2, s, p, 1, groups), Act::Relu).unwrap();
     let (oh, ow) = bc.out_hw(h, w);
-    let flops = 2.0 * (cout * cin * k * k * oh * ow) as f64;
+    let flops = 2.0 * (cout * cin / groups * k * k * oh * ow) as f64;
     for _ in 0..3 {
         bc.run(&x, None);
     }
