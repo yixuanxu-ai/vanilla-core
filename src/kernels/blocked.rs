@@ -118,6 +118,7 @@ pub(crate) trait V8: Copy {
     /// `a * b + c`
     unsafe fn fma(a: Self, b: Self, c: Self) -> Self;
     unsafe fn add(a: Self, b: Self) -> Self;
+    unsafe fn sub(a: Self, b: Self) -> Self;
     /// NaN-propagating max (PyTorch's max-pool semantics).
     unsafe fn max_nan(acc: Self, x: Self) -> Self;
     /// The same activation as [`Act::apply`], lane-wise, NaN behaviour included.
@@ -155,6 +156,10 @@ impl V8 for S8 {
     #[inline(always)]
     unsafe fn add(a: Self, b: Self) -> Self {
         S8(std::array::from_fn(|i| a.0[i] + b.0[i]))
+    }
+    #[inline(always)]
+    unsafe fn sub(a: Self, b: Self) -> Self {
+        S8(std::array::from_fn(|i| a.0[i] - b.0[i]))
     }
     #[inline(always)]
     unsafe fn max_nan(acc: Self, x: Self) -> Self {
@@ -211,6 +216,10 @@ macro_rules! x86_v8 {
             #[inline(always)]
             unsafe fn add(a: Self, b: Self) -> Self {
                 $name(std::arch::x86_64::_mm256_add_ps(a.0, b.0))
+            }
+            #[inline(always)]
+            unsafe fn sub(a: Self, b: Self) -> Self {
+                $name(std::arch::x86_64::_mm256_sub_ps(a.0, b.0))
             }
             #[inline(always)]
             unsafe fn max_nan(acc: Self, x: Self) -> Self {
@@ -389,6 +398,8 @@ pub struct BlockedConv {
     p: [usize; 2],
     d: [usize; 2],
     depthwise: bool,
+    /// Winograd F(2x2, 3x3) filters, for the 3x3 stride-1 convs that take it (see [`wino_fits`]).
+    wino: Option<Vec<f32>>,
     /// Dense groups (each a multiple of 8 channels in and out); 1 for ordinary convs.
     groups: usize,
     pub act: Act,
@@ -449,7 +460,9 @@ impl BlockedConv {
         };
         let mut b = vec![0.0f32; coutb * CB];
         b[..cout].copy_from_slice(&bias.data()[..cout]);
-        Some(BlockedConv { w, bias: b, cin, cout, k: [kh, kw], s: [p.stride[1], p.stride[2]], p: [p.padding[1], p.padding[2]], d: [p.dilation[1], p.dilation[2]], depthwise, groups, act })
+        let (s2, p2, d2) = ([p.stride[1], p.stride[2]], [p.padding[1], p.padding[2]], [p.dilation[1], p.dilation[2]]);
+        let wino = (wino_fits(cin, cout, [kh, kw], s2, p2, d2, p.groups) && !depthwise).then(|| wino_filters(src, cout, cin));
+        Some(BlockedConv { w, bias: b, cin, cout, k: [kh, kw], s: s2, p: p2, d: d2, depthwise, wino, groups, act })
     }
 
     /// Output spatial size for an `h x w` input.
@@ -470,6 +483,11 @@ impl BlockedConv {
         let coutb = self.cout.div_ceil(CB);
         if let Some(r) = residual {
             assert_eq!(r.dims(), [n, self.cout, oh, ow], "blocked conv: residual shape");
+        }
+        if let Some(u) = &self.wino {
+            if wino_wins(isa, self.cin, h, w) {
+                return self.run_wino(isa, u, x, residual);
+            }
         }
         let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
         let cinb_g = if self.depthwise { x.cb() } else { x.cb() / self.groups };
@@ -1242,6 +1260,72 @@ mod tests {
     use super::*;
     use crate::tensor::rng::Rng;
 
+    /// Winograd F(2x2) convs (random sizes, odd ones included; padding 0 and 1; batches; residual; activations), on
+    /// every ISA: within the direct plain path's own error of a float64 direct conv (or 1e-6 of the output's scale).
+    #[test]
+    fn winograd_matches_float64() {
+        let mut r = Rng::new(21);
+        let pick = |r: &mut Rng, v: &[usize]| v[r.below(v.len())];
+        let mut ran = 0;
+        for case in 0..40 {
+            let (n, cin, cout) = (pick(&mut r, &[1, 2, 3]), pick(&mut r, &[16, 24, 64]), pick(&mut r, &[64, 67, 72, 96]));
+            let (h, w) = (pick(&mut r, &[3, 4, 5, 7, 14, 17]), pick(&mut r, &[3, 6, 7, 9, 16]));
+            let pd = pick(&mut r, &[0, 1, 1]);
+            if h + 2 * pd < 3 || w + 2 * pd < 3 {
+                continue;
+            }
+            let act = [Act::None, Act::Relu, Act::Relu6, Act::LeakyRelu(0.1)][r.below(4)];
+            let prm = ConvParams::uniform(2, 1, pd, 1, 1);
+            let x = Tensor::randn([n, cin, h, w], &mut r);
+            let wt = Tensor::randn([cout, cin, 3, 3], &mut r);
+            let b = Tensor::randn([cout], &mut r);
+            let (oh, ow) = (h + 2 * pd - 2, w + 2 * pd - 2);
+            let res = (r.below(2) == 0).then(|| Tensor::randn([n, cout, oh, ow], &mut r));
+            // float64 reference
+            let (xd, wd, bd) = (x.data(), wt.data(), b.data());
+            let mut want = vec![0.0f64; n * cout * oh * ow];
+            for i in 0..n {
+                for o in 0..cout {
+                    for y in 0..oh {
+                        for xx in 0..ow {
+                            let mut s = bd[o] as f64;
+                            for c in 0..cin {
+                                for ky in 0..3 {
+                                    for kx in 0..3 {
+                                        let (iy, ix) = (y as isize + ky as isize - pd as isize, xx as isize + kx as isize - pd as isize);
+                                        if iy >= 0 && ix >= 0 && (iy as usize) < h && (ix as usize) < w {
+                                            s += xd[((i * cin + c) * h + iy as usize) * w + ix as usize] as f64 * wd[((o * cin + c) * 3 + ky) * 3 + kx] as f64;
+                                        }
+                                    }
+                                }
+                            }
+                            let k = ((i * cout + o) * oh + y) * ow + xx;
+                            if let Some(rt) = &res {
+                                s += rt.data()[k] as f64;
+                            }
+                            want[k] = act.apply(s as f32) as f64;
+                        }
+                    }
+                }
+            }
+            let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+            let err = |got: &[f32]| got.iter().zip(&want).map(|(&g, &f)| (g as f64 - f).abs()).fold(0.0, f64::max) / scale;
+            let plain = crate::kernels::conv::conv_forward_fused(&x, &wt, Some(&b), res.as_ref(), &prm, act, None);
+            let ep = err(plain.data());
+            let bc = BlockedConv::new(&wt, &b, &prm, act).unwrap();
+            assert!(bc.wino.is_some(), "case {case}: Winograd should take {cin}->{cout} p{pd}");
+            let rb = res.as_ref().map(to_blocked);
+            for isa in isas() {
+                // the Winograd path itself, on every ISA (run_isa picks it only where it wins)
+                let got = from_blocked(&bc.run_wino(isa, bc.wino.as_ref().unwrap(), &to_blocked(&x), rb.as_ref()));
+                let e = err(got.data());
+                assert!(e <= ep.max(1e-6) * 1.5, "case {case} {isa:?}: n{n} {cin}->{cout} {h}x{w} p{pd} {act:?} res={}: winograd {e:.2e}, direct {ep:.2e}", res.is_some());
+            }
+            ran += 1;
+        }
+        assert!(ran > 30);
+    }
+
     fn isas() -> Vec<Isa> {
         #[allow(unused_mut)] // only x86 adds entries
         let mut v = vec![Isa::Scalar];
@@ -1436,4 +1520,226 @@ pub fn channel_affine(x: &Blocked, scale: &[f32], shift: &[f32], relu: bool) -> 
         }
     });
     Blocked { t, c: x.c }
+}
+
+// ---------------------------------------------------------------------------
+// Winograd F(2x2, 3x3)
+// ---------------------------------------------------------------------------
+
+/// Is Winograd F(2x2, 3x3) used for this conv? 3x3, stride 1, no dilation, one group, padding 0 or 1 on both axes,
+/// input channels whole blocks, at least 64 outputs (fewer leave the transforms unpaid: DenseNet's 128 -> 32).
+/// `VANILLA_WINO=0` turns it off (the direct kernel for every conv).
+fn wino_fits(cin: usize, cout: usize, k: [usize; 2], s: [usize; 2], p: [usize; 2], d: [usize; 2], groups: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VANILLA_WINO").as_deref() != Ok("0"));
+    on && k == [3, 3] && s == [1, 1] && d == [1, 1] && groups == 1 && p[0] == p[1] && p[0] <= 1 && cin % CB == 0 && cin >= 16 && cout >= 64
+}
+
+/// Does Winograd beat the direct kernel here? Measured per ISA (ResNet-18/50 layers): without FMA (AVX, scalar) the
+/// direct kernel is slow enough that it wins on every 3x3 layer; with FMA the direct kernel runs 200-320 GFLOP/s on
+/// Zen 2 and Winograd only wins with deep inputs (>= 256 channels) on maps of at least 14x14.
+fn wino_wins(isa: Isa, cin: usize, h: usize, w: usize) -> bool {
+    match isa {
+        Isa::Avx2Fma => cin >= 256 && h >= 14 && w >= 14,
+        _ => true,
+    }
+}
+
+/// U = G g G^T per (out, in) filter, in f64, as 16 pointwise weight sets `[16][coutb][cinb][8 ic][8 oc]`.
+fn wino_filters(src: &[f32], cout: usize, cin: usize) -> Vec<f32> {
+    let (coutb, cinb) = (cout.div_ceil(CB), cin / CB);
+    let set = coutb * cinb * CB * CB;
+    let mut u = vec![0.0f32; 16 * set];
+    const G: [[f64; 3]; 4] = [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0]];
+    for o in 0..cout {
+        for i in 0..cin {
+            let g = &src[(o * cin + i) * 9..][..9];
+            let mut t = [[0.0f64; 3]; 4]; // G g
+            for a in 0..4 {
+                for j in 0..3 {
+                    t[a][j] = (0..3).map(|k| G[a][k] * g[k * 3 + j] as f64).sum();
+                }
+            }
+            for a in 0..4 {
+                for b in 0..4 {
+                    let v: f64 = (0..3).map(|k| t[a][k] * G[b][k]).sum();
+                    u[(a * 4 + b) * set + (((o / CB) * cinb + i / CB) * CB + i % CB) * CB + o % CB] = v as f32;
+                }
+            }
+        }
+    }
+    u
+}
+
+thread_local! {
+    static WINO_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where the tiles are: `n` images of `th x tw` 2x2 output tiles over an `h x w` input padded by `p`.
+#[derive(Clone, Copy)]
+struct WinoGeo {
+    cinb: usize,
+    coutb: usize,
+    h: usize,
+    w: usize,
+    oh: usize,
+    ow: usize,
+    th: usize,
+    tw: usize,
+    p: usize,
+    tiles: usize,
+}
+
+/// V[xi][cb][t] = (B^T d B)[xi] for tiles t0..t0+cnt of input block cb; V `[16][cinb][tiles][8]`.
+#[inline(always)]
+unsafe fn wino_in<V: V8>(g: &WinoGeo, x: *const f32, v: *mut f32, cb: usize, t0: usize, cnt: usize) {
+    let (h, w) = (g.h as isize, g.w as isize);
+    let vs = g.cinb * g.tiles * CB; // between positions
+    for t in t0..t0 + cnt {
+        let (img, r) = (t / (g.th * g.tw), t % (g.th * g.tw));
+        let (y0, x0) = ((r / g.tw * 2) as isize - g.p as isize, (r % g.tw * 2) as isize - g.p as isize);
+        let plane = x.add((img * g.cinb + cb) * g.h * g.w * CB);
+        let mut d = [[V::zero(); 4]; 4];
+        for (a, row) in d.iter_mut().enumerate() {
+            let yy = y0 + a as isize;
+            if yy < 0 || yy >= h {
+                continue;
+            }
+            for (b, px) in row.iter_mut().enumerate() {
+                let xx = x0 + b as isize;
+                if xx >= 0 && xx < w {
+                    *px = V::ld(plane.add((yy as usize * g.w + xx as usize) * CB));
+                }
+            }
+        }
+        // B^T d (rows d0 - d2, d1 + d2, d2 - d1, d1 - d3), then the same on columns
+        let mut e = [[V::zero(); 4]; 4];
+        for b in 0..4 {
+            e[0][b] = V::sub(d[0][b], d[2][b]);
+            e[1][b] = V::add(d[1][b], d[2][b]);
+            e[2][b] = V::sub(d[2][b], d[1][b]);
+            e[3][b] = V::sub(d[1][b], d[3][b]);
+        }
+        let o = v.add((cb * g.tiles + t) * CB);
+        for (a, er) in e.iter().enumerate() {
+            V::sub(er[0], er[2]).st(o.add((a * 4) * vs));
+            V::add(er[1], er[2]).st(o.add((a * 4 + 1) * vs));
+            V::sub(er[2], er[1]).st(o.add((a * 4 + 2) * vs));
+            V::sub(er[1], er[3]).st(o.add((a * 4 + 3) * vs));
+        }
+    }
+}
+
+/// Y = A^T m A (rows m0 + m1 + m2, m1 - m2 - m3) for tiles t0..t0+cnt of output block ob, from the local M
+/// `[16][nb][tc][8]` (block ob - b0); then bias, residual and activation.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn wino_out<V: V8>(g: &WinoGeo, m: *const f32, ms: usize, bias: *const f32, res: *const f32, out: *mut f32, ob: usize, t0: usize, cnt: usize, act: Act) {
+    let bl = V::ld(bias.add(ob * CB));
+    for j in 0..cnt {
+        let t = t0 + j;
+        let (img, r) = (t / (g.th * g.tw), t % (g.th * g.tw));
+        let (oy, ox) = (r / g.tw * 2, r % g.tw * 2);
+        let mp = m.add(j * CB);
+        let ld = |xi: usize| V::ld(mp.add(xi * ms));
+        let mut q = [[V::zero(); 4]; 2];
+        for b in 0..4 {
+            let (m0, m1, m2, m3) = (ld(b), ld(4 + b), ld(8 + b), ld(12 + b));
+            q[0][b] = V::add(V::add(m0, m1), m2);
+            q[1][b] = V::sub(V::sub(m1, m2), m3);
+        }
+        for (a, qa) in q.iter().enumerate() {
+            let yy = oy + a;
+            if yy >= g.oh {
+                continue;
+            }
+            let ys = [V::add(V::add(qa[0], qa[1]), qa[2]), V::sub(V::sub(qa[1], qa[2]), qa[3])];
+            for (b, y) in ys.into_iter().enumerate() {
+                let xx = ox + b;
+                if xx >= g.ow {
+                    continue;
+                }
+                let o = (((img * g.coutb + ob) * g.oh + yy) * g.ow + xx) * CB;
+                let mut y = V::add(y, bl);
+                if !res.is_null() {
+                    y = V::add(y, V::ld(res.add(o)));
+                }
+                y.act(act).st(out.add(o));
+            }
+        }
+    }
+}
+isa_entry!(wino_in_entry, wino_in, (g: &WinoGeo, x: *const f32, v: *mut f32, cb: usize, t0: usize, cnt: usize));
+isa_entry!(wino_out_entry, wino_out, (g: &WinoGeo, m: *const f32, ms: usize, bias: *const f32, res: *const f32, out: *mut f32, ob: usize, t0: usize, cnt: usize, act: Act));
+
+impl BlockedConv {
+    /// `act(conv(x) + bias + residual)` by Winograd F(2x2, 3x3). Phase A: V = B^T d B of every input tile. Phase B,
+    /// a task per (two output blocks, run of tiles): the 16 pointwise GEMMs (the 1x1 kernel) into a local M, then
+    /// Y = A^T M A. Each task reads its slice of the transformed filters once.
+    fn run_wino(&self, isa: Isa, u: &[f32], x: &Blocked, residual: Option<&Blocked>) -> Blocked {
+        let (n, h, w, cinb) = (x.n(), x.h(), x.w(), x.cb());
+        let p = self.p[0];
+        let (oh, ow) = (h + 2 * p - 2, w + 2 * p - 2);
+        let coutb = self.cout.div_ceil(CB);
+        let (th, tw) = (oh.div_ceil(2), ow.div_ceil(2));
+        let tiles = n * th * tw;
+        let g = WinoGeo { cinb, coutb, h, w, oh, ow, th, tw, p, tiles };
+        let mut v = vec![0.0f32; 16 * cinb * tiles * CB];
+        let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
+        let vp = SyncPtr(v.as_mut_ptr());
+        let tin = 64;
+        let ichunks = tiles.div_ceil(tin);
+        parallel_for(cinb * ichunks, |i| {
+            let (cb, c) = (i / ichunks, i % ichunks);
+            let t0 = c * tin;
+            // SAFETY: each task writes its own tiles of one input block
+            unsafe { wino_in_entry(isa, &g, xp.get(), vp.get(), cb, t0, tin.min(tiles - t0)) };
+        });
+        // phase B: tasks of two output blocks and a run of tiles (a multiple of the 6-pixel GEMM tile)
+        let pairs = coutb.div_ceil(2);
+        let mut nch = tiles.div_ceil(120).max(1);
+        let want = 2 * num_threads();
+        if pairs * nch < want {
+            nch = want.div_ceil(pairs).min(tiles.div_ceil(6)).max(1);
+        }
+        let tc = tiles.div_ceil(nch).div_ceil(6) * 6;
+        let nch = tiles.div_ceil(tc);
+        let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
+        let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
+        let op = SyncPtr(out.data_mut().as_mut_ptr());
+        let up = crate::runtime::parallel::SyncConstPtr(u.as_ptr());
+        let zeros = vec![0.0f32; coutb * CB];
+        let zp = crate::runtime::parallel::SyncConstPtr(zeros.as_ptr());
+        let bp = crate::runtime::parallel::SyncConstPtr(self.bias.as_ptr());
+        let vcp = crate::runtime::parallel::SyncConstPtr(v.as_ptr());
+        let set = coutb * cinb * CB * CB;
+        let ws_f = cinb * CB * CB;
+        let gg = Geo { cinb, h: 1, w: tiles, oh: 1, ow: tc, k: [1, 1], s: [1, 1], p: [0, 0], d: [1, 1] };
+        let act = self.act;
+        parallel_for(pairs * nch, |i| {
+            let (pr, c) = (i / nch, i % nch);
+            let (b0, t0) = (pr * 2, c * tc);
+            let nb = (coutb - b0).min(2);
+            let cnt = tc.min(tiles - t0);
+            WINO_SCRATCH.with(|sc| {
+                let mut sc = sc.borrow_mut();
+                let need = 16 * 2 * tc * CB;
+                if sc.len() < need {
+                    sc.resize(need, 0.0);
+                }
+                let mb = sc.as_mut_ptr();
+                let ms = nb * tc * CB; // between positions in the local M
+                // SAFETY: V, U and the local M; each task writes its own blocks and tiles of the output
+                unsafe {
+                    for xi in 0..16 {
+                        pw_entry(isa, &gg, nb, vcp.get().add((xi * cinb * tiles + t0) * CB), up.get().add(xi * set + b0 * ws_f), ws_f, zp.get(), std::ptr::null(), mb.add(xi * ms), cnt, Act::None);
+                    }
+                    for k in 0..nb {
+                        wino_out_entry(isa, &g, mb.add(k * tc * CB), ms, bp.get(), rp.get(), op.get(), b0 + k, t0, cnt, act);
+                    }
+                }
+            });
+        });
+        Blocked { t: out, c: self.cout }
+    }
 }
