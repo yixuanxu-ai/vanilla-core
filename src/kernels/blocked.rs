@@ -1144,7 +1144,7 @@ pub fn upsample(x: &Blocked, fh: usize, fw: usize) -> Blocked {
 
 /// Can [`max_pool`] run these parameters? (2-d, floor mode.)
 pub fn pool_supported(p: &PoolParams) -> bool {
-    !p.ceil_mode && p.kernel[0] == 1 && p.padding[1] < p.kernel[1] && p.padding[2] < p.kernel[2]
+    p.kernel[0] == 1 && p.padding[1] < p.kernel[1] && p.padding[2] < p.kernel[2]
 }
 
 /// Max pooling (NaN-propagating, like PyTorch).
@@ -1156,8 +1156,9 @@ pub(crate) fn max_pool_isa(isa: Isa, x: &Blocked, p: &PoolParams) -> Blocked {
     assert!(pool_supported(p));
     let (n, cb, h, w) = (x.n(), x.cb(), x.h(), x.w());
     let (k, s, pd) = ([p.kernel[1], p.kernel[2]], [p.stride[1], p.stride[2]], [p.padding[1], p.padding[2]]);
-    let oh = (h + 2 * pd[0] - k[0]) / s[0] + 1;
-    let ow = (w + 2 * pd[1] - k[1]) / s[1] + 1;
+    // output size as the plain path computes it (ceil mode included); windows past the edge are clipped to the input
+    let od = crate::kernels::pool::pool_out_dims(&[n, x.c, 1, h, w], p);
+    let (oh, ow) = (od[3], od[4]);
     let mut out = Tensor::empty([n, cb, oh, ow, CB]);
     let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
     let op = SyncPtr(out.data_mut().as_mut_ptr());
@@ -1175,10 +1176,29 @@ pub(crate) fn max_pool_isa(isa: Isa, x: &Blocked, p: &PoolParams) -> Blocked {
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn pool_rows<V: V8>(src: *const f32, dst: *mut f32, h: usize, w: usize, ow: usize, k: [usize; 2], s: [usize; 2], pd: [usize; 2], r0: usize, r1: usize) {
+    // columns whose window is whole: no clipping per output (the same taps in the same order)
+    let (il, ir) = interior(ow, k[1], s[1], pd[1], 1, w);
     for r in r0..r1 {
         let (ylo, yhi) = tap_range((r * s[0]) as isize - pd[0] as isize, k[0], 1, h);
         let y0 = r * s[0] + ylo - pd[0];
+        let ny = yhi - ylo;
+        if k[1] == 3 {
+            for c in il..ir {
+                let x0 = c * s[1] - pd[1];
+                let mut m = V::set1(f32::NEG_INFINITY);
+                for y in y0..y0 + ny {
+                    let p = src.add((y * w + x0) * CB);
+                    m = V::max_nan(m, V::ld(p));
+                    m = V::max_nan(m, V::ld(p.add(CB)));
+                    m = V::max_nan(m, V::ld(p.add(2 * CB)));
+                }
+                m.st(dst.add((r * ow + c) * CB));
+            }
+        }
         for c in 0..ow {
+            if k[1] == 3 && c >= il && c < ir {
+                continue;
+            }
             let (xlo, xhi) = tap_range((c * s[1]) as isize - pd[1] as isize, k[1], 1, w);
             let x0 = c * s[1] + xlo - pd[1];
             let mut m = V::set1(f32::NEG_INFINITY);
@@ -1328,4 +1348,35 @@ mod tests {
             assert!(got.allclose(&want, 1e-6, 1e-6));
         }
     }
+}
+
+/// Channel concat of blocked activations that are each a whole number of blocks (same n, h, w): per image, the inputs'
+/// block runs one after another.
+pub fn concat(xs: &[&Blocked]) -> Blocked {
+    let (n, h, w) = (xs[0].n(), xs[0].h(), xs[0].w());
+    debug_assert!(xs.iter().all(|b| b.c % CB == 0 && (b.n(), b.h(), b.w()) == (n, h, w)));
+    let cb: usize = xs.iter().map(|b| b.cb()).sum();
+    let plane = h * w * CB;
+    let mut t = Tensor::empty([n, cb, h, w, CB]);
+    let out = SyncPtr(t.data_mut().as_mut_ptr());
+    let srcs: Vec<&[f32]> = xs.iter().map(|b| b.t.data()).collect();
+    // one task per (image, input)
+    let jobs: Vec<(usize, usize, usize)> = (0..n)
+        .flat_map(|i| {
+            let mut at = 0;
+            xs.iter().enumerate().map(move |(k, b)| {
+                let j = (i, k, at);
+                at += b.cb();
+                j
+            }).collect::<Vec<_>>()
+        })
+        .collect();
+    parallel_for(jobs.len(), |j| {
+        let (i, k, at) = jobs[j];
+        let len = xs[k].cb() * plane;
+        let src = &srcs[k][i * len..(i + 1) * len];
+        // SAFETY: each job writes its own range of the output
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out.get().add((i * cb + at) * plane), len) };
+    });
+    Blocked { t, c: cb * CB }
 }

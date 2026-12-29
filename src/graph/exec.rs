@@ -765,6 +765,18 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             }
         }
         Kern::Concat(axis) => {
+            // blocked inputs along channels, each a whole number of blocks (no padding lanes): one copy per image, the
+            // same values as the plain concat re-blocked
+            let fs: Vec<_> = ins.iter().map(|s| get(vals, s)).collect();
+            let all_blocked = fs.iter().all(|f| matches!(&**f, Feat::Blocked(b) if b.c % blocked::CB == 0));
+            if all_blocked && axis_of(*axis, 4).ok() == Some(1) {
+                let bs: Vec<&Blocked> = fs.iter().map(|f| match &**f { Feat::Blocked(b) => b, _ => unreachable!() }).collect();
+                let (n, h, w) = (bs[0].n(), bs[0].h(), bs[0].w());
+                if bs.iter().all(|b| (b.n(), b.h(), b.w()) == (n, h, w)) {
+                    return Ok(Feat::Blocked(blocked::concat(&bs)));
+                }
+            }
+            drop(fs);
             let ts: Vec<Tensor> = ins.iter().map(|s| plain(vals, s)).collect();
             let a = axis_of(*axis, ts[0].ndim())?;
             Feat::Plain(concat(&ts, a)?)
