@@ -134,7 +134,21 @@ fn main() {
             let r = io::load(&args[2]).unwrap();
             let get = |n: &str| r.iter().find(|(k, _)| k == n).unwrap().1.clone();
             let (x, t32, t64) = (get("input"), get("torch32"), get("torch64"));
-            let y = m.run1(&x).unwrap();
+            // several outputs: each flattened per image, joined in order (the reference is stored the same way)
+            let ys = m.run(std::slice::from_ref(&x)).unwrap();
+            let y = if ys.len() == 1 {
+                ys.into_iter().next().unwrap()
+            } else {
+                let n = x.dim(0);
+                let per: Vec<usize> = ys.iter().map(|t| t.numel() / n).collect();
+                let mut d = Vec::with_capacity(n * per.iter().sum::<usize>());
+                for i in 0..n {
+                    for (t, &k) in ys.iter().zip(&per) {
+                        d.extend_from_slice(&t.data()[i * k..(i + 1) * k]);
+                    }
+                }
+                Tensor::from_vec(d, [n, per.iter().sum::<usize>()])
+            };
             let (va, vr, vag, rows) = compare(&y, &t64);
             let (ta, tr, tag, _) = compare(&t32, &t64);
             let (xa, _, xag, _) = compare(&y, &t32);
