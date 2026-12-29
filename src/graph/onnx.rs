@@ -540,6 +540,29 @@ fn lower(ctx: &mut Ctx, n: &ONode) -> Result<()> {
             check_auto_pad(n)?;
             Op::Conv { strides: us(attr_ints(n, "strides"))?, pads: us(attr_ints(n, "pads"))?, dilations: us(attr_ints(n, "dilations"))?, groups: attr_i(n, "group", 1) as usize, act: super::Act::None }
         }
+        "ConvTranspose" => {
+            check_auto_pad(n)?;
+            if attr_i(n, "group", 1) != 1 {
+                return Err(format!("{}: grouped ConvTranspose is not supported yet", n.name));
+            }
+            if n.attrs.contains_key("output_shape") {
+                return Err(format!("{}: ConvTranspose with output_shape is not supported yet (give pads instead)", n.name));
+            }
+            let two = |v: Vec<i64>, d: i64| -> Result<Vec<i64>> {
+                match v.len() {
+                    0 => Ok(vec![d, d]),
+                    2 => Ok(v),
+                    _ => Err(format!("{}: ConvTranspose is supported in 2-d only", n.name)),
+                }
+            };
+            let (s, d, op) = (two(attr_ints(n, "strides"), 1)?, two(attr_ints(n, "dilations"), 1)?, two(attr_ints(n, "output_padding"), 0)?);
+            let pads = attr_ints(n, "pads");
+            let pads = if pads.is_empty() { vec![0; 4] } else { pads };
+            if pads.len() != 4 || pads.iter().chain(&op).chain(&s).chain(&d).any(|&v| v < 0) || s.contains(&0) || d.contains(&0) {
+                return Err(format!("{}: bad ConvTranspose attributes", n.name));
+            }
+            Op::ConvTranspose { strides: us(s)?, dilations: us(d)?, crop: vec![pads[0], pads[1], pads[2] - op[0], pads[3] - op[1]], act: super::Act::None }
+        }
         "BatchNormalization" => Op::BatchNorm { eps: attr_f(n, "epsilon", 1e-5) },
         "Relu" => Op::Relu,
         "LeakyRelu" => Op::LeakyRelu { alpha: attr_f(n, "alpha", 0.01) },
@@ -922,6 +945,21 @@ pub fn export(g: &Graph) -> Result<Vec<u8>> {
                 };
                 if *act != super::Act::None {
                     ex.act(&format!("{name}.act"), *act, &pre, out);
+                }
+            }
+            Op::ConvTranspose { strides, dilations, crop, act } => {
+                if crop[0] < 0 || crop[1] < 0 {
+                    return Err(format!("{name}: a negative leading crop has no ONNX form"));
+                }
+                let pads = vec![crop[0], crop[1], crop[2].max(0), crop[3].max(0)];
+                let attrs = vec![("strides", A::Is(us(strides))), ("dilations", A::Is(us(dilations))), ("pads", A::Is(pads)), ("output_padding", A::Is(vec![(-crop[2]).max(0), (-crop[3]).max(0)]))];
+                let conv_in: Vec<&str> = ins[..ins.len().min(3)].iter().copied().filter(|s| !s.is_empty()).collect();
+                if *act == super::Act::None {
+                    ex.node("ConvTranspose", name, &conv_in, &[out], &attrs);
+                } else {
+                    let c = ex.fresh(out);
+                    ex.node("ConvTranspose", name, &conv_in, &[&c], &attrs);
+                    ex.act(&format!("{name}.act"), *act, &c, out);
                 }
             }
             Op::Linear { act } => {

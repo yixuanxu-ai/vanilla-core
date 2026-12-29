@@ -28,6 +28,10 @@ use std::fmt::Write as _;
 pub enum Op {
     /// `act(conv(x, w) + bias + residual)`; inputs: x, w, [bias], [residual]
     Conv { strides: Vec<usize>, pads: Vec<usize>, dilations: Vec<usize>, groups: usize, act: Act },
+    /// 2-d transposed conv, `act(convT(x, w) + bias)`, `w: [cin, cout, kh, kw]`; inputs: x, w, [bias]. The full
+    /// output (`(in - 1) * s + d * (k - 1) + 1`) is cropped by `crop` = top, left, bottom, right; a negative value
+    /// adds rows or columns that hold only the bias (ONNX's output_padding).
+    ConvTranspose { strides: Vec<usize>, dilations: Vec<usize>, crop: Vec<i64>, act: Act },
     /// `act(x @ w^T + bias)`, `w: [out, in]`; inputs: x, w, [bias]
     Linear { act: Act },
     /// `x * scale[c] + shift[c]` over channel axis 1, optional ReLU; inputs: x, scale, shift
@@ -170,6 +174,7 @@ impl Graph {
             let n = node.inputs.len();
             let (lo, hi) = match &node.op {
                 Op::Conv { .. } => (2, 4),
+                Op::ConvTranspose { .. } => (2, 3),
                 Op::Linear { .. } | Op::Gemm { .. } => (2, 3),
                 Op::Affine { .. } => (3, 3),
                 Op::BatchNorm { .. } => (5, 5),
@@ -181,7 +186,7 @@ impl Graph {
                 return e(format!("takes {lo}..={hi} inputs, has {n}"));
             }
             let required = match &node.op {
-                Op::Conv { .. } | Op::Linear { .. } | Op::Gemm { .. } => 2,
+                Op::Conv { .. } | Op::ConvTranspose { .. } | Op::Linear { .. } | Op::Gemm { .. } => 2,
                 _ => n,
             };
             if node.inputs[..required].iter().any(String::is_empty) {
@@ -202,6 +207,17 @@ impl Graph {
                     }
                     if n == 4 && node.inputs[2].is_empty() {
                         return e("a residual needs a bias input".into());
+                    }
+                }
+                Op::ConvTranspose { strides, dilations, crop, act } => {
+                    if strides.len() != 2 || dilations.len() != 2 || crop.len() != 4 {
+                        return e(format!("transposed conv is 2-d: strides {strides:?} / dilations {dilations:?} / crop {crop:?}"));
+                    }
+                    if strides.contains(&0) || dilations.contains(&0) {
+                        return e("zero stride or dilation".into());
+                    }
+                    if let Act::LeakyRelu(a) = act {
+                        finite(*a, "leaky slope")?;
                     }
                 }
                 Op::MaxPool { kernel, strides, pads, .. } | Op::AvgPool { kernel, strides, pads, .. } => {
@@ -271,6 +287,7 @@ impl Op {
     pub fn name(&self) -> &'static str {
         match self {
             Op::Conv { .. } => "Conv",
+            Op::ConvTranspose { .. } => "ConvTranspose",
             Op::Linear { .. } => "Linear",
             Op::Affine { .. } => "Affine",
             Op::BatchNorm { .. } => "BatchNorm",
@@ -312,6 +329,9 @@ impl Op {
         match self {
             Op::Conv { strides, pads, dilations, groups, act } => {
                 let _ = write!(w, " s={} p={} d={} g={groups} act={act:?}", list(strides), list(pads), list(dilations));
+            }
+            Op::ConvTranspose { strides, dilations, crop, act } => {
+                let _ = write!(w, " s={} d={} crop={crop:?} act={act:?}", list(strides), list(dilations));
             }
             Op::Linear { act } => {
                 let _ = write!(w, " act={act:?}");

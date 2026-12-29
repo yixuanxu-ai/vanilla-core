@@ -210,6 +210,16 @@ fn encode_op(op: &Op, w: &mut Wr) -> io::Result<u8> {
             w.act(*act);
             1
         }
+        Op::ConvTranspose { strides, dilations, crop, act } => {
+            w.usizes(strides)?;
+            w.usizes(dilations)?;
+            w.len8(crop.len(), "crop values")?;
+            for &c in crop {
+                w.i64(c);
+            }
+            w.act(*act);
+            5
+        }
         Op::Linear { act } => {
             w.act(*act);
             2
@@ -333,6 +343,11 @@ fn decode_op(code: u8, r: &mut Rd) -> io::Result<Op> {
     Ok(match code {
         1 => Op::Conv { strides: r.usizes()?, pads: r.usizes()?, dilations: r.usizes()?, groups: r.u32()? as usize, act: r.act()? },
         2 => Op::Linear { act: r.act()? },
+        5 => {
+            let (strides, dilations) = (r.usizes()?, r.usizes()?);
+            let n = r.u8()? as usize;
+            Op::ConvTranspose { strides, dilations, crop: (0..n).map(|_| r.i64()).collect::<io::Result<_>>()?, act: r.act()? }
+        }
         3 => Op::Affine { relu: flag(r)? },
         4 => Op::BatchNorm { eps: r.f32()? },
         10 => Op::Relu,

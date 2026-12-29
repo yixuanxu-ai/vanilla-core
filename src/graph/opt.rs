@@ -129,6 +129,17 @@ pub fn optimize(g: &Graph) -> Result<Graph> {
                     n.inputs.push(b);
                 }
             }
+            Op::ConvTranspose { .. } => {
+                let wt = w.get(&n.inputs[1], &n.name)?;
+                if wt.ndim() != 4 {
+                    return Err(format!("{}: transposed conv weight must be 4-d", n.name));
+                }
+                if n.inputs.len() < 3 || n.inputs[2].is_empty() {
+                    let b = w.add(&format!("{}.bias", n.name), Tensor::zeros([wt.dim(1)]));
+                    n.inputs.truncate(2);
+                    n.inputs.push(b);
+                }
+            }
             Op::Gemm { alpha, beta, trans_a: false, trans_b } if alpha == 1.0 && w.map.get(&n.inputs[1]).is_some_and(|t| t.ndim() == 2) => {
                 let b0 = w.get(&n.inputs[1], &n.name)?;
                 let out = if trans_b { b0.dim(0) } else { b0.dim(1) };
@@ -243,6 +254,31 @@ pub fn optimize(g: &Graph) -> Result<Graph> {
                             pn.inputs[2] = w.add(&format!("{name}.bias"), fb);
                             absorbed = Some(p);
                         }
+                    } else if let Op::ConvTranspose { act: Act::None, .. } = pn.op {
+                        // w: [cin, cout, kh, kw]: the output channel is axis 1. The bias-only border (negative crop)
+                        // goes through the batch norm as the folded bias does.
+                        let (cw, cb) = (w.get(&pn.inputs[1], &pn.name)?, w.get(&pn.inputs[2], &pn.name)?);
+                        if pn.inputs.len() == 3 && cw.ndim() == 4 && cw.dim(1) == c {
+                            let k = cw.dim(2) * cw.dim(3);
+                            let (mut fw, mut fb) = (cw.clone(), cb.clone());
+                            {
+                                let (wd, bd) = (fw.data_mut(), fb.data_mut());
+                                for ci in 0..cw.dim(0) {
+                                    for ch in 0..c {
+                                        for v in &mut wd[(ci * c + ch) * k..(ci * c + ch + 1) * k] {
+                                            *v = (*v as f64 * s[ch]) as f32;
+                                        }
+                                    }
+                                }
+                                for ch in 0..c {
+                                    bd[ch] = ((cb.data()[ch] as f64 - t[2].data()[ch] as f64) * s[ch] + t[1].data()[ch] as f64) as f32;
+                                }
+                            }
+                            let name = pn.name.clone();
+                            pn.inputs[1] = w.add(&format!("{name}.weight"), fw);
+                            pn.inputs[2] = w.add(&format!("{name}.bias"), fb);
+                            absorbed = Some(p);
+                        }
                     }
                 }
                 if absorbed.is_none() {
@@ -271,7 +307,7 @@ pub fn optimize(g: &Graph) -> Result<Graph> {
                 let a = act_of(op).unwrap();
                 if let Some(p) = prod(0, &nodes) {
                     match &mut nodes[p].as_mut().unwrap().op {
-                        Op::Conv { act: act @ Act::None, .. } | Op::Linear { act: act @ Act::None } => {
+                        Op::Conv { act: act @ Act::None, .. } | Op::ConvTranspose { act: act @ Act::None, .. } | Op::Linear { act: act @ Act::None } => {
                             *act = a;
                             absorbed = Some(p);
                         }

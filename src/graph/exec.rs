@@ -79,6 +79,8 @@ impl Unary {
 enum Kern {
     /// inputs: x, [residual]
     Conv { fc: Box<FusedConv>, pad: Option<(Vec<usize>, Vec<usize>)>, residual: bool },
+    /// `act(crop(convT(x, w)) + b)`, `w: [cin, cout, kh, kw]`; `wflip` for stride 1 (prepared at load)
+    ConvTranspose { w: Tensor, wflip: Option<Tensor>, b: Vec<f32>, s: [usize; 2], d: [usize; 2], crop: [i64; 4], act: Act },
     Affine { scale: Vec<f32>, shift: Vec<f32>, relu: bool },
     Unary(Unary),
     MaxPool { p: PoolParams, pad: Option<(Vec<usize>, Vec<usize>)> },
@@ -212,6 +214,7 @@ impl Model {
             // inputs that are prepared at load time (weights of convs, linears, affines)
             let runtime_ins: Vec<String> = match &n.op {
                 Op::Conv { .. } => std::iter::once(n.inputs[0].clone()).chain(n.inputs.get(3).cloned()).collect(),
+                Op::ConvTranspose { .. } => n.inputs[..1].to_vec(),
                 Op::Linear { .. } | Op::Affine { .. } => n.inputs[..1].to_vec(),
                 _ => n.inputs.clone(),
             };
@@ -235,6 +238,15 @@ impl Model {
                         return Err(format!("{}: bad conv weight/bias/groups", n.name));
                     }
                     Kern::Conv { fc: Box::new(FusedConv::from_parts(wt, b, p, act)), pad, residual: n.inputs.len() > 3 }
+                }
+                Op::ConvTranspose { strides, dilations, crop, act } => {
+                    let (wt, b) = (w(&n.inputs[1], &n.name)?, w(&n.inputs[2], &n.name)?);
+                    if wt.ndim() != 4 || b.numel() != wt.dim(1) || strides.len() != 2 || dilations.len() != 2 || crop.len() != 4 {
+                        return Err(format!("{}: bad transposed conv weight/bias/attributes", n.name));
+                    }
+                    let s = [strides[0], strides[1]];
+                    let wflip = (s == [1, 1]).then(|| conv::flip_transpose_weights(&wt, 1));
+                    Kern::ConvTranspose { w: wt, wflip, b: b.to_vec(), s, d: [dilations[0], dilations[1]], crop: [crop[0], crop[1], crop[2], crop[3]], act }
                 }
                 Op::Affine { relu } => Kern::Affine { scale: w(&n.inputs[1], &n.name)?.to_vec(), shift: w(&n.inputs[2], &n.name)?.to_vec(), relu },
                 Op::Linear { act } => {
@@ -341,6 +353,7 @@ fn describe(k: &Kern) -> String {
         {
             match k {
                 Kern::Conv { fc, residual, pad, .. } => format!("Conv{:?} act={:?}{}{}{}", fc.weight.dims(), fc.act, if *residual { " +residual" } else { "" }, if fc.has_blocked() { " [blocked]" } else { "" }, if pad.is_some() { " +pad" } else { "" }),
+                Kern::ConvTranspose { w, s, crop, act, .. } => format!("ConvTranspose{:?} s={s:?} crop={crop:?} act={act:?}", w.dims()),
                 Kern::Affine { relu, .. } => format!("ChannelAffine relu={relu}"),
                 Kern::Unary(u) => format!("{u:?}"),
                 Kern::MaxPool { .. } => "MaxPool".into(),
@@ -540,6 +553,38 @@ fn get<'a>(vals: &'a [Option<Feat>], s: &'a Src) -> std::borrow::Cow<'a, Feat> {
     }
 }
 
+/// `act(full[.., t.., l..] + b[c])` cropped to `[n, c, H - t - bo, W - l - r]`; past `full` (a negative crop) only
+/// the bias, as ONNX's output_padding.
+fn conv_transpose_finish(full: &Tensor, b: &[f32], crop: [i64; 4], act: Act) -> Result<Tensor> {
+    let (n, c, fh, fw) = (full.dim(0), full.dim(1), full.dim(2) as i64, full.dim(3) as i64);
+    let [t, l, bo, r] = crop;
+    let (oh, ow) = (fh - t - bo, fw - l - r);
+    if oh <= 0 || ow <= 0 {
+        return Err(format!("transposed conv crop {crop:?} leaves nothing of {fh}x{fw}"));
+    }
+    let (oh, ow) = (oh as usize, ow as usize);
+    let mut out = Tensor::empty([n, c, oh, ow]);
+    let (src, dst) = (crate::runtime::parallel::SyncConstPtr(full.as_ptr()), crate::runtime::parallel::SyncPtr(out.data_mut().as_mut_ptr()));
+    crate::runtime::parallel::parallel_for(n * c, |pl| {
+        let bias = b[pl % c];
+        // SAFETY: plane `pl` of each tensor, read or written by this task only
+        let (s, o) = unsafe { (std::slice::from_raw_parts(src.get().add(pl * (fh * fw) as usize), (fh * fw) as usize), std::slice::from_raw_parts_mut(dst.get().add(pl * oh * ow), oh * ow)) };
+        for y in 0..oh {
+            let sy = y as i64 + t;
+            let row = &mut o[y * ow..(y + 1) * ow];
+            if sy < 0 || sy >= fh {
+                row.fill(act.apply(bias));
+                continue;
+            }
+            for (xx, v) in row.iter_mut().enumerate() {
+                let sx = xx as i64 + l;
+                *v = act.apply(if sx < 0 || sx >= fw { bias } else { s[(sy * fw + sx) as usize] + bias });
+            }
+        }
+    });
+    Ok(out)
+}
+
 fn plain(vals: &[Option<Feat>], s: &Src) -> Tensor {
     get(vals, s).to_plain()
 }
@@ -714,6 +759,15 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             } else {
                 fc.run_feat_ref(&x, None)
             }
+        }
+        Kern::ConvTranspose { w, wflip, b, s, d, crop, act } => {
+            let x = plain(vals, &ins[0]);
+            if x.ndim() != 4 || x.dim(1) != w.dim(0) {
+                return Err(format!("transposed conv input {:?} does not match weight {:?}", x.dims(), w.dims()));
+            }
+            let epi = (*crop == [0; 4]).then_some((&b[..], *act));
+            let (full, done) = conv::conv_transpose_full(&x, w, *s, *d, wflip.as_ref(), epi);
+            Feat::Plain(if done { full } else { conv_transpose_finish(&full, b, *crop, *act)? })
         }
         Kern::Affine { scale, shift, relu } => {
             if let Feat::Blocked(b) = &*get(vals, &ins[0]) {
@@ -1039,6 +1093,86 @@ mod tests {
                     }
                 }
                 assert!((y.data()[a * 4 + c] as f64 - s / 15.0).abs() < 1e-6);
+            }
+        }
+    }
+
+    /// Transposed convs (kernels 1-4, strides 1-3, dilations, crops incl. negative = bias-only border) followed by a
+    /// batch norm and ReLU: folded into one step, through .vn and the ONNX writer/reader, against a float64
+    /// transposed conv written out from its definition.
+    #[test]
+    fn conv_transpose_matches_float64() {
+        let mut rng = Rng::new(9);
+        let nd = |name: &str, op: Op, ins: &[&str], out: &str| Node { name: name.into(), op, inputs: ins.iter().map(|s| s.to_string()).collect(), outputs: vec![out.into()] };
+        // (k, s, d, crop t l b r)
+        let cases = [(2, 2, 1, [0, 0, 0, 0]), (4, 2, 1, [1, 1, 1, 1]), (3, 2, 1, [1, 1, 0, 0]), (3, 1, 1, [1, 1, 1, 1]), (3, 2, 2, [0, 0, 0, 0]), (1, 3, 1, [0, 0, -2, -2]), (3, 2, 1, [1, 1, 0, -1]), (5, 1, 1, [2, 1, 2, 3])];
+        for (ci, &(k, s, d, crop)) in cases.iter().enumerate() {
+            let (n, cin, cout, h, w) = (2, 8, 5, 7, 6);
+            let x = Tensor::randn([n, cin, h, w], &mut rng);
+            let wt = Tensor::randn([cin, cout, k, k], &mut rng);
+            let b = Tensor::randn([cout], &mut rng);
+            let (g1, b1, m1) = (Tensor::rand_uniform([cout], 0.5, 1.5, &mut rng), Tensor::randn([cout], &mut rng), Tensor::randn([cout], &mut rng));
+            let v1 = Tensor::rand_uniform([cout], 0.5, 2.0, &mut rng);
+            let g = Graph {
+                inputs: vec![("x".into(), vec![-1, cin as i64, h as i64, w as i64])],
+                outputs: vec!["y".into()],
+                nodes: vec![
+                    nd("t", Op::ConvTranspose { strides: vec![s, s], dilations: vec![d, d], crop: crop.to_vec(), act: Act::None }, &["x", "w", "b"], "a"),
+                    nd("bn", Op::BatchNorm { eps: 1e-5 }, &["a", "g1", "b1", "m1", "v1"], "c"),
+                    nd("r", Op::Relu, &["c"], "y"),
+                ],
+                weights: vec![("w".into(), wt.clone()), ("b".into(), b.clone()), ("g1".into(), g1.clone()), ("b1".into(), b1.clone()), ("m1".into(), m1.clone()), ("v1".into(), v1.clone())],
+                meta: vec![],
+                quant: vec![],
+            };
+            // float64 reference
+            let (fh, fw) = ((h - 1) * s + d * (k - 1) + 1, (w - 1) * s + d * (k - 1) + 1);
+            let mut full = vec![0.0f64; n * cout * fh * fw];
+            for i in 0..n {
+                for c in 0..cin {
+                    for iy in 0..h {
+                        for ix in 0..w {
+                            let xv = x.data()[((i * cin + c) * h + iy) * w + ix] as f64;
+                            for o in 0..cout {
+                                for ky in 0..k {
+                                    for kx in 0..k {
+                                        full[((i * cout + o) * fh + iy * s + ky * d) * fw + ix * s + kx * d] += xv * wt.data()[((c * cout + o) * k + ky) * k + kx] as f64;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let [t, l, bo, r] = crop;
+            let (oh, ow) = ((fh as i64 - t - bo) as usize, (fw as i64 - l - r) as usize);
+            let mut want = vec![0.0f64; n * cout * oh * ow];
+            for i in 0..n {
+                for o in 0..cout {
+                    let bn = |v: f64| (((v - m1.data()[o] as f64) / (v1.data()[o] as f64 + 1e-5).sqrt()) * g1.data()[o] as f64 + b1.data()[o] as f64).max(0.0);
+                    for y in 0..oh {
+                        for xx in 0..ow {
+                            let (sy, sx) = (y as i64 + t, xx as i64 + l);
+                            let inside = sy >= 0 && sx >= 0 && (sy as usize) < fh && (sx as usize) < fw;
+                            let v = if inside { full[((i * cout + o) * fh + sy as usize) * fw + sx as usize] } else { 0.0 } + b.data()[o] as f64;
+                            want[((i * cout + o) * oh + y) * ow + xx] = bn(v);
+                        }
+                    }
+                }
+            }
+            let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+            let check = |m: &Model, what: &str| {
+                let got = m.run1(&x).unwrap();
+                assert_eq!(got.dims(), &[n, cout, oh, ow], "case {ci} {what}");
+                let e = got.data().iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0, f64::max) / scale;
+                assert!(e < 2e-6, "case {ci} (k{k} s{s} d{d} crop {crop:?}) {what}: rel err {e:.2e}");
+            };
+            let m = through_vn(&g);
+            assert_eq!(m.num_steps(), 1, "case {ci}: batch norm and ReLU folded into the transposed conv\n{}", m.summary());
+            check(&m, "vn");
+            if crop[0] >= 0 && crop[1] >= 0 {
+                let onnx = crate::graph::onnx::export(&crate::graph::opt::optimize(&g).unwrap()).unwrap();
+                check(&Model::new(&crate::graph::onnx::import(&onnx).unwrap()).unwrap(), "onnx");
             }
         }
     }

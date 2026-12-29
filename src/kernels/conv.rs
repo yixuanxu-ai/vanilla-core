@@ -674,6 +674,77 @@ pub fn conv_backward(x: &Tensor, w: &Tensor, dy: &Tensor, p: &ConvParams, need_d
     ConvGrads { dx, dw, db }
 }
 
+/// A 2-d transposed convolution, uncropped: `x: [n, c, h, w]`, `w: [c, cout, kh, kw]` (as a conv weight, `c`
+/// outputs and `cout` inputs), out `[n, cout, (h - 1) * s + d * (kh - 1) + 1, ...]`: the input gradient of the conv
+/// with weight `w` at `dy = x` (padding 0, groups 1). `wflip` is `flip_transpose_weights(w, 1)`, used at stride 1
+/// (a plain conv then); other strides run `W^T * x` and col2im.
+/// `epi`: bias and activation applied on the way out, only by the kernel == stride path (where every output is one
+/// GEMM result); returns whether it was applied.
+pub fn conv_transpose_full(x: &Tensor, w: &Tensor, stride: [usize; 2], dilation: [usize; 2], wflip: Option<&Tensor>, epi: Option<(&[f32], crate::kernels::gemm::Act)>) -> (Tensor, bool) {
+    assert!(x.ndim() == 4 && w.ndim() == 4 && x.dim(1) == w.dim(0), "conv_transpose: x {:?}, w {:?}", x.dims(), w.dims());
+    let (n, h, wd) = (x.dim(0), x.dim(2), x.dim(3));
+    let (cout, kh, kw) = (w.dim(1), w.dim(2), w.dim(3));
+    let full = [n, cout, (h - 1) * stride[0] + dilation[0] * (kh - 1) + 1, (wd - 1) * stride[1] + dilation[1] * (kw - 1) + 1];
+    let p = ConvParams { stride: [1, stride[0], stride[1]], padding: [0; 3], dilation: [1, dilation[0], dilation[1]], groups: 1 };
+    if stride == [1, 1] {
+        let own;
+        let wt = match wflip {
+            Some(t) => t,
+            None => {
+                own = flip_transpose_weights(w, 1);
+                &own
+            }
+        };
+        let tp = ConvParams { stride: [1; 3], padding: [0, dilation[0] * (kh - 1), dilation[1] * (kw - 1)], dilation: p.dilation, groups: 1 };
+        let y = conv_forward(x, wt, None, &tp);
+        debug_assert_eq!(y.dims(), &full[..]);
+        return (y, false);
+    }
+    let cs = ConvShape::new(&full, w.dims(), &p);
+    let k = cs.cin_g * cs.g.kvol();
+    if [kh, kw] == stride && dilation == [1, 1] {
+        return (transpose_tiles(w, x, &cs, k, epi), epi.is_some());
+    }
+    (col2im_backward(w, x, &cs, k), false)
+}
+
+/// Transposed conv with kernel == stride (no overlap): `col = W^T * x`, then each output pixel is one column entry,
+/// scattered (no zeroing, no adds) with `act(v + bias)` when `epi` is given. The same values as col2im's `0 + v`.
+fn transpose_tiles(w: &Tensor, x: &Tensor, cs: &ConvShape, k: usize, epi: Option<(&[f32], crate::kernels::gemm::Act)>) -> Tensor {
+    let (ip, op, g) = (cs.in_plane(), cs.out_plane(), cs.g);
+    let (kh, kw, s) = (g.k[1], g.k[2], [g.s[1], g.s[2]]);
+    let mut out = Tensor::empty(cs.in_dims());
+    let per_img = k * op;
+    let chunk = ((4 << 20) / per_img.max(1)).clamp(1, cs.n);
+    let mut ws = Workspace::new(per_img * chunk);
+    let colp = SyncPtr(ws.ptr());
+    let outp = SyncPtr(out.data_mut().as_mut_ptr());
+    for b0 in (0..cs.n).step_by(chunk) {
+        let nb = chunk.min(cs.n - b0);
+        let a = Mat::new(w.as_ptr(), 1, k);
+        let bsrc = Mat::grouped(unsafe { x.as_ptr().add(b0 * cs.cout * op) }, op, op, cs.cout * op);
+        gemm(k, nb * op, cs.cout_g, ASrc::Mat(a), BSrc::Mat(bsrc), Mat::rowmajor(colp.get(), nb * op), false, Epilogue::none());
+        parallel_for(nb * cs.cin, |t| {
+            let (bi, ci) = (t / cs.cin, t % cs.cin);
+            let (bias, act) = epi.map_or((0.0, crate::kernels::gemm::Act::None), |(b, a)| (b[ci], a));
+            // SAFETY: plane (image, channel) of `out`, written by this task only; every pixel once
+            let plane = unsafe { std::slice::from_raw_parts_mut(outp.get().add(((b0 + bi) * cs.cin + ci) * ip), ip) };
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    let row = unsafe { std::slice::from_raw_parts(colp.get().add((ci * kh * kw + ky * kw + kx) * nb * op + bi * op), op) };
+                    for oy in 0..g.oh {
+                        let dst = (oy * s[0] + ky) * g.w + kx;
+                        for (ox, &v) in row[oy * g.ow..(oy + 1) * g.ow].iter().enumerate() {
+                            plane[dst + ox * s[1]] = if epi.is_some() { act.apply(v + bias) } else { v };
+                        }
+                    }
+                }
+            }
+        });
+    }
+    out
+}
+
 /// `W[Cout, Cin_g, k...] -> W'[Cin, Cout_g, k...]` with every kernel spatially flipped.
 pub fn flip_transpose_weights(w: &Tensor, groups: usize) -> Tensor {
     let cout = w.dim(0);
