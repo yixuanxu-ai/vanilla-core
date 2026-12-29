@@ -37,6 +37,13 @@ fn arg(args: &[String], k: &str) -> Option<String> {
 }
 
 /// max |a-b| / max |b|, and argmax agreement over rows
+/// RMS of `a - b` over the RMS of `b`: every element counts (the max error is one element, and noisy).
+fn rms_rel(a: &Tensor, b: &Tensor) -> f64 {
+    let d: f64 = a.data().iter().zip(b.data()).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum();
+    let r: f64 = b.data().iter().map(|y| (*y as f64).powi(2)).sum();
+    (d / r.max(1e-300)).sqrt()
+}
+
 fn compare(a: &Tensor, b: &Tensor) -> (f64, f64, usize, usize) {
     let max_abs = a.data().iter().zip(b.data()).map(|(x, y)| (*x as f64 - *y as f64).abs()).fold(0.0, f64::max);
     let scale = b.data().iter().map(|y| (*y as f64).abs()).fold(0.0, f64::max).max(1e-30);
@@ -152,8 +159,9 @@ fn main() {
             let (va, vr, vag, rows) = compare(&y, &t64);
             let (ta, tr, tag, _) = compare(&t32, &t64);
             let (xa, _, xag, _) = compare(&y, &t32);
+            let (vrms, trms) = (rms_rel(&y, &t64), rms_rel(&t32, &t64));
             println!(
-                r#"{{"model": {:?}, "vanilla_max_abs_err": {va:.3e}, "vanilla_rel_err": {vr:.3e}, "torch32_max_abs_err": {ta:.3e}, "torch32_rel_err": {tr:.3e}, "vanilla_vs_torch32": {xa:.3e}, "top1_agree_vanilla": "{vag}/{rows}", "top1_agree_torch32": "{tag}/{rows}", "top1_vanilla_vs_torch32": "{xag}/{rows}"}}"#,
+                r#"{{"model": {:?}, "vanilla_max_abs_err": {va:.3e}, "vanilla_rel_err": {vr:.3e}, "vanilla_rms_rel_err": {vrms:.3e}, "torch32_max_abs_err": {ta:.3e}, "torch32_rel_err": {tr:.3e}, "torch32_rms_rel_err": {trms:.3e}, "vanilla_vs_torch32": {xa:.3e}, "top1_agree_vanilla": "{vag}/{rows}", "top1_agree_torch32": "{tag}/{rows}", "top1_vanilla_vs_torch32": "{xag}/{rows}"}}"#,
                 args[1]
             );
         }

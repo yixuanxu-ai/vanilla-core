@@ -35,7 +35,8 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| match std::env::var("VANILLA_BLOCKED").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => matches!(crate::runtime::simd::isa(), Isa::Avx2Fma | Isa::Avx),
+        // NEON too (not Apple's AMX machines yet: their GEMM path is unmeasured against these kernels)
+        _ => matches!(crate::runtime::simd::isa(), Isa::Avx2Fma | Isa::Avx | Isa::Neon),
     })
 }
 
@@ -257,6 +258,88 @@ x86_v8!(Avx2V, std::arch::x86_64::_mm256_fmadd_ps, true);
 #[cfg(target_arch = "x86_64")]
 x86_v8!(AvxV, |a, b, c| std::arch::x86_64::_mm256_add_ps(std::arch::x86_64::_mm256_mul_ps(a, b), c), false);
 
+/// AArch64: 8 lanes as two NEON registers. Fused multiply-add (as AVX2); activations and max-pool built from compares
+/// and selects so NaN and -0.0 come out as on x86 (NEON's fmax would propagate NaN and order the zeros).
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub(crate) struct NeonV(std::arch::aarch64::float32x4_t, std::arch::aarch64::float32x4_t);
+
+#[cfg(target_arch = "aarch64")]
+impl V8 for NeonV {
+    #[inline(always)]
+    unsafe fn zero() -> Self {
+        use std::arch::aarch64::*;
+        NeonV(vdupq_n_f32(0.0), vdupq_n_f32(0.0))
+    }
+    #[inline(always)]
+    unsafe fn ld(p: *const f32) -> Self {
+        use std::arch::aarch64::*;
+        NeonV(vld1q_f32(p), vld1q_f32(p.add(4)))
+    }
+    #[inline(always)]
+    unsafe fn st(self, p: *mut f32) {
+        use std::arch::aarch64::*;
+        vst1q_f32(p, self.0);
+        vst1q_f32(p.add(4), self.1)
+    }
+    #[inline(always)]
+    unsafe fn splat(p: *const f32) -> Self {
+        use std::arch::aarch64::*;
+        let v = vld1q_dup_f32(p);
+        NeonV(v, v)
+    }
+    #[inline(always)]
+    unsafe fn set1(v: f32) -> Self {
+        use std::arch::aarch64::*;
+        NeonV(vdupq_n_f32(v), vdupq_n_f32(v))
+    }
+    #[inline(always)]
+    unsafe fn fma(a: Self, b: Self, c: Self) -> Self {
+        use std::arch::aarch64::*;
+        NeonV(vfmaq_f32(c.0, a.0, b.0), vfmaq_f32(c.1, a.1, b.1))
+    }
+    #[inline(always)]
+    unsafe fn add(a: Self, b: Self) -> Self {
+        use std::arch::aarch64::*;
+        NeonV(vaddq_f32(a.0, b.0), vaddq_f32(a.1, b.1))
+    }
+    #[inline(always)]
+    unsafe fn sub(a: Self, b: Self) -> Self {
+        use std::arch::aarch64::*;
+        NeonV(vsubq_f32(a.0, b.0), vsubq_f32(a.1, b.1))
+    }
+    #[inline(always)]
+    unsafe fn max_nan(acc: Self, x: Self) -> Self {
+        use std::arch::aarch64::*;
+        // x where x > acc, then x where x is NaN, then acc where acc is NaN (the scalar version's order)
+        let one = |a: float32x4_t, v: float32x4_t| {
+            let m = vbslq_f32(vcgtq_f32(v, a), v, a);
+            let m = vbslq_f32(vceqq_f32(v, v), m, v);
+            vbslq_f32(vceqq_f32(a, a), m, a)
+        };
+        NeonV(one(acc.0, x.0), one(acc.1, x.1))
+    }
+    #[inline(always)]
+    unsafe fn act(self, a: Act) -> Self {
+        use std::arch::aarch64::*;
+        let z = vdupq_n_f32(0.0);
+        let one = |x: float32x4_t| match a {
+            Act::None => x,
+            // x > 0 ? x : 0 (NaN -> 0, -0 -> +0), as maxps(x, 0)
+            Act::Relu => vbslq_f32(vcgtq_f32(x, z), x, z),
+            // x < 0 ? 0 : (x > 6 ? 6 : x) (NaN and -0 kept), as minps(6, maxps(0, x))
+            Act::Relu6 => {
+                let six = vdupq_n_f32(6.0);
+                let lo = vbslq_f32(vcltq_f32(x, z), z, x);
+                vbslq_f32(vcgtq_f32(lo, six), six, lo)
+            }
+            // x >= 0 ? x : x * s (NaN -> NaN * s)
+            Act::LeakyRelu(s) => vbslq_f32(vcgeq_f32(x, z), x, vmulq_f32(x, vdupq_n_f32(s))),
+        };
+        NeonV(one(self.0), one(self.1))
+    }
+}
+
 /// Define `$name(isa, args..)`, which calls the generic `$generic::<V>(args..)` from a function
 /// compiled for that ISA's target features, so the `#[inline(always)]` kernels and their
 /// intrinsics are inlined with the right instruction set.
@@ -282,6 +365,10 @@ macro_rules! isa_entry {
                     _ => {}
                 }
             }
+            #[cfg(target_arch = "aarch64")]
+            if isa == Isa::Neon {
+                return $generic::<NeonV>($($a),*);
+            }
             let _ = isa;
             $generic::<S8>($($a),*)
         }
@@ -291,7 +378,7 @@ macro_rules! isa_entry {
 /// The ISA the blocked kernels run with (scalar where no 256-bit path exists).
 fn kernel_isa() -> Isa {
     match crate::runtime::simd::isa() {
-        i @ (Isa::Avx2Fma | Isa::Avx) => i,
+        i @ (Isa::Avx2Fma | Isa::Avx | Isa::Neon) => i,
         _ => Isa::Scalar,
     }
 }
@@ -842,12 +929,8 @@ unsafe fn conv_flat<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const 
 #[inline(always)]
 unsafe fn conv_tile_off<V: V8, const F: usize, const P: usize, const S: usize>(t: &Taps, x: *const f32, offs: &[isize; P], kh: usize, w: *const f32, o: usize) {
     let out = t.out.add(o);
+    // two-level sum, as in conv_tile
     let mut acc = [[[V::zero(); F]; P]; S];
-    for (p, a) in acc[0].iter_mut().enumerate() {
-        for (f, v) in a.iter_mut().enumerate() {
-            *v = if t.first { V::ld(t.bias.add(f * CB)) } else { V::ld(out.add(f * t.os_f + p * CB)) };
-        }
-    }
     let px: [*const f32; P] = std::array::from_fn(|p| x.offset(offs[p]));
     for i in 0..kh {
         for j in 0..t.kw {
@@ -877,6 +960,7 @@ unsafe fn conv_tile_off<V: V8, const F: usize, const P: usize, const S: usize>(t
                 v = V::add(v, acc[sidx][p][f]);
             }
             let off = f * t.os_f + p * CB;
+            v = V::add(if t.first { V::ld(t.bias.add(f * CB)) } else { V::ld(out.add(off)) }, v);
             if t.last {
                 if !t.res.is_null() {
                     v = V::add(v, V::ld(t.res.add(o + off)));
@@ -979,12 +1063,9 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
     let xs_px = if XS != 0 { XS } else { xs_px };
     // Small tiles have too few accumulators to hide the add latency, so the channel sum is
     // split over S independent chains (channels c, c+S, ...) and combined once at the end.
+    // Two-level sum: this input block's taps in a fresh chain (8 * kh * kw terms), then added to the running total
+    // (bias first). One chain over all `cin * kh * kw` terms lost up to 2x accuracy on deep convs (AlexNet).
     let mut acc = [[[V::zero(); F]; P]; S];
-    for (p, a) in acc[0].iter_mut().enumerate() {
-        for (f, v) in a.iter_mut().enumerate() {
-            *v = if first { V::ld(bias.add(f * CB)) } else { V::ld(out.add(f * os_f + p * os_px)) };
-        }
-    }
     for i in 0..kh_n {
         for j in kw_lo..kw_hi {
             let xp = x.wrapping_offset(i as isize * xs_kh + j as isize * xs_kw);
@@ -1018,6 +1099,7 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
                 v = V::add(v, acc[sidx][p][f]);
             }
             let o = out.add(f * os_f + p * os_px);
+            v = V::add(if first { V::ld(bias.add(f * CB)) } else { V::ld(o) }, v);
             if last {
                 if !res.is_null() {
                     v = V::add(v, V::ld(res.add(f * os_f + p * os_px)));
@@ -1090,14 +1172,30 @@ unsafe fn pw_span<V: V8, const F: usize, const XS: isize>(a: &PwArgs, x0: *const
 #[inline(always)]
 unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const S: usize>(a: &PwArgs, x: *const f32, xs_px: isize, o: usize) {
     let xs_px = if XS != 0 { XS } else { xs_px };
+    // Two-level sum: a fresh chain per 8 input blocks (64 channels), folded into `tot` (bias first). One chain over
+    // every input channel (up to 2048 in Winograd's GEMMs) cost ResNet-18 ~1.4x its error vs float64.
+    const FOLD: usize = 8;
     let mut acc = [[[V::zero(); F]; P]; S];
-    for (f, v) in acc[0][0].iter_mut().enumerate() {
+    let mut tot = [[V::zero(); F]; P];
+    for (f, v) in tot[0].iter_mut().enumerate() {
         *v = V::ld(a.bias.add(f * CB));
     }
     for p in 1..P {
-        acc[0][p] = acc[0][0];
+        tot[p] = tot[0];
     }
     for icb in 0..a.cinb {
+        if icb > 0 && icb % FOLD == 0 {
+            for p in 0..P {
+                for f in 0..F {
+                    let mut v = acc[0][p][f];
+                    for sidx in 1..S {
+                        v = V::add(v, acc[sidx][p][f]);
+                    }
+                    tot[p][f] = V::add(tot[p][f], v);
+                }
+            }
+            acc = [[[V::zero(); F]; P]; S];
+        }
         let xp = x.add(icb * a.xs_icb);
         let wp = a.w0.add(icb * CB * CB);
         if V::PREFETCH && P == 6 {
@@ -1134,6 +1232,7 @@ unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const 
             for sidx in 1..S {
                 v = V::add(v, acc[sidx][p][f]);
             }
+            let mut v = V::add(tot[p][f], v);
             let off = o + f * a.os_f + p * CB;
             if !a.res.is_null() {
                 v = V::add(v, V::ld(a.res.add(off)));
@@ -1463,6 +1562,54 @@ mod tests {
         }
     }
 
+    /// The direct blocked kernels on every ISA (deep 3x3 and 1x1 layers as in ResNets, a strided conv, a stem), against a
+    /// float64 conv: within 1.5x the plain path's own error. Inputs are ReLU-like (non-negative) as in real networks.
+    #[test]
+    fn direct_matches_float64() {
+        let mut r = Rng::new(5);
+        // (cin, cout, h, w, k, s, p)
+        let cases = [(64, 64, 14, 14, 3, 1, 1), (256, 256, 7, 7, 3, 1, 1), (512, 512, 7, 7, 3, 1, 1), (256, 256, 14, 14, 1, 1, 0), (2048, 64, 7, 7, 1, 1, 0), (128, 128, 14, 14, 3, 2, 1), (3, 64, 32, 32, 7, 2, 3)];
+        for &(cin, cout, h, w, k, s, pd) in &cases {
+            let prm = ConvParams::uniform(2, s, pd, 1, 1);
+            let x = Tensor::from_vec(Tensor::randn([1, cin, h, w], &mut r).data().iter().map(|v| v.abs()).collect(), [1, cin, h, w]);
+            let fan = (cin * k * k) as f32;
+            let wt = Tensor::from_vec(Tensor::randn([cout, cin, k, k], &mut r).data().iter().map(|v| v / fan.sqrt()).collect(), [cout, cin, k, k]);
+            let b = Tensor::randn([cout], &mut r);
+            let (oh, ow) = ((h + 2 * pd - k) / s + 1, (w + 2 * pd - k) / s + 1);
+            let (xd, wd, bd) = (x.data(), wt.data(), b.data());
+            let mut want = vec![0.0f64; cout * oh * ow];
+            for o in 0..cout {
+                for y in 0..oh {
+                    for xx in 0..ow {
+                        let mut acc = bd[o] as f64;
+                        for c in 0..cin {
+                            for ky in 0..k {
+                                for kx in 0..k {
+                                    let (iy, ix) = ((y * s + ky) as isize - pd as isize, (xx * s + kx) as isize - pd as isize);
+                                    if iy >= 0 && ix >= 0 && (iy as usize) < h && (ix as usize) < w {
+                                        acc += xd[(c * h + iy as usize) * w + ix as usize] as f64 * wd[((o * cin + c) * k + ky) * k + kx] as f64;
+                                    }
+                                }
+                            }
+                        }
+                        want[(o * oh + y) * ow + xx] = acc;
+                    }
+                }
+            }
+            // RMS error relative to the output's RMS (a max over one element is too noisy to compare paths with)
+            let rms = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
+            let err = |got: &[f32]| (got.iter().zip(&want).map(|(&g, &f)| (g as f64 - f).powi(2)).sum::<f64>() / want.len() as f64).sqrt() / rms;
+            let ep = err(crate::kernels::conv::conv_forward_fused(&x, &wt, Some(&b), None, &prm, Act::None, None).data());
+            let mut bc = BlockedConv::new(&wt, &b, &prm, Act::None).unwrap();
+            bc.wino = None;
+            for isa in isas() {
+                let e = err(from_blocked(&bc.run_isa(isa, &to_blocked(&x), None)).data());
+                eprintln!("direct {cin}->{cout} {h}x{w} k{k} s{s} {isa:?}: {e:.3e} (plain {ep:.3e})");
+                assert!(e <= ep * 1.5 + 1e-9, "{cin}->{cout} {h}x{w} k{k} s{s} {isa:?}: direct {e:.3e}, plain {ep:.3e}");
+            }
+        }
+    }
+
     /// Winograd F(2x2) convs (random sizes, odd ones included; padding 0 and 1; batches; residual; activations), on
     /// every ISA: within the direct plain path's own error of a float64 direct conv (or 1e-6 of the output's scale).
     #[test]
@@ -1541,6 +1688,8 @@ mod tests {
                 v.push(Isa::Avx2Fma);
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        v.push(Isa::Neon);
         v
     }
 
@@ -1740,10 +1889,13 @@ fn wino_fits(cin: usize, cout: usize, k: [usize; 2], s: [usize; 2], p: [usize; 2
 
 /// Does Winograd beat the direct kernel here? Measured per ISA (ResNet-18/50 layers): without FMA (AVX, scalar) the
 /// direct kernel is slow enough that it wins on every 3x3 layer; with FMA the direct kernel runs 200-320 GFLOP/s on
-/// Zen 2 and Winograd only wins with deep inputs (>= 256 channels) on maps of at least 14x14.
+/// Zen 2 and Winograd only wins with deep inputs (>= 256 channels) on maps of at least 14x14; on NEON (Cortex-A72) it
+/// never wins.
 fn wino_wins(isa: Isa, cin: usize, h: usize, w: usize) -> bool {
     match isa {
         Isa::Avx2Fma => cin >= 256 && h >= 14 && w >= 14,
+        // Cortex-A72: ResNet-18 155-162 ms with Winograd, 100 ms without
+        Isa::Neon => false,
         _ => true,
     }
 }

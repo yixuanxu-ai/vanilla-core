@@ -51,8 +51,10 @@ pub fn kernel() -> Kernel {
         Isa::Avx => Kernel { mr: X86_MR, nr: X86_NR, kc: 256, mc: 96, nc: 4096, ukr: ukr_avx_6x16, ukr_ind: ukr_avx_6x16_ind, ukr_inda: ukr_avx_6x16_inda, id: 2 },
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         Isa::Amx => Kernel { mr: amx::MR, nr: amx::NR, kc: 1024, mc: 128, nc: 4096, ukr: amx::ukr_amx_32x32, ukr_ind: amx::ukr_amx_32x32_ind, ukr_inda: amx::ukr_amx_32x32_inda, id: 4 },
+        // kc 256, not 512: on Cortex-A72 GEMM-1024 runs 68 ms instead of 89, and the shorter chains of fused
+        // multiply-adds cut ResNet-18/50 error vs float64 by ~1.3x (RMS), back to the scalar path's
         #[cfg(target_arch = "aarch64")]
-        Isa::Neon => Kernel { mr: NEON_MR, nr: NEON_NR, kc: 512, mc: 128, nc: 4092, ukr: ukr_neon_8x12, ukr_ind: ukr_neon_8x12_ind, ukr_inda: ukr_neon_8x12_inda, id: 3 },
+        Isa::Neon => Kernel { mr: NEON_MR, nr: NEON_NR, kc: 256, mc: 128, nc: 4092, ukr: ukr_neon_8x12, ukr_ind: ukr_neon_8x12_ind, ukr_inda: ukr_neon_8x12_inda, id: 3 },
         _ => Kernel { mr: SCALAR_MR, nr: SCALAR_NR, kc: 256, mc: 128, nc: 4096, ukr: ukr_scalar, ukr_ind: ukr_scalar_ind, ukr_inda: ukr_scalar_inda, id: 0 },
     }
 }
