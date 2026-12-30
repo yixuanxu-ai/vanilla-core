@@ -812,7 +812,7 @@ unsafe fn conv_set<V: V8>(g: &Geo, fsz: usize, x_n: *const f32, w0: *const f32, 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn pw_pixels<V: V8>(g: &Geo, fsz: usize, x: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, count: usize, act: Act) {
-    assert!(res.is_null() || res != out as *const f32, "pw: residual must not be the output (partial sums are kept there)");
+    assert!(res.is_null() || !std::ptr::eq(res, out), "pw: residual must not be the output (partial sums are kept there)");
     let a = PwArgs { cinb: g.cinb, xs_icb: g.h * g.w * CB, w0, ws_f, os_f: g.oh * g.ow * CB, bias, res, out, act };
     match fsz {
         2 => pw_span::<V, 2, 8>(&a, x, 0, count, CB as isize),
@@ -1094,21 +1094,22 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
             }
         }
     }
+    let at = |p: usize, f: usize| f * os_f + p * os_px;
+    let mut v = sum_chains(&acc);
+    if first {
+        add_at(&mut v, bias, |_, f| f * CB);
+    } else {
+        add_at(&mut v, out as *const f32, at);
+    }
+    if last {
+        if !res.is_null() {
+            add_res(&mut v, res, at);
+        }
+        act_all(&mut v, act);
+    }
     for p in 0..P {
         for f in 0..F {
-            let mut v = acc[0][p][f];
-            for sidx in 1..S {
-                v = V::add(v, acc[sidx][p][f]);
-            }
-            let o = out.add(f * os_f + p * os_px);
-            v = V::add(if first { V::ld(bias.add(f * CB)) } else { V::ld(o) }, v);
-            if last {
-                if !res.is_null() {
-                    v = V::add(v, V::ld(res.add(f * os_f + p * os_px)));
-                }
-                v = v.act(act);
-            }
-            v.st(o);
+            v[p][f].st(out.add(at(p, f)));
         }
     }
 }
@@ -1123,7 +1124,7 @@ unsafe fn conv_tile<V: V8, const F: usize, const P: usize, const XS: isize, cons
 #[allow(clippy::too_many_arguments)]
 unsafe fn pw_rows<V: V8, const F: usize>(g: &Geo, x_n: *const f32, w0: *const f32, ws_f: usize, bias: *const f32, res: *const f32, out: *mut f32, r0: usize, r1: usize, act: Act) {
     let (xs_icb, os_f) = (g.h * g.w * CB, g.oh * g.ow * CB);
-    assert!(res.is_null() || res != out as *const f32, "pw: residual must not be the output (partial sums are kept there)");
+    assert!(res.is_null() || !std::ptr::eq(res, out), "pw: residual must not be the output (partial sums are kept there)");
     let pw = PwArgs { cinb: g.cinb, xs_icb, w0, ws_f, os_f, bias, res, out, act };
     if g.s == [1, 1] {
         // output pixel i reads input pixel i
@@ -1181,66 +1182,119 @@ unsafe fn pw_tile<V: V8, const F: usize, const P: usize, const XS: isize, const 
     // to the stack, and on the main thread (stack at a random offset in its page) the spills alias the streamed
     // buffers mod 4 KB: Winograd's GEMMs ran 1.4x slower in some processes (Ivy Bridge).
     const FOLD: usize = 8;
-    let mut acc = [[[V::zero(); F]; P]; S];
-    let mut folded = false;
-    for icb in 0..a.cinb {
-        if icb > 0 && icb % FOLD == 0 {
-            for p in 0..P {
-                for f in 0..F {
-                    let mut v = acc[0][p][f];
-                    for sidx in 1..S {
-                        v = V::add(v, acc[sidx][p][f]);
-                    }
-                    let po = a.out.add(o + f * a.os_f + p * CB);
-                    V::add(if folded { V::ld(po) } else { V::ld(a.bias.add(f * CB)) }, v).st(po);
-                }
-            }
-            folded = true;
-            acc = [[[V::zero(); F]; P]; S];
-        }
-        let xp = x.add(icb * a.xs_icb);
-        let wp = a.w0.add(icb * CB * CB);
-        if V::PREFETCH && P == 6 {
-            // the next tile's input lines of this block (8 planes are read at once: too many streams for the hardware
-            // prefetcher on Zen 2)
-            #[cfg(target_arch = "x86_64")]
-            {
-                // 6 pixels at stride xs_px floats: 3 lines at stride 1, 6 at stride 2
-                let lines = ((6 * xs_px as usize * 4).div_ceil(64)).min(6);
-                for l in 0..lines {
-                    std::arch::x86_64::_mm_prefetch(xp.offset(6 * xs_px + l as isize * 16) as *const i8, std::arch::x86_64::_MM_HINT_T0);
-                }
-            }
-        }
-        for c0 in (0..CB).step_by(S) {
-            for (sidx, acs) in acc.iter_mut().enumerate() {
-                let c = c0 + sidx;
-                let mut wv = [V::zero(); F];
-                for (f, v) in wv.iter_mut().enumerate() {
-                    *v = V::ld(wp.add(f * a.ws_f + c * CB));
-                }
-                for (p, ac) in acs.iter_mut().enumerate() {
-                    let b = V::splat(xp.offset(p as isize * xs_px + c as isize));
-                    for (f, v) in ac.iter_mut().enumerate() {
-                        *v = V::fma(b, wv[f], *v);
+    // Chunks of FOLD blocks, the fold after each chunk's loop: with the fold under a branch inside the block loop,
+    // some builds (the library; the engine without LTO) kept all accumulators on the stack, stored and reloaded
+    // around every block: small 1x1 convs 18% slower (Ivy Bridge). Same sums in the same order.
+    for k0 in (0..a.cinb).step_by(FOLD) {
+        let mut acc = [[[V::zero(); F]; P]; S];
+        for icb in k0..(k0 + FOLD).min(a.cinb) {
+            let xp = x.add(icb * a.xs_icb);
+            let wp = a.w0.add(icb * CB * CB);
+            if V::PREFETCH && P == 6 {
+                // the next tile's input lines of this block (8 planes are read at once: too many streams for the
+                // hardware prefetcher on Zen 2)
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // 6 pixels at stride xs_px floats: 3 lines at stride 1, 6 at stride 2
+                    let lines = ((6 * xs_px as usize * 4).div_ceil(64)).min(6);
+                    for l in 0..lines {
+                        std::arch::x86_64::_mm_prefetch(xp.offset(6 * xs_px + l as isize * 16) as *const i8, std::arch::x86_64::_MM_HINT_T0);
                     }
                 }
+            }
+            for c0 in (0..CB).step_by(S) {
+                for (sidx, acs) in acc.iter_mut().enumerate() {
+                    let c = c0 + sidx;
+                    let mut wv = [V::zero(); F];
+                    for (f, v) in wv.iter_mut().enumerate() {
+                        *v = V::ld(wp.add(f * a.ws_f + c * CB));
+                    }
+                    for (p, ac) in acs.iter_mut().enumerate() {
+                        let b = V::splat(xp.offset(p as isize * xs_px + c as isize));
+                        for (f, v) in ac.iter_mut().enumerate() {
+                            *v = V::fma(b, wv[f], *v);
+                        }
+                    }
+                }
+            }
+        }
+        let at = |p: usize, f: usize| o + f * a.os_f + p * CB;
+        let mut v = sum_chains(&acc);
+        if k0 > 0 {
+            add_at(&mut v, a.out as *const f32, at);
+        } else {
+            add_at(&mut v, a.bias, |_, f| f * CB);
+        }
+        if k0 + FOLD >= a.cinb {
+            if !a.res.is_null() {
+                add_res(&mut v, a.res, at);
+            }
+            act_all(&mut v, a.act);
+        }
+        for p in 0..P {
+            for f in 0..F {
+                v[p][f].st(a.out.add(at(p, f)));
             }
         }
     }
+}
+
+// Tile epilogues, each step one pass over the tile with its condition tested once outside it. Tested per vector
+// (as `if first { .. } else { .. }`, `if !res.is_null()`, `v.act(act)` inside the loop) the result depended on whether
+// LLVM unswitched it, which differed between builds: one Winograd build ran an `act` jump table per vector (3x3 conv
+// 10% slower). The same operations on each vector in the same order either way.
+
+/// The S chains of each accumulator, summed in chain order.
+#[inline(always)]
+unsafe fn sum_chains<V: V8, const F: usize, const P: usize, const S: usize>(acc: &[[[V; F]; P]; S]) -> [[V; F]; P] {
+    let mut v = acc[0];
+    for chain in &acc[1..] {
+        for p in 0..P {
+            for f in 0..F {
+                v[p][f] = V::add(v[p][f], chain[p][f]);
+            }
+        }
+    }
+    v
+}
+
+/// `v[p][f] = src[at(p, f)] + v[p][f]`.
+#[inline(always)]
+unsafe fn add_at<V: V8, const F: usize, const P: usize>(v: &mut [[V; F]; P], src: *const f32, at: impl Fn(usize, usize) -> usize) {
     for p in 0..P {
         for f in 0..F {
-            let mut v = acc[0][p][f];
-            for sidx in 1..S {
-                v = V::add(v, acc[sidx][p][f]);
-            }
-            let off = o + f * a.os_f + p * CB;
-            let mut v = V::add(if folded { V::ld(a.out.add(off)) } else { V::ld(a.bias.add(f * CB)) }, v);
-            if !a.res.is_null() {
-                v = V::add(v, V::ld(a.res.add(off)));
-            }
-            v.act(a.act).st(a.out.add(off));
+            v[p][f] = V::add(V::ld(src.add(at(p, f))), v[p][f]);
         }
+    }
+}
+
+/// `v[p][f] = v[p][f] + src[at(p, f)]` (the residual: the original operand order).
+#[inline(always)]
+unsafe fn add_res<V: V8, const F: usize, const P: usize>(v: &mut [[V; F]; P], src: *const f32, at: impl Fn(usize, usize) -> usize) {
+    for p in 0..P {
+        for f in 0..F {
+            v[p][f] = V::add(v[p][f], V::ld(src.add(at(p, f))));
+        }
+    }
+}
+
+/// Activation on the whole tile: one `match`, each arm a loop with the activation known.
+#[inline(always)]
+unsafe fn act_all<V: V8, const F: usize, const P: usize>(v: &mut [[V; F]; P], act: Act) {
+    macro_rules! each {
+        ($a:expr) => {
+            for row in v.iter_mut() {
+                for x in row.iter_mut() {
+                    *x = x.act($a);
+                }
+            }
+        };
+    }
+    match act {
+        Act::None => {}
+        Act::Relu => each!(Act::Relu),
+        Act::Relu6 => each!(Act::Relu6),
+        Act::LeakyRelu(s) => each!(Act::LeakyRelu(s)),
     }
 }
 
