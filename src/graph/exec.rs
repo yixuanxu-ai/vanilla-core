@@ -217,8 +217,27 @@ impl Model {
             slot.insert(name.clone(), s);
             inputs.push((name.clone(), dims.clone(), s));
         }
+        // the convs' weights are prepared (packed, re-laid out, Winograd filters) in parallel up front: that is most
+        // of the time spent here
+        let conv_nodes: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.op, Op::Conv { .. })).map(|(i, _)| i).collect();
+        let prepared: Vec<std::sync::Mutex<Option<Result<(Box<FusedConv>, Option<(Vec<usize>, Vec<usize>)>)>>>> = conv_nodes.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        crate::runtime::parallel::parallel_for(conv_nodes.len(), |k| {
+            let n = &g.nodes[conv_nodes[k]];
+            let Op::Conv { act, .. } = n.op else { unreachable!() };
+            let r = (|| {
+                let (wt, b) = (w(&n.inputs[1], &n.name)?, w(&n.inputs[2], &n.name)?);
+                let nd = wt.ndim().checked_sub(2).filter(|d| (1..=3).contains(d)).ok_or_else(|| format!("{}: conv weight must be 3-5 d", n.name))?;
+                let (p, pad) = conv_params(&n.op, nd)?;
+                if wt.dim(0) % p.groups != 0 || b.numel() != wt.dim(0) {
+                    return Err(format!("{}: bad conv weight/bias/groups", n.name));
+                }
+                Ok((Box::new(FusedConv::from_parts(wt, b, p, act)), pad))
+            })();
+            *prepared[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        });
+        let mut prepared: HashMap<usize, Result<(Box<FusedConv>, Option<(Vec<usize>, Vec<usize>)>)>> = conv_nodes.into_iter().zip(prepared).map(|(i, m)| (i, m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("prepared"))).collect();
         let mut steps = Vec::new();
-        for n in &g.nodes {
+        for (ni, n) in g.nodes.iter().enumerate() {
             // inputs that are prepared at load time (weights of convs, linears, affines)
             let runtime_ins: Vec<String> = match &n.op {
                 Op::Conv { .. } => std::iter::once(n.inputs[0].clone()).chain(n.inputs.get(3).cloned()).collect(),
@@ -239,14 +258,9 @@ impl Model {
                 });
             }
             let kern = match n.op.clone() {
-                Op::Conv { act, .. } => {
-                    let (wt, b) = (w(&n.inputs[1], &n.name)?, w(&n.inputs[2], &n.name)?);
-                    let nd = wt.ndim().checked_sub(2).filter(|d| (1..=3).contains(d)).ok_or_else(|| format!("{}: conv weight must be 3-5 d", n.name))?;
-                    let (p, pad) = conv_params(&n.op, nd)?;
-                    if wt.dim(0) % p.groups != 0 || b.numel() != wt.dim(0) {
-                        return Err(format!("{}: bad conv weight/bias/groups", n.name));
-                    }
-                    Kern::Conv { fc: Box::new(FusedConv::from_parts(wt, b, p, act)), pad, residual: n.inputs.len() > 3 }
+                Op::Conv { .. } => {
+                    let (fc, pad) = prepared.remove(&ni).expect("conv prepared")?;
+                    Kern::Conv { fc, pad, residual: n.inputs.len() > 3 }
                 }
                 Op::ConvTranspose { strides, dilations, crop, act } => {
                     let (wt, b) = (w(&n.inputs[1], &n.name)?, w(&n.inputs[2], &n.name)?);

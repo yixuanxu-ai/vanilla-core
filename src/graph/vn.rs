@@ -55,23 +55,41 @@ fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
 }
 
-/// CRC-32 (IEEE 802.3, the zlib/PNG polynomial).
+/// CRC-32 (IEEE 802.3, the zlib/PNG polynomial), slicing by 8: eight table lookups per 8 bytes instead of one
+/// per byte (same result as the bytewise form, several times the speed).
 pub fn crc32(data: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
+    static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
+    let t = TABLES.get_or_init(|| {
+        let mut t = [[0u32; 256]; 8];
+        for i in 0..256 {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             }
-            *e = c;
+            t[0][i] = c;
+        }
+        for i in 0..256 {
+            for k in 1..8 {
+                t[k][i] = (t[k - 1][i] >> 8) ^ t[0][(t[k - 1][i] & 0xFF) as usize];
+            }
         }
         t
     });
     let mut c = !0u32;
-    for &b in data {
-        c = t[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for b in &mut chunks {
+        let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        c = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][b[4] as usize]
+            ^ t[2][b[5] as usize]
+            ^ t[1][b[6] as usize]
+            ^ t[0][b[7] as usize];
+    }
+    for &b in chunks.remainder() {
+        c = t[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -552,6 +570,7 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     }
     let mut chunks: HashMap<[u8; 4], &[u8]> = HashMap::new();
     let mut p = HEADER;
+    let mut data_crc = None;
     for _ in 0..n_chunks {
         // the alignment padding before each chunk is zero: with the checksums of header, chunks and weights, every
         // byte of the file is checked
@@ -567,7 +586,11 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
         let crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
         let start = p + CHUNK_HDR;
         let payload = b.get(start..start.checked_add(len).ok_or_else(|| bad("overflow"))?).ok_or_else(|| bad(format!(".vn chunk {name} is truncated")))?;
-        if crc32(payload) != crc {
+        if &tag == b"DATA" {
+            // checked below with the weights: in parallel through their own checksums when they and zero gaps
+            // cover every byte, else as a whole
+            data_crc = Some(crc);
+        } else if crc32(payload) != crc {
             return Err(bad(format!(".vn chunk {name} checksum mismatch")));
         }
         if tag[0].is_ascii_uppercase() {
@@ -597,6 +620,16 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
 
     let data = chunk(b"DATA")?;
     let mut r = Rd { b: chunk(b"WTAB")?, p: 0 };
+    // the table first (cheap, in order), then checksums and decoding of every weight in parallel
+    struct Entry {
+        name: String,
+        qt: Option<QType>,
+        dims: Vec<usize>,
+        off: usize,
+        len: usize,
+        crc: u32,
+    }
+    let mut entries = Vec::new();
     for _ in 0..r.count("weight", 24)? {
         let name = r.str()?;
         let (dtype, rank) = (r.u8()?, r.u8()? as usize);
@@ -620,23 +653,56 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
         if off % ALIGN != 0 {
             return Err(bad(format!("weight {name}: misaligned")));
         }
-        let raw = data.get(off..off.checked_add(len).ok_or_else(|| bad("overflow"))?).ok_or_else(|| bad(format!("weight {name} is truncated")))?;
-        if crc32(raw) != crc {
-            return Err(bad(format!("weight {name}: checksum mismatch")));
+        if off.checked_add(len).is_none_or(|e| e > data.len()) {
+            return Err(bad(format!("weight {name} is truncated")));
         }
-        if let Some(qt) = qt {
-            let q = QTensor::from_bytes(qt, dims, raw.to_vec()).map_err(|e| bad(format!("weight {name}: {e}")))?;
-            g.weights.push((name.clone(), q.dequantize()));
-            g.quant.push((name, std::sync::Arc::new(q)));
-            continue;
-        }
-        let mut t = Tensor::empty(dims);
-        for (v, c) in t.data_mut().iter_mut().zip(raw.chunks_exact(4)) {
-            *v = f32::from_le_bytes(c.try_into().unwrap());
-        }
-        g.weights.push((name, t));
+        entries.push(Entry { name, qt, dims, off, len, crc });
     }
     r.done("WTAB")?;
+    // every byte of DATA is either in a weight (checked by its own checksum) or a zero gap; otherwise check the
+    // chunk's checksum as a whole
+    let covered = {
+        let mut spans: Vec<(usize, usize)> = entries.iter().map(|e| (e.off, e.off + e.len)).collect();
+        spans.sort_unstable();
+        let mut at = 0;
+        let mut ok = true;
+        for &(s0, e0) in &spans {
+            if s0 < at || data[at..s0].iter().any(|&x| x != 0) {
+                ok = false;
+                break;
+            }
+            at = e0;
+        }
+        ok && data[at..].iter().all(|&x| x == 0)
+    };
+    if !covered && data_crc.is_some_and(|c| crc32(data) != c) {
+        return Err(bad(".vn chunk DATA checksum mismatch"));
+    }
+    type Decoded = Result<(Tensor, Option<std::sync::Arc<QTensor>>), String>;
+    let slots: Vec<std::sync::Mutex<Option<Decoded>>> = (0..entries.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::runtime::parallel::parallel_for(entries.len(), |i| {
+        let e = &entries[i];
+        let raw = &data[e.off..e.off + e.len];
+        let out: Decoded = if crc32(raw) != e.crc {
+            Err(format!("weight {}: checksum mismatch", e.name))
+        } else if let Some(qt) = e.qt {
+            QTensor::from_bytes(qt, e.dims.clone(), raw.to_vec()).map(|q| (q.dequantize(), Some(std::sync::Arc::new(q)))).map_err(|er| format!("weight {}: {er}", e.name))
+        } else {
+            let mut t = Tensor::empty(e.dims.clone());
+            for (v, c) in t.data_mut().iter_mut().zip(raw.chunks_exact(4)) {
+                *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            Ok((t, None))
+        };
+        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
+    });
+    for (e, slot) in entries.into_iter().zip(slots) {
+        let (t, q) = slot.into_inner().unwrap_or_else(|p| p.into_inner()).expect("decoded").map_err(bad)?;
+        if let Some(q) = q {
+            g.quant.push((e.name.clone(), q));
+        }
+        g.weights.push((e.name, t));
+    }
     let name_of = |x: u32| -> io::Result<String> {
         if x == NONE {
             Ok(String::new())
@@ -722,6 +788,29 @@ mod tests {
     #[test]
     fn crc_known_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// The sliced CRC equals the bytewise definition at every length and alignment.
+    #[test]
+    fn crc_matches_bytewise_definition() {
+        let bytewise = |d: &[u8]| {
+            let mut c = !0u32;
+            for &b in d {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let mut r = crate::tensor::rng::Rng::new(4);
+        let data: Vec<u8> = (0..5000).map(|_| (r.uniform() * 256.0) as u8).collect();
+        for start in 0..9 {
+            for len in (0..300).chain([1023, 4096, 4991 - start]) {
+                let d = &data[start..start + len];
+                assert_eq!(crc32(d), bytewise(d), "start {start} len {len}");
+            }
+        }
     }
 
     #[test]

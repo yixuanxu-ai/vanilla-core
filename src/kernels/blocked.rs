@@ -579,14 +579,18 @@ impl BlockedConv {
         } else {
             // [coutb][cinb of its group][kh][kw][8 ic][8 oc]; `i` indexes within the group
             let mut w = vec![0.0f32; coutb * cinb * kh * kw * CB * CB];
-            for o in 0..cout {
-                for i in 0..cin_g {
-                    for t in 0..kh * kw {
-                        let dst = ((((o / CB) * cinb + i / CB) * kh * kw + t) * CB + i % CB) * CB + o % CB;
-                        w[dst] = src[(o * cin_g + i) * kh * kw + t];
+            let wp = SyncPtr(w.as_mut_ptr());
+            crate::runtime::parallel::parallel_for(coutb, |ob| {
+                for o in ob * CB..((ob + 1) * CB).min(cout) {
+                    for i in 0..cin_g {
+                        for t in 0..kh * kw {
+                            let dst = (((ob * cinb + i / CB) * kh * kw + t) * CB + i % CB) * CB + o % CB;
+                            // SAFETY: `dst` lies in output block `ob`'s span, written only by this task.
+                            unsafe { *wp.get().add(dst) = src[(o * cin_g + i) * kh * kw + t] };
+                        }
                     }
                 }
-            }
+            });
             w
         };
         let mut b = vec![0.0f32; coutb * CB];
@@ -2002,23 +2006,28 @@ fn wino_filters(src: &[f32], cout: usize, cin: usize) -> Vec<f32> {
     let set = coutb * cinb * CB * CB;
     let mut u = vec![0.0f32; 16 * set];
     const G: [[f64; 3]; 4] = [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0]];
-    for o in 0..cout {
-        for i in 0..cin {
-            let g = &src[(o * cin + i) * 9..][..9];
-            let mut t = [[0.0f64; 3]; 4]; // G g
-            for a in 0..4 {
-                for j in 0..3 {
-                    t[a][j] = (0..3).map(|k| G[a][k] * g[k * 3 + j] as f64).sum();
+    let up = SyncPtr(u.as_mut_ptr());
+    // one task per block of output channels: each writes only its block's entries of the 16 sets
+    crate::runtime::parallel::parallel_for(coutb, |ob| {
+        for o in ob * CB..((ob + 1) * CB).min(cout) {
+            for i in 0..cin {
+                let g = &src[(o * cin + i) * 9..][..9];
+                let mut t = [[0.0f64; 3]; 4]; // G g
+                for a in 0..4 {
+                    for j in 0..3 {
+                        t[a][j] = (0..3).map(|k| G[a][k] * g[k * 3 + j] as f64).sum();
+                    }
                 }
-            }
-            for a in 0..4 {
-                for b in 0..4 {
-                    let v: f64 = (0..3).map(|k| t[a][k] * G[b][k]).sum();
-                    u[(a * 4 + b) * set + (((o / CB) * cinb + i / CB) * CB + i % CB) * CB + o % CB] = v as f32;
+                for a in 0..4 {
+                    for b in 0..4 {
+                        let v: f64 = (0..3).map(|k| t[a][k] * G[b][k]).sum();
+                        // SAFETY: the index's output-block part is `ob`, owned by this task; it is below 16 * set.
+                        unsafe { *up.get().add((a * 4 + b) * set + ((ob * cinb + i / CB) * CB + i % CB) * CB + o % CB) = v as f32 };
+                    }
                 }
             }
         }
-    }
+    });
     u
 }
 

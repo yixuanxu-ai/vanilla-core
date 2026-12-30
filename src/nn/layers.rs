@@ -20,7 +20,9 @@ pub struct FusedConv {
     pub bias: Tensor,
     pub params: ConvParams,
     pub act: Act,
-    packed: Option<PackedConvWeights>,
+    /// GEMM-packed weights for the plain path, built on its first use: models whose convs all run blocked never
+    /// pay for (or hold) them. `None` inside: depthwise (direct kernel).
+    packed: std::sync::OnceLock<Option<PackedConvWeights>>,
     /// The same conv for the channel-blocked inference path (x86), when it applies.
     blocked: Option<BlockedConv>,
     /// The same conv on the GPU, uploaded on first use (`None` if unsupported there).
@@ -63,10 +65,8 @@ impl FusedConv {
     /// From already-folded weights `[cout, cin/groups, k..]` and bias `[cout]`.
     pub fn from_parts(weight: Tensor, bias: Tensor, params: ConvParams, act: Act) -> FusedConv {
         // Depthwise convs run a direct kernel and never use packed weights.
-        let depthwise = params.groups > 1 && weight.dim(1) == 1 && (weight.ndim() < 5 || weight.dim(2) == 1);
-        let packed = (!depthwise).then(|| PackedConvWeights::new(&weight, params.groups));
         let blocked = if blocked::enabled() { BlockedConv::new(&weight, &bias, &params, act) } else { None };
-        FusedConv { weight, bias, params, act, packed, blocked, gpu: std::sync::OnceLock::new() }
+        FusedConv { weight, bias, params, act, packed: std::sync::OnceLock::new(), blocked, gpu: std::sync::OnceLock::new() }
     }
 
     /// Like [`FusedConv::run_feat`], borrowing its operands (they may have other users).
@@ -141,7 +141,13 @@ impl FusedConv {
     }
 
     pub fn run(&self, x: &Tensor, residual: Option<&Tensor>) -> Tensor {
-        kernels::conv::conv_forward_fused(x, &self.weight, Some(&self.bias), residual, &self.params, self.act, self.packed.as_ref())
+        let packed = self.packed.get_or_init(|| {
+            // depthwise convs run a direct kernel and never use packed weights
+            let p = &self.params;
+            let depthwise = p.groups > 1 && self.weight.dim(1) == 1 && (self.weight.ndim() < 5 || self.weight.dim(2) == 1);
+            (!depthwise).then(|| PackedConvWeights::new(&self.weight, p.groups))
+        });
+        kernels::conv::conv_forward_fused(x, &self.weight, Some(&self.bias), residual, &self.params, self.act, packed.as_ref())
     }
 }
 
