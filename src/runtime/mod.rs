@@ -4,5 +4,6 @@
 pub mod cuda;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod opencl;
 pub mod parallel;
 pub mod simd;

@@ -32,6 +32,8 @@ pub use gpu::GpuModel;
 mod metal;
 #[cfg(target_os = "macos")]
 pub use metal::MetalModel;
+mod opencl;
+pub use opencl::ClModel;
 
 #[derive(Clone)]
 enum Src {

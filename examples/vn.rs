@@ -9,6 +9,7 @@
 //! vn profile MODEL.(vn|onnx) N,C,H,W [TOP] [--all] [--reps R]  # time per step (VANILLA_NUM_THREADS)
 //! vn cuda    MODEL.(vn|onnx) N,C,H,W [--seconds S]  # on the GPU: time, agreement with the CPU, steps left on the CPU
 //! vn metal   MODEL.(vn|onnx) N,C,H,W [--seconds S]  # the same on the Apple GPU (macOS)
+//! vn opencl  MODEL.(vn|onnx) N,C,H,W [--seconds S]  # the same on an OpenCL GPU (AMD Radeon, Intel)
 //! vn bench   MODEL.(vn|onnx) N,C,H,W [--threads T] [--min-time S]
 //! ```
 
@@ -279,6 +280,79 @@ fn main() {
             let (med, min) = gm.bench(std::slice::from_ref(&x), arg(&args, "--seconds").map_or(2.0, |s| s.parse().unwrap()), 10).unwrap();
             println!(
                 r#"{{"framework": "vanilla-core cuda", "model": {:?}, "shape": {:?}, "median_ms": {med:.3}, "min_ms": {min:.3}, "rel_diff_vs_cpu": {:.3e}, "rel_err_vs_ref": {}, "cpu_rel_err_vs_ref": {}, "cpu_steps": {:?}}}"#,
+                args[1],
+                args[2],
+                gpu.max_abs_diff(&cpu) / scale,
+                vs_ref(&gpu),
+                vs_ref(&cpu),
+                gm.cpu_steps()
+            );
+        }
+        Some("opencl") => {
+            // the OpenCL GPU executor (AMD Radeon, Intel, ...): what runs where, agreement with the CPU plan, and GPU time per run
+            let m = model(&args[1]);
+            let gm = m.opencl().unwrap_or_else(|e| {
+                eprintln!("opencl: {e}");
+                std::process::exit(1)
+            });
+            let dims: Vec<usize> = args[2].split(',').map(|d| d.parse().unwrap()).collect();
+            // --input FILE: raw little-endian f32 of that shape (else uniform [0, 1) from a fixed seed);
+            // --ref FILE: raw f64 reference output, for the error as bench/gpu_rivals.py measures it
+            let x = match arg(&args, "--input") {
+                Some(f) => {
+                    let b = std::fs::read(f).unwrap();
+                    let v: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                    Tensor::from_vec(v, dims)
+                }
+                None => Tensor::rand_uniform(dims, 0.0, 1.0, &mut Rng::new(0)),
+            };
+            let (cpu, gpu) = (m.run1(&x).unwrap(), gm.run1(&x).unwrap());
+            let vs_ref = |y: &Tensor| -> String {
+                let Some(f) = arg(&args, "--ref") else { return "null".into() };
+                let b = std::fs::read(f).unwrap();
+                let r: Vec<f64> = b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+                assert_eq!(r.len(), y.numel(), "reference size");
+                let scale = r.iter().fold(0f64, |a, v| a.max(v.abs())).max(1e-30);
+                let d = y.data().iter().zip(&r).fold(0f64, |a, (p, q)| a.max((*p as f64 - q).abs()));
+                format!("{:.3e}", d / scale)
+            };
+            let scale = cpu.data().iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-30);
+            if args.iter().any(|a| a == "--profile") {
+                let p = gm.profile(std::slice::from_ref(&x), 10).unwrap();
+                let total: f64 = p.iter().map(|s| s.3).sum();
+                let mut kinds: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+                for (_, d, _, t) in &p {
+                    let k = d.split(['[', ' ']).next().unwrap().to_string() + if d.contains("[blocked]") || d.contains("Conv") { if d.contains(", 1, 1]") { " 1x1" } else { " kxk" } } else { "" };
+                    let e = kinds.entry(k).or_default();
+                    e.0 += t;
+                    e.1 += 1;
+                }
+                println!("total {total:.2} ms (steps synchronised one by one)");
+                let mut kv: Vec<_> = kinds.into_iter().collect();
+                kv.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+                for (k, (t, n)) in kv {
+                    println!("  {k:<22} {t:8.3} ms {:5.1}%  ({n} steps)", 100.0 * t / total);
+                }
+                let mut steps: Vec<_> = p.iter().collect();
+                steps.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+                for (n, d, dims, t) in steps.iter().take(12) {
+                    // conv GFLOP/s from the weight shape in the description and the output shape
+                    let flops = d
+                        .strip_prefix("Conv[")
+                        .and_then(|r| r.split(']').next())
+                        .map(|w| {
+                            let w: Vec<f64> = w.split(", ").map(|v| v.parse().unwrap()).collect();
+                            let macs = w[1] * w[2] * w[3] * dims.iter().product::<usize>() as f64;
+                            format!("  {:.0} GFLOP/s", 2.0 * macs / t / 1e6)
+                        })
+                        .unwrap_or_default();
+                    println!("  {t:8.3} ms  {n:<28} {d} -> {dims:?}{flops}");
+                }
+                return;
+            }
+            let (med, min) = gm.bench(std::slice::from_ref(&x), arg(&args, "--seconds").map_or(2.0, |s| s.parse().unwrap()), 10).unwrap();
+            println!(
+                r#"{{"framework": "vanilla-core opencl", "model": {:?}, "shape": {:?}, "median_ms": {med:.3}, "min_ms": {min:.3}, "rel_diff_vs_cpu": {:.3e}, "rel_err_vs_ref": {}, "cpu_rel_err_vs_ref": {}, "cpu_steps": {:?}}}"#,
                 args[1],
                 args[2],
                 gpu.max_abs_diff(&cpu) / scale,
