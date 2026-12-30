@@ -378,6 +378,18 @@ fn os_physical_cores() -> Option<usize> {
     None
 }
 
+/// `(0..n).map(f)` with the items computed in parallel; results in index order.
+pub fn parallel_map<T: Send + Default + Clone>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out = vec![T::default(); n];
+    let p = SyncPtr(out.as_mut_ptr());
+    let p = &p;
+    parallel_for(n, |i| {
+        // SAFETY: each task writes its own slot.
+        unsafe { *p.0.add(i) = f(i) };
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

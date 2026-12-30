@@ -137,9 +137,11 @@ pub struct ResNet {
     pub conv1: Conv,
     pub bn1: BatchNorm,
     pub maxpool: Option<MaxPool>,
-    pub layers: Vec<Vec<BasicBlock>>,
+    pub layers: Vec<Vec<Arc<BasicBlock>>>,
     pub fc: Linear,
     stem: Mutex<Option<Arc<FusedConv>>>,
+    /// recompute each residual block in backward instead of keeping its activations ([`ResNet::set_checkpoint`])
+    checkpoint: std::sync::atomic::AtomicBool,
 }
 
 impl ResNet {
@@ -151,7 +153,7 @@ impl ResNet {
             let mut stage = Vec::new();
             for b in 0..n {
                 let stride = if b == 0 && i > 0 { 2 } else { 1 };
-                stage.push(BasicBlock::new(cin, w, stride));
+                stage.push(Arc::new(BasicBlock::new(cin, w, stride)));
                 cin = w;
             }
             layers.push(stage);
@@ -163,7 +165,14 @@ impl ResNet {
             layers,
             fc: Linear::new(cin, classes),
             stem: Mutex::new(None),
+            checkpoint: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Activation checkpointing of every residual block in training (see [`crate::autograd::checkpoint`]): only each
+    /// block's input is kept for backward, and the block is rerun there.
+    pub fn set_checkpoint(&self, on: bool) {
+        self.checkpoint.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// torchvision `resnet18` (224x224 inputs).
@@ -174,6 +183,11 @@ impl ResNet {
     /// CIFAR ResNet-(6n+2): `n = 3` gives ResNet-20.
     pub fn cifar(n: usize, classes: usize) -> ResNet {
         ResNet::build(3, 1, 16, false, &[16, 32, 64], &[n, n, n], classes)
+    }
+
+    /// The CIFAR ResNet-(6n+2) with every width times `k` (the stem too), as wide ResNets scale it.
+    pub fn cifar_wide(n: usize, k: usize, classes: usize) -> ResNet {
+        ResNet::build(3, 1, 16 * k, false, &[16 * k, 32 * k, 64 * k], &[n, n, n], classes)
     }
 }
 
@@ -203,9 +217,17 @@ impl Module for ResNet {
         if let Some(mp) = &self.maxpool {
             h = mp.forward(&h);
         }
+        let ckpt = self.checkpoint.load(std::sync::atomic::Ordering::Relaxed);
         for stage in &self.layers {
             for b in stage {
-                h = b.forward(&h);
+                h = if ckpt {
+                    let mut ps = Vec::new();
+                    b.visit_params("", &mut |_, p| ps.push(p.clone()));
+                    let blk = b.clone();
+                    crate::autograd::checkpoint(&h, &ps, Arc::new(move |v: &Var| blk.forward(v)))
+                } else {
+                    b.forward(&h)
+                };
             }
         }
         let h = F::flatten(&F::global_avg_pool(&h));

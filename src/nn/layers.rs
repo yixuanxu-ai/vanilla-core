@@ -302,12 +302,19 @@ impl BatchNorm {
         self.training.load(Ordering::Relaxed)
     }
     pub(crate) fn forward_act(&self, x: &Var, relu: bool) -> Var {
+        use crate::autograd::{phase, Phase};
         let mut rm = self.running_mean.lock().unwrap();
         let mut rv = self.running_var.lock().unwrap();
         let training = self.is_training();
-        if training && crate::autograd::is_grad_enabled() {
+        let ph = phase();
+        if training && ph != Phase::Recompute && (crate::autograd::is_grad_enabled() || ph == Phase::CheckpointForward) {
             let mut nb = self.num_batches_tracked.lock().unwrap();
             nb.data_mut()[0] += 1.0;
+        }
+        if ph == Phase::Recompute {
+            // a checkpoint's rerun: the statistics were updated in its first pass
+            let (mut m2, mut v2) = (rm.clone(), rv.clone());
+            return F::batch_norm(x, self.weight.as_ref(), self.bias.as_ref(), &mut m2, &mut v2, training, self.momentum, self.eps, relu);
         }
         F::batch_norm(x, self.weight.as_ref(), self.bias.as_ref(), &mut rm, &mut rv, training, self.momentum, self.eps, relu)
     }
@@ -532,6 +539,49 @@ impl Module for Dropout {
     }
 }
 
+/// Activation checkpointing of a module ([`crate::autograd::checkpoint`]): its intermediate values are not kept for
+/// backward but recomputed there. Wrap blocks of a network (residual blocks, stages) to train with less memory at
+/// the cost of one more forward pass of each wrapped block.
+pub struct Checkpoint {
+    pub inner: Arc<dyn Module>,
+}
+
+impl Checkpoint {
+    pub fn new(m: impl Module + 'static) -> Checkpoint {
+        Checkpoint { inner: Arc::new(m) }
+    }
+    pub fn boxed(m: Box<dyn Module>) -> Checkpoint {
+        Checkpoint { inner: Arc::from(m) }
+    }
+}
+
+impl Module for Checkpoint {
+    fn forward(&self, x: &Var) -> Var {
+        let mut ps = Vec::new();
+        self.inner.visit_params("", &mut |_, p| ps.push(p.clone()));
+        let m = self.inner.clone();
+        crate::autograd::checkpoint(x, &ps, Arc::new(move |v: &Var| m.forward(v)))
+    }
+    fn infer(&self, x: &Tensor) -> Tensor {
+        self.inner.infer(x)
+    }
+    fn visit_params(&self, prefix: &str, f: &mut dyn FnMut(&str, &Var)) {
+        self.inner.visit_params(prefix, f)
+    }
+    fn visit_buffers(&self, prefix: &str, f: &mut dyn FnMut(&str, &Mutex<Tensor>)) {
+        self.inner.visit_buffers(prefix, f)
+    }
+    fn set_training(&self, t: bool) {
+        self.inner.set_training(t)
+    }
+    fn prepare_inference(&self) {
+        self.inner.prepare_inference()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 pub struct Identity;
 
 impl Module for Identity {
@@ -681,5 +731,89 @@ impl Module for Sequential {
     }
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::optim::{backward_and_step, Adam, Optimizer};
+    use crate::tensor::rng::{manual_seed, Rng};
+
+    fn block(cin: usize, cout: usize) -> Sequential {
+        Sequential::new(vec![Box::new(Conv2d(cin, cout, 3, 1, 1)), Box::new(BatchNorm2d(cout)), Box::new(ReLU()), Box::new(Dropout::new(0.2)), Box::new(Conv2d(cout, cout, 3, 1, 1)), Box::new(BatchNorm2d(cout))])
+    }
+
+    fn net(ckpt: bool) -> Sequential {
+        manual_seed(11);
+        let (a, b) = (block(3, 8), block(8, 8));
+        let wrap = |s: Sequential| -> Box<dyn Module> { if ckpt { Box::new(Checkpoint::new(s)) } else { Box::new(s) } };
+        Sequential::new(vec![wrap(a), Box::new(ReLU()), wrap(b), Box::new(MaxPool2d(2, 2, 0))])
+    }
+
+    fn params(m: &dyn Module) -> Vec<Var> {
+        let mut v = Vec::new();
+        m.visit_params("", &mut |_, p| v.push(p.clone()));
+        v
+    }
+
+    fn buffers(m: &dyn Module) -> Vec<Vec<f32>> {
+        let mut v = Vec::new();
+        m.visit_buffers("", &mut |_, b| v.push(b.lock().unwrap().data().to_vec()));
+        v
+    }
+
+    /// Checkpointed blocks train exactly as plain ones: the same losses, parameters, BatchNorm statistics and
+    /// counters over several Adam steps with dropout; also with the update inside backward.
+    #[test]
+    fn checkpoint_trains_like_plain() {
+        let mut r = Rng::new(3);
+        let xs: Vec<Tensor> = (0..3).map(|_| Tensor::randn([2, 3, 8, 8], &mut r)).collect();
+        let run = |ckpt: bool, fused: bool| {
+            let m = net(ckpt);
+            let ps = params(&m);
+            let mut opt = Adam::new(ps.clone(), 1e-2);
+            let mut losses = Vec::new();
+            for (t, x) in xs.iter().enumerate() {
+                manual_seed(100 + t as u64);
+                let y = m.forward(&Var::constant(x.clone()));
+                let loss = F::mul(&y, &y).mean();
+                losses.push(loss.item());
+                if fused {
+                    backward_and_step(&loss, &mut opt);
+                } else {
+                    opt.zero_grad();
+                    loss.backward();
+                    opt.step();
+                }
+            }
+            let nb: Vec<f32> = {
+                let mut v = Vec::new();
+                for l in &m.layers {
+                    let inner: &dyn Module = match l.as_any().downcast_ref::<Checkpoint>() {
+                        Some(c) => c.inner.as_ref(),
+                        None => l.as_ref(),
+                    };
+                    if let Some(s) = inner.as_any().downcast_ref::<Sequential>() {
+                        for b in &s.layers {
+                            if let Some(bn) = b.as_any().downcast_ref::<BatchNorm>() {
+                                v.push(bn.num_batches_tracked.lock().unwrap().data()[0]);
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            (losses, ps.iter().map(|p| p.value().data().to_vec()).collect::<Vec<_>>(), buffers(&m), nb)
+        };
+        let base = run(false, false);
+        assert_eq!(base.3, vec![3.0; 4], "batch norm counters");
+        for (ckpt, fused) in [(true, false), (false, true), (true, true)] {
+            let got = run(ckpt, fused);
+            assert_eq!(got.0, base.0, "losses, checkpoint {ckpt} fused {fused}");
+            assert_eq!(got.1, base.1, "parameters, checkpoint {ckpt} fused {fused}");
+            assert_eq!(got.2, base.2, "running statistics, checkpoint {ckpt} fused {fused}");
+            assert_eq!(got.3, base.3, "batch counters, checkpoint {ckpt} fused {fused}");
+        }
     }
 }

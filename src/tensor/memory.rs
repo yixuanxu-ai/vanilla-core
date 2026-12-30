@@ -16,18 +16,35 @@ pub const ALIGN: usize = 64;
 
 /// Number of sub-classes per power of two. 4 => at most 25% slack.
 const SUBCLASSES: usize = 4;
+/// Buffers from this many elements (16 MiB) on get finer classes: the weights, optimizer state and weight
+/// gradients of big models, where 25% slack on each copy would decide what fits in memory.
+const LARGE: usize = 1 << 22;
+/// Sub-classes per power of two for large buffers: at most 1/64 (1.6%) slack.
+const LARGE_SUBCLASSES: usize = 64;
 /// Smallest size class, in elements.
 const MIN_CLASS: usize = 16;
 
 /// Round an element count up to its size class.
 #[inline]
 pub fn size_class(n: usize) -> usize {
+    class(n, n >= LARGE)
+}
+
+/// Size classes of scratch buffers: coarse at every size (they are short-lived and their sizes vary, so sharing
+/// a class matters more than slack). A coarse class is also a fine one, so the two kinds still reuse each other.
+#[inline]
+fn scratch_class(n: usize) -> usize {
+    class(n, false)
+}
+
+#[inline]
+fn class(n: usize, fine: bool) -> usize {
     if n <= MIN_CLASS {
         return MIN_CLASS;
     }
     let bits = usize::BITS - (n - 1).leading_zeros(); // ceil(log2(n))
     let pow = 1usize << bits; // >= n
-    let step = (pow / 2) / SUBCLASSES;
+    let step = (pow / 2) / if fine { LARGE_SUBCLASSES } else { SUBCLASSES };
     if step == 0 {
         return pow;
     }
@@ -88,7 +105,10 @@ impl AlignedBuf {
     /// Get a buffer with `len` elements, from the pool when possible.
     /// Contents are unspecified (but initialised).
     pub fn new_uninit(len: usize) -> AlignedBuf {
-        let cap = size_class(len);
+        Self::new_uninit_cap(len, size_class(len))
+    }
+
+    fn new_uninit_cap(len: usize, cap: usize) -> AlignedBuf {
         if let Some(mut b) = POOL.take(cap) {
             b.len = len;
             STATS.pool_hits.fetch_add(1, Ordering::Relaxed);
@@ -316,7 +336,7 @@ pub struct Workspace(AlignedBuf);
 
 impl Workspace {
     pub fn new(len: usize) -> Self {
-        Workspace(AlignedBuf::new_uninit(len))
+        Workspace(AlignedBuf::new_uninit_cap(len, scratch_class(len)))
     }
     #[inline]
     pub fn ptr(&mut self) -> *mut f32 {
@@ -342,6 +362,14 @@ mod tests {
             assert!(c <= MIN_CLASS.max(n + n / 2), "n={n} c={c}");
             prev = c;
         }
+        // large buffers: within 1/64 of their size, still monotone across the boundary
+        let mut prev = size_class(LARGE - 1);
+        for n in (LARGE..LARGE * 9).step_by(7919) {
+            let c = size_class(n);
+            assert!(c >= n && c >= prev && (c - n) as f64 <= n as f64 / 64.0, "n={n} c={c}");
+            prev = c;
+        }
+        assert_eq!(size_class(7168 * 7168), 7168 * 7168);
     }
 
     #[test]
