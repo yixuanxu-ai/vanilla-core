@@ -155,7 +155,7 @@ impl Model {
                     let bias = b.clone().unwrap_or_else(|| Tensor::zeros([w.dim(0)]));
                     Prep::Linear { w: e(GemmW::new(w.data(), w.dim(0)))?, b: e(g.upload(bias.data()))?, acts: Act2 { c1, a1, b1, c2, a2, b2 } }
                 }
-                Kern::Linear { .. } | Kern::Gemm { .. } | Kern::MatMul | Kern::ConvTranspose { .. } => Prep::Cpu,
+                Kern::Linear { .. } | Kern::Gemm { .. } | Kern::MatMul | Kern::ConvTranspose { .. } | Kern::DeformConv { .. } => Prep::Cpu,
                 _ => Prep::Plain,
             });
         }

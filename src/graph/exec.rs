@@ -87,6 +87,8 @@ enum Kern {
     Conv { fc: Box<FusedConv>, pad: Option<(Vec<usize>, Vec<usize>)>, residual: bool },
     /// `act(crop(convT(x, w)) + b)`, `w: [cin, cout, kh, kw]`; `wflip` for stride 1 (prepared at load)
     ConvTranspose { w: Tensor, wflip: Option<Tensor>, b: Vec<f32>, s: [usize; 2], d: [usize; 2], crop: [i64; 4], act: Act },
+    /// runtime inputs: x, offset, [mask]
+    DeformConv { w: Tensor, b: Option<Tensor>, p: crate::kernels::deform::DeformParams, act: Act, mask: bool },
     Affine { scale: Vec<f32>, shift: Vec<f32>, relu: bool },
     Unary(Unary),
     MaxPool { p: PoolParams, pad: Option<(Vec<usize>, Vec<usize>)> },
@@ -221,6 +223,7 @@ impl Model {
             let runtime_ins: Vec<String> = match &n.op {
                 Op::Conv { .. } => std::iter::once(n.inputs[0].clone()).chain(n.inputs.get(3).cloned()).collect(),
                 Op::ConvTranspose { .. } => n.inputs[..1].to_vec(),
+                Op::DeformConv { .. } => [Some(&n.inputs[0]), Some(&n.inputs[2]), n.inputs.get(4)].into_iter().flatten().filter(|s| !s.is_empty()).cloned().collect(),
                 Op::Linear { .. } | Op::Affine { .. } => n.inputs[..1].to_vec(),
                 _ => n.inputs.clone(),
             };
@@ -253,6 +256,15 @@ impl Model {
                     let s = [strides[0], strides[1]];
                     let wflip = (s == [1, 1]).then(|| conv::flip_transpose_weights(&wt, 1));
                     Kern::ConvTranspose { w: wt, wflip, b: b.to_vec(), s, d: [dilations[0], dilations[1]], crop: [crop[0], crop[1], crop[2], crop[3]], act }
+                }
+                Op::DeformConv { strides, pads, dilations, groups, offset_groups, act } => {
+                    let wt = w(&n.inputs[1], &n.name)?;
+                    let b = n.inputs.get(3).filter(|s| !s.is_empty()).map(|b| w(b, &n.name)).transpose()?;
+                    if wt.ndim() != 4 || b.as_ref().is_some_and(|b| b.numel() != wt.dim(0)) {
+                        return Err(format!("{}: bad deformable conv weight/bias", n.name));
+                    }
+                    let p = crate::kernels::deform::DeformParams { stride: [strides[0], strides[1]], pad: [pads[0], pads[1]], dilation: [dilations[0], dilations[1]], groups, offset_groups };
+                    Kern::DeformConv { w: wt, b, p, act, mask: n.inputs.get(4).is_some_and(|s| !s.is_empty()) }
                 }
                 Op::Affine { relu } => Kern::Affine { scale: w(&n.inputs[1], &n.name)?.to_vec(), shift: w(&n.inputs[2], &n.name)?.to_vec(), relu },
                 Op::Linear { act } => {
@@ -359,6 +371,7 @@ fn describe(k: &Kern) -> String {
         {
             match k {
                 Kern::Conv { fc, residual, pad, .. } => format!("Conv{:?} act={:?}{}{}{}", fc.weight.dims(), fc.act, if *residual { " +residual" } else { "" }, if fc.has_blocked() { " [blocked]" } else { "" }, if pad.is_some() { " +pad" } else { "" }),
+                Kern::DeformConv { w, p, act, mask, .. } => format!("DeformConv{:?} s={:?} p={:?} d={:?} g={} og={} mask={mask} act={act:?}", w.dims(), p.stride, p.pad, p.dilation, p.groups, p.offset_groups),
                 Kern::ConvTranspose { w, s, crop, act, .. } => format!("ConvTranspose{:?} s={s:?} crop={crop:?} act={act:?}", w.dims()),
                 Kern::Affine { relu, .. } => format!("ChannelAffine relu={relu}"),
                 Kern::Unary(u) => format!("{u:?}"),
@@ -775,6 +788,12 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             let (full, done) = conv::conv_transpose_full(&x, w, *s, *d, wflip.as_ref(), epi);
             Feat::Plain(if done { full } else { conv_transpose_finish(&full, b, *crop, *act)? })
         }
+        Kern::DeformConv { w, b, p, act, mask } => {
+            let (x, off) = (plain(vals, &ins[0]), plain(vals, &ins[1]));
+            let m = mask.then(|| plain(vals, &ins[2]));
+            let y = crate::kernels::deform::deform_conv_forward(&x, w, &off, m.as_ref(), b.as_ref(), p)?;
+            Feat::Plain(add_act(y, *act))
+        }
         Kern::Affine { scale, shift, relu } => {
             if let Feat::Blocked(b) = &*get(vals, &ins[0]) {
                 if b.c == scale.len() {
@@ -1106,6 +1125,62 @@ mod tests {
     /// Transposed convs (kernels 1-4, strides 1-3, dilations, crops incl. negative = bias-only border) followed by a
     /// batch norm and ReLU: folded into one step, through .vn and the ONNX writer/reader, against a float64
     /// transposed conv written out from its definition.
+    /// A DCNv2 block as a graph: offsets and mask predicted by convs from x, the deformable conv with a fused ReLU;
+    /// through .vn and through ONNX (opset 19), against the autograd/kernel path computed directly. With
+    /// VANILLA_DUMP_DEFORM=DIR the ONNX file and the input/output are written there (for ONNX Runtime).
+    #[test]
+    fn deform_conv_graph() {
+        use crate::kernels::deform::{deform_conv_forward, DeformParams};
+        let mut rng = Rng::new(10);
+        let nd = |name: &str, op: Op, ins: &[&str], out: &str| Node { name: name.into(), op, inputs: ins.iter().map(|s| s.to_string()).collect(), outputs: vec![out.into()] };
+        let (n, c, cout, h, w, og) = (2, 8, 6, 9, 10, 2);
+        let x = Tensor::randn([n, c, h, w], &mut rng);
+        let wo = Tensor::from_vec(Tensor::randn([2 * og * 9 * c * 9], &mut rng).data().iter().map(|v| v * 0.3).collect(), [2 * og * 9, c, 3, 3]);
+        let bo = Tensor::randn([2 * og * 9], &mut rng);
+        let wm = Tensor::randn([og * 9, c, 3, 3], &mut rng);
+        let bm = Tensor::randn([og * 9], &mut rng);
+        let wd = Tensor::randn([cout, c / 2, 3, 3], &mut rng);
+        let bd = Tensor::randn([cout], &mut rng);
+        let conv = |act| Op::Conv { strides: vec![1, 1], pads: vec![1; 4], dilations: vec![1, 1], groups: 1, act };
+        let g = Graph {
+            inputs: vec![("x".into(), vec![-1, c as i64, h as i64, w as i64])],
+            outputs: vec!["y".into()],
+            nodes: vec![
+                nd("off", conv(Act::None), &["x", "wo", "bo"], "off"),
+                nd("mc", conv(Act::None), &["x", "wm", "bm"], "mc"),
+                nd("ms", Op::Sigmoid, &["mc"], "m"),
+                nd("dc", Op::DeformConv { strides: vec![1, 1], pads: vec![1; 4], dilations: vec![1, 1], groups: 2, offset_groups: og, act: Act::None }, &["x", "wd", "off", "bd", "m"], "d"),
+                nd("r", Op::Relu, &["d"], "y"),
+            ],
+            weights: vec![("wo".into(), wo.clone()), ("bo".into(), bo.clone()), ("wm".into(), wm.clone()), ("bm".into(), bm.clone()), ("wd".into(), wd.clone()), ("bd".into(), bd.clone())],
+            meta: vec![],
+            quant: vec![],
+        };
+        let cp = crate::kernels::conv::ConvParams::uniform(2, 1, 1, 1, 1);
+        let off = crate::kernels::conv::conv_forward(&x, &wo, Some(&bo), &cp);
+        let m = map(&crate::kernels::conv::conv_forward(&x, &wm, Some(&bm), &cp), |v| 1.0 / (1.0 + (-v).exp()));
+        let p = DeformParams { pad: [1, 1], groups: 2, offset_groups: og, ..Default::default() };
+        let want = map(&deform_conv_forward(&x, &wd, &off, Some(&m), Some(&bd), &p).unwrap(), |v| v.max(0.0));
+        let scale = want.data().iter().fold(0f32, |a, v| a.max(v.abs()));
+        let check = |m: &Model, what: &str| {
+            let got = m.run1(&x).unwrap();
+            assert_eq!(got.dims(), want.dims(), "{what}");
+            let e = got.max_abs_diff(&want) / scale;
+            assert!(e < 1e-5, "{what}: max diff {e:.2e}");
+        };
+        let mv = through_vn(&g);
+        assert!(mv.summary().contains("DeformConv") && mv.summary().contains("act=Relu"), "ReLU fused into the deformable conv:\n{}", mv.summary());
+        check(&mv, "vn");
+        let onnx = crate::graph::onnx::export(&crate::graph::opt::optimize(&g).unwrap()).unwrap();
+        check(&Model::new(&crate::graph::onnx::import(&onnx).unwrap()).unwrap(), "onnx");
+        if let Ok(dir) = std::env::var("VANILLA_DUMP_DEFORM") {
+            let raw = |t: &Tensor| t.data().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            std::fs::write(format!("{dir}/dcn.onnx"), &onnx).unwrap();
+            std::fs::write(format!("{dir}/dcn_x.f32"), raw(&x)).unwrap();
+            std::fs::write(format!("{dir}/dcn_y.f32"), raw(&mv.run1(&x).unwrap())).unwrap();
+        }
+    }
+
     #[test]
     fn conv_transpose_matches_float64() {
         let mut rng = Rng::new(9);

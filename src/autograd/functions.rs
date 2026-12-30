@@ -119,6 +119,32 @@ pub fn conv(x: &Var, w: &Var, b: Option<&Var>, p: ConvParams) -> Var {
     }))
 }
 
+/// Deformable conv (v1 without `mask`, v2 with), see [`kernels::deform`]: `x`, `offset`, `mask` and the weights all
+/// take gradients. Backward recomputes the sampled columns chunk by chunk instead of keeping them from forward.
+pub fn deform_conv2d(x: &Var, offset: &Var, mask: Option<&Var>, w: &Var, b: Option<&Var>, p: kernels::deform::DeformParams) -> Var {
+    let (xv, ov, wv) = (x.value(), offset.value(), w.value());
+    let mv = mask.map(|m| m.value());
+    let bv = b.map(|b| b.value());
+    let out = kernels::deform::deform_conv_forward(&xv, &wv, &ov, mv.as_ref(), bv.as_ref(), &p).unwrap_or_else(|e| panic!("{e}"));
+    let mut inputs = vec![x.clone(), offset.clone(), w.clone()];
+    inputs.extend(mask.cloned());
+    inputs.extend(b.cloned());
+    let (has_m, has_b) = (mask.is_some(), b.is_some());
+    Var::from_op(out, inputs, FnBackward("deform_conv2d", move |g: &Tensor, n: &[bool]| {
+        let need_m = has_m && n[3];
+        let need_b = has_b && n[3 + has_m as usize];
+        let gr = kernels::deform::deform_conv_backward(&xv, &wv, &ov, mv.as_ref(), g, &p, [n[0], n[2], n[1], need_m, need_b]).unwrap_or_else(|e| panic!("{e}"));
+        let mut v = vec![gr.dx, gr.doffset, gr.dw];
+        if has_m {
+            v.push(gr.dmask);
+        }
+        if has_b {
+            v.push(gr.db);
+        }
+        v
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Activations
 // ---------------------------------------------------------------------------
@@ -466,5 +492,51 @@ mod tests {
         let w = Var::param(Tensor::ones([2, 2]));
         let y = crate::autograd::no_grad(|| matmul(&w, &w));
         assert!(!y.requires_grad());
+    }
+
+    /// deform_conv2d through autograd gives the kernel's gradients for every input (with and without mask and bias),
+    /// and composes with the convs that predict offsets and mask (DCNv2 block).
+    #[test]
+    fn deform_conv2d_gradients() {
+        use crate::kernels::deform::{deform_conv_backward, DeformParams};
+        let mut rng = Rng::new(41);
+        let p = DeformParams { pad: [1, 1], offset_groups: 2, ..Default::default() };
+        for (with_m, with_b) in [(true, true), (false, true), (true, false), (false, false)] {
+            let x = Var::param(Tensor::randn([2, 4, 6, 7], &mut rng));
+            let off = Var::param(Tensor::randn([2, 36, 6, 7], &mut rng));
+            let m = Var::param(Tensor::rand_uniform([2, 18, 6, 7], 0.0, 1.0, &mut rng));
+            let w = Var::param(Tensor::randn([5, 4, 3, 3], &mut rng));
+            let b = Var::param(Tensor::randn([5], &mut rng));
+            let dy = Tensor::randn([2, 5, 6, 7], &mut rng);
+            let y = deform_conv2d(&x, &off, with_m.then_some(&m), &w, with_b.then_some(&b), p);
+            y.backward_with(dy.clone());
+            let mv = m.value();
+            let k = deform_conv_backward(&x.value(), &w.value(), &off.value(), with_m.then_some(&mv), &dy, &p, [true; 5]).unwrap();
+            assert_eq!(x.grad().unwrap().data(), k.dx.unwrap().data());
+            assert_eq!(off.grad().unwrap().data(), k.doffset.unwrap().data());
+            assert_eq!(w.grad().unwrap().data(), k.dw.unwrap().data());
+            assert_eq!(m.grad().is_some(), with_m);
+            if with_m {
+                assert_eq!(m.grad().unwrap().data(), k.dmask.unwrap().data());
+            }
+            assert_eq!(b.grad().is_some(), with_b);
+            if with_b {
+                assert_eq!(b.grad().unwrap().data(), k.db.unwrap().data());
+            }
+        }
+        // DCNv2 block: offsets and mask predicted from x by convs; the offset conv's weight gets a gradient
+        let x = Var::param(Tensor::randn([1, 4, 6, 6], &mut rng));
+        let wo = Var::param(Tensor::from_vec(Tensor::randn([36 * 4 * 9], &mut rng).data().iter().map(|v| v * 0.1).collect(), [36, 4, 3, 3]));
+        let wm = Var::param(Tensor::randn([18, 4, 3, 3], &mut rng));
+        let w = Var::param(Tensor::randn([5, 4, 3, 3], &mut rng));
+        let cp = ConvParams::uniform(2, 1, 1, 1, 1);
+        let off = conv(&x, &wo, None, cp);
+        let m = activation(&conv(&x, &wm, None, cp), Activation::Sigmoid);
+        let y = deform_conv2d(&x, &off, Some(&m), &w, None, p);
+        y.sum().backward();
+        for (name, v) in [("x", &x), ("offset conv", &wo), ("mask conv", &wm), ("weight", &w)] {
+            let g = v.grad().unwrap_or_else(|| panic!("{name}: no gradient"));
+            assert!(g.data().iter().all(|v| v.is_finite()) && g.data().iter().any(|&v| v != 0.0), "{name}: gradient {:?}", &g.data()[..4]);
+        }
     }
 }

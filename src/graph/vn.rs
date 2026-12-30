@@ -210,6 +210,15 @@ fn encode_op(op: &Op, w: &mut Wr) -> io::Result<u8> {
             w.act(*act);
             1
         }
+        Op::DeformConv { strides, pads, dilations, groups, offset_groups, act } => {
+            w.usizes(strides)?;
+            w.usizes(pads)?;
+            w.usizes(dilations)?;
+            w.u32(u32::try_from(*groups).map_err(|_| bad("groups too large"))?);
+            w.u32(u32::try_from(*offset_groups).map_err(|_| bad("offset groups too large"))?);
+            w.act(*act);
+            6
+        }
         Op::ConvTranspose { strides, dilations, crop, act } => {
             w.usizes(strides)?;
             w.usizes(dilations)?;
@@ -348,6 +357,7 @@ fn decode_op(code: u8, r: &mut Rd) -> io::Result<Op> {
             let n = r.u8()? as usize;
             Op::ConvTranspose { strides, dilations, crop: (0..n).map(|_| r.i64()).collect::<io::Result<_>>()?, act: r.act()? }
         }
+        6 => Op::DeformConv { strides: r.usizes()?, pads: r.usizes()?, dilations: r.usizes()?, groups: r.u32()? as usize, offset_groups: r.u32()? as usize, act: r.act()? },
         3 => Op::Affine { relu: flag(r)? },
         4 => Op::BatchNorm { eps: r.f32()? },
         10 => Op::Relu,

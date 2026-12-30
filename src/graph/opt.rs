@@ -307,7 +307,7 @@ pub fn optimize(g: &Graph) -> Result<Graph> {
                 let a = act_of(op).unwrap();
                 if let Some(p) = prod(0, &nodes) {
                     match &mut nodes[p].as_mut().unwrap().op {
-                        Op::Conv { act: act @ Act::None, .. } | Op::ConvTranspose { act: act @ Act::None, .. } | Op::Linear { act: act @ Act::None } => {
+                        Op::Conv { act: act @ Act::None, .. } | Op::ConvTranspose { act: act @ Act::None, .. } | Op::DeformConv { act: act @ Act::None, .. } | Op::Linear { act: act @ Act::None } => {
                             *act = a;
                             absorbed = Some(p);
                         }

@@ -3,6 +3,7 @@
 pub mod activation;
 pub mod blocked;
 pub mod conv;
+pub mod deform;
 pub mod cuda;
 pub mod cuda_train;
 #[cfg(target_os = "macos")]

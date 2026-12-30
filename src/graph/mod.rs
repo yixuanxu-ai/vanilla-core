@@ -32,6 +32,10 @@ pub enum Op {
     /// output (`(in - 1) * s + d * (k - 1) + 1`) is cropped by `crop` = top, left, bottom, right; a negative value
     /// adds rows or columns that hold only the bias (ONNX's output_padding).
     ConvTranspose { strides: Vec<usize>, dilations: Vec<usize>, crop: Vec<i64>, act: Act },
+    /// 2-d deformable conv (v1/v2, as ONNX DeformConv / torchvision deform_conv2d), `act(dconv(x, offset, mask, w) +
+    /// bias)`; inputs: x, w, offset, [bias], [mask]. `offset: [n, 2 * offset_groups * kh * kw, oh, ow]`, `mask:
+    /// [n, offset_groups * kh * kw, oh, ow]`; pads are top, left, bottom, right (bottom = top, right = left).
+    DeformConv { strides: Vec<usize>, pads: Vec<usize>, dilations: Vec<usize>, groups: usize, offset_groups: usize, act: Act },
     /// `act(x @ w^T + bias)`, `w: [out, in]`; inputs: x, w, [bias]
     Linear { act: Act },
     /// `x * scale[c] + shift[c]` over channel axis 1, optional ReLU; inputs: x, scale, shift
@@ -175,6 +179,7 @@ impl Graph {
             let (lo, hi) = match &node.op {
                 Op::Conv { .. } => (2, 4),
                 Op::ConvTranspose { .. } => (2, 3),
+                Op::DeformConv { .. } => (3, 5),
                 Op::Linear { .. } | Op::Gemm { .. } => (2, 3),
                 Op::Affine { .. } => (3, 3),
                 Op::BatchNorm { .. } => (5, 5),
@@ -187,6 +192,7 @@ impl Graph {
             }
             let required = match &node.op {
                 Op::Conv { .. } | Op::ConvTranspose { .. } | Op::Linear { .. } | Op::Gemm { .. } => 2,
+                Op::DeformConv { .. } => 3,
                 _ => n,
             };
             if node.inputs[..required].iter().any(String::is_empty) {
@@ -207,6 +213,20 @@ impl Graph {
                     }
                     if n == 4 && node.inputs[2].is_empty() {
                         return e("a residual needs a bias input".into());
+                    }
+                }
+                Op::DeformConv { strides, pads, dilations, groups, offset_groups, act } => {
+                    if strides.len() != 2 || dilations.len() != 2 || pads.len() != 4 {
+                        return e(format!("deformable conv is 2-d: strides {strides:?} / pads {pads:?} / dilations {dilations:?}"));
+                    }
+                    if pads[0] != pads[2] || pads[1] != pads[3] {
+                        return e(format!("deformable conv needs symmetric pads, got {pads:?}"));
+                    }
+                    if strides.contains(&0) || dilations.contains(&0) || *groups == 0 || *offset_groups == 0 {
+                        return e("zero stride, dilation, groups or offset groups".into());
+                    }
+                    if let Act::LeakyRelu(a) = act {
+                        finite(*a, "leaky slope")?;
                     }
                 }
                 Op::ConvTranspose { strides, dilations, crop, act } => {
@@ -288,6 +308,7 @@ impl Op {
         match self {
             Op::Conv { .. } => "Conv",
             Op::ConvTranspose { .. } => "ConvTranspose",
+            Op::DeformConv { .. } => "DeformConv",
             Op::Linear { .. } => "Linear",
             Op::Affine { .. } => "Affine",
             Op::BatchNorm { .. } => "BatchNorm",
@@ -329,6 +350,9 @@ impl Op {
         match self {
             Op::Conv { strides, pads, dilations, groups, act } => {
                 let _ = write!(w, " s={} p={} d={} g={groups} act={act:?}", list(strides), list(pads), list(dilations));
+            }
+            Op::DeformConv { strides, pads, dilations, groups, offset_groups, act } => {
+                let _ = write!(w, " s={} p={} d={} g={groups} og={offset_groups} act={act:?}", list(strides), list(pads), list(dilations));
             }
             Op::ConvTranspose { strides, dilations, crop, act } => {
                 let _ = write!(w, " s={} d={} crop={crop:?} act={act:?}", list(strides), list(dilations));

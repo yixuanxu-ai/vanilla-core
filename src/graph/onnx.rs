@@ -540,6 +540,20 @@ fn lower(ctx: &mut Ctx, n: &ONode) -> Result<()> {
             check_auto_pad(n)?;
             Op::Conv { strides: us(attr_ints(n, "strides"))?, pads: us(attr_ints(n, "pads"))?, dilations: us(attr_ints(n, "dilations"))?, groups: attr_i(n, "group", 1) as usize, act: super::Act::None }
         }
+        "DeformConv" => {
+            let two = |v: Vec<i64>, d: i64, len: usize| -> Result<Vec<usize>> {
+                let v = if v.is_empty() { vec![d; len] } else { v };
+                if v.len() != len || v.iter().any(|&x| x < 0) {
+                    return Err(format!("{}: DeformConv is supported in 2-d only", n.name));
+                }
+                Ok(v.into_iter().map(|x| x as usize).collect())
+            };
+            let pads = two(attr_ints(n, "pads"), 0, 4)?;
+            if pads[0] != pads[2] || pads[1] != pads[3] {
+                return Err(format!("{}: DeformConv with asymmetric pads {pads:?} is not supported", n.name));
+            }
+            Op::DeformConv { strides: two(attr_ints(n, "strides"), 1, 2)?, pads, dilations: two(attr_ints(n, "dilations"), 1, 2)?, groups: attr_i(n, "group", 1) as usize, offset_groups: attr_i(n, "offset_group", 1) as usize, act: super::Act::None }
+        }
         "ConvTranspose" => {
             check_auto_pad(n)?;
             if attr_i(n, "group", 1) != 1 {
@@ -892,6 +906,9 @@ fn write_value_info(name: &str, dims: Option<&[i64]>) -> Vec<u8> {
 /// `ModelProto` (opset 17).
 pub fn export(g: &Graph) -> Result<Vec<u8>> {
     g.validate()?;
+    // DeformConv exists from opset 19; graphs without it keep opset 17
+    let opset = if g.nodes.iter().any(|n| matches!(n.op, Op::DeformConv { .. })) { 19 } else { OPSET };
+    let opset_v = opset;
     let mut ex = Ex { nodes: vec![], inits: vec![], n: 0 };
     let wmap: HashMap<&str, &Tensor> = g.weights.iter().map(|(n, t)| (n.as_str(), t)).collect();
     let mut exported: std::collections::HashSet<String> = Default::default();
@@ -945,6 +962,24 @@ pub fn export(g: &Graph) -> Result<Vec<u8>> {
                 };
                 if *act != super::Act::None {
                     ex.act(&format!("{name}.act"), *act, &pre, out);
+                }
+            }
+            Op::DeformConv { strides, pads, dilations, groups, offset_groups, act } => {
+                let w = wmap.get(ins[1]).ok_or_else(|| format!("{name}: deformable conv weight must be constant"))?;
+                let attrs = vec![
+                    ("strides", A::Is(us(strides))),
+                    ("pads", A::Is(us(pads))),
+                    ("dilations", A::Is(us(dilations))),
+                    ("group", A::I(*groups as i64)),
+                    ("offset_group", A::I(*offset_groups as i64)),
+                    ("kernel_shape", A::Is(vec![w.dim(2) as i64, w.dim(3) as i64])),
+                ];
+                if *act == super::Act::None {
+                    ex.node("DeformConv", name, &ins, &[out], &attrs);
+                } else {
+                    let c = ex.fresh(out);
+                    ex.node("DeformConv", name, &ins, &[&c], &attrs);
+                    ex.act(&format!("{name}.act"), *act, &c, out);
                 }
             }
             Op::ConvTranspose { strides, dilations, crop, act } => {
@@ -1050,11 +1085,23 @@ pub fn export(g: &Graph) -> Result<Vec<u8>> {
             }
             Op::GlobalAvgPool => ex.node("GlobalAveragePool", name, &ins, &[out], &[]),
             Op::ReduceMean { axes, keepdims } => {
+                // axes: an attribute up to opset 17, an input from opset 18
                 let mut attrs = vec![("keepdims", A::I(*keepdims as i64))];
-                if !axes.is_empty() {
-                    attrs.push(("axes", A::Is(axes.clone())));
+                if opset >= 18 {
+                    let mut ri = ins.clone();
+                    let an;
+                    if !axes.is_empty() {
+                        an = format!("{name}.axes");
+                        ex.init_i64(&an, axes);
+                        ri.push(&an);
+                    }
+                    ex.node("ReduceMean", name, &ri, &[out], &attrs);
+                } else {
+                    if !axes.is_empty() {
+                        attrs.push(("axes", A::Is(axes.clone())));
+                    }
+                    ex.node("ReduceMean", name, &ins, &[out], &attrs);
                 }
-                ex.node("ReduceMean", name, &ins, &[out], &attrs);
             }
             Op::Add => ex.node("Add", name, &ins, &[out], &[]),
             Op::Sub => ex.node("Sub", name, &ins, &[out], &[]),
@@ -1112,7 +1159,7 @@ pub fn export(g: &Graph) -> Result<Vec<u8>> {
     pb::bytes(&mut model, 7, &graph);
     let mut opset = Vec::new();
     pb::bytes(&mut opset, 1, b"");
-    pb::int(&mut opset, 2, OPSET);
+    pb::int(&mut opset, 2, opset_v);
     pb::bytes(&mut model, 8, &opset);
     Ok(model)
 }
