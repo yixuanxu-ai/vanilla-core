@@ -529,6 +529,26 @@ struct Geo {
     d: [usize; 2],
 }
 
+/// Every `s`-th pixel of a blocked tensor, from the first: `[n, cb, (h-1)/s0+1, (w-1)/s1+1, 8]`.
+fn subsample(x: &Blocked, s: [usize; 2]) -> Blocked {
+    let (n, cb, h, w) = (x.n(), x.cb(), x.h(), x.w());
+    let (oh, ow) = ((h - 1) / s[0] + 1, (w - 1) / s[1] + 1);
+    let mut out = Tensor::empty([n, cb, oh, ow, CB]);
+    let src = x.t.data();
+    let op = SyncPtr(out.data_mut().as_mut_ptr());
+    parallel_for(n * cb, |plane| {
+        // SAFETY: each task writes one output plane
+        let dst = unsafe { std::slice::from_raw_parts_mut(op.get().add(plane * oh * ow * CB), oh * ow * CB) };
+        let sp = &src[plane * h * w * CB..][..h * w * CB];
+        for y in 0..oh {
+            for xo in 0..ow {
+                dst[(y * ow + xo) * CB..][..CB].copy_from_slice(&sp[(y * s[0] * w + xo * s[1]) * CB..][..CB]);
+            }
+        }
+    });
+    Blocked { t: out, c: x.c }
+}
+
 impl BlockedConv {
     /// `None` if the conv is not 2-d, or is grouped with groups that are neither depthwise
     /// nor whole channel blocks.
@@ -654,9 +674,22 @@ impl BlockedConv {
     }
 
     pub(crate) fn run_isa(&self, isa: Isa, x: &Blocked, residual: Option<&Blocked>) -> Blocked {
+        // A strided 1x1 conv without padding is a stride-1 one on every s-th pixel: gathered once, its output rows
+        // run as one span of full tiles. Row by row, a 14-pixel row was tiles of 6 + 6 + 1 + 1, the 1-pixel tiles
+        // loading the weights for one pixel each (ResNet-50's downsampling convs; the Pi ran them at 13 GFLOP/s
+        // against 32 for stride 1).
+        if self.k == [1, 1] && self.p == [0, 0] && self.s != [1, 1] && !self.depthwise && self.groups == 1 && self.cin >= CB {
+            return self.run_core(isa, &subsample(x, self.s), residual, [1, 1]);
+        }
+        self.run_core(isa, x, residual, self.s)
+    }
+
+    /// [`BlockedConv::run_isa`] at stride `s` (this conv's own, or 1 for a pre-subsampled input).
+    fn run_core(&self, isa: Isa, x: &Blocked, residual: Option<&Blocked>, s: [usize; 2]) -> Blocked {
         assert_eq!(x.c, self.cin, "blocked conv: channel mismatch");
         let (n, h, w) = (x.n(), x.h(), x.w());
-        let (oh, ow) = self.out_hw(h, w);
+        let o = |i: usize, a: usize| (i + 2 * self.p[a] - self.d[a] * (self.k[a] - 1) - 1) / s[a] + 1;
+        let (oh, ow) = (o(h, 0), o(w, 1));
         let coutb = self.cout.div_ceil(CB);
         if let Some(r) = residual {
             assert_eq!(r.dims(), [n, self.cout, oh, ow], "blocked conv: residual shape");
@@ -669,7 +702,7 @@ impl BlockedConv {
         let mut out = Tensor::empty([n, coutb, oh, ow, CB]);
         let cinb_g = if self.depthwise { x.cb() } else { x.cb() / self.groups };
         let ci = if self.cin < CB && !self.depthwise { self.cin } else { CB };
-        let g = Geo { cinb: cinb_g, ci, pxs: CB, cs: 1, h, w, oh, ow, k: self.k, s: self.s, p: self.p, d: self.d };
+        let g = Geo { cinb: cinb_g, ci, pxs: CB, cs: 1, h, w, oh, ow, k: self.k, s, p: self.p, d: self.d };
         let xp = crate::runtime::parallel::SyncConstPtr(x.t.as_ptr());
         let rp = crate::runtime::parallel::SyncConstPtr(residual.map_or(std::ptr::null(), |r| r.t.as_ptr()));
         let op = SyncPtr(out.data_mut().as_mut_ptr());
@@ -1630,7 +1663,7 @@ mod tests {
     fn direct_matches_float64() {
         let mut r = Rng::new(5);
         // (cin, cout, h, w, k, s, p)
-        let cases = [(64, 64, 14, 14, 3, 1, 1), (256, 256, 7, 7, 3, 1, 1), (512, 512, 7, 7, 3, 1, 1), (256, 256, 14, 14, 1, 1, 0), (2048, 64, 7, 7, 1, 1, 0), (128, 128, 14, 14, 3, 2, 1), (3, 64, 32, 32, 7, 2, 3)];
+        let cases = [(64, 64, 14, 14, 3, 1, 1), (256, 256, 7, 7, 3, 1, 1), (512, 512, 7, 7, 3, 1, 1), (256, 256, 14, 14, 1, 1, 0), (2048, 64, 7, 7, 1, 1, 0), (128, 128, 14, 14, 3, 2, 1), (3, 64, 32, 32, 7, 2, 3), (256, 512, 28, 28, 1, 2, 0), (64, 96, 15, 13, 1, 3, 0)];
         for &(cin, cout, h, w, k, s, pd) in &cases {
             let prm = ConvParams::uniform(2, s, pd, 1, 1);
             let x = Tensor::from_vec(Tensor::randn([1, cin, h, w], &mut r).data().iter().map(|v| v.abs()).collect(), [1, cin, h, w]);
@@ -1787,6 +1820,7 @@ mod tests {
             ([1, 64, 5, 3], [72, 64, 1, 1], 1, 0, 1, 1, false, Act::None),
             ([1, 16, 11, 13], [8, 16, 1, 1], 2, 0, 1, 1, true, Act::Relu6),
             ([1, 13, 10, 10], [11, 13, 1, 1], 3, 0, 1, 1, false, Act::LeakyRelu(0.2)),
+            ([2, 24, 9, 11], [16, 24, 1, 1], 2, 0, 1, 1, true, Act::Relu),
             // grouped with whole channel blocks (RegNet / ResNeXt style)
             ([2, 48, 9, 9], [48, 8, 3, 3], 1, 1, 1, 6, true, Act::Relu),
             ([1, 32, 12, 12], [64, 16, 3, 3], 2, 1, 1, 2, false, Act::None),
