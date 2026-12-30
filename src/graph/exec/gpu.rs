@@ -494,15 +494,21 @@ impl GpuModel<'_> {
                 if p.padding[1] * 2 > p.kernel[1] || p.padding[2] * 2 > p.kernel[2] || h + 2 * p.padding[1] < p.kernel[1] || w + 2 * p.padding[2] < p.kernel[2] {
                     return self.on_cpu(i, vals);
                 }
-                let out = |inp: usize, k: usize, s: usize, pd: usize| {
+                // ceil mode keeps a last window only if it starts inside the input or its start padding: with the
+                // asymmetric pads applied above, that is the original size plus the start pad (ONNX/PyTorch)
+                let lim = |ax: usize, inp: usize, pd: usize| match &pad {
+                    Some((bg, _)) => x0.dims[2 + ax] + bg[ax],
+                    None => inp + pd,
+                };
+                let out = |ax: usize, inp: usize, k: usize, s: usize, pd: usize| {
                     let num = inp + 2 * pd - k;
                     let mut o = if p.ceil_mode { num.div_ceil(s) } else { num / s } + 1;
-                    if p.ceil_mode && (o - 1) * s >= inp + pd {
+                    if p.ceil_mode && (o - 1) * s >= lim(ax, inp, pd) {
                         o -= 1;
                     }
                     o
                 };
-                let (oh, ow) = (out(h, p.kernel[1], p.stride[1], p.padding[1]), out(w, p.kernel[2], p.stride[2], p.padding[2]));
+                let (oh, ow) = (out(0, h, p.kernel[1], p.stride[1], p.padding[1]), out(1, w, p.kernel[2], p.stride[2], p.padding[2]));
                 let y = alloc(vec![x.dims[0], x.dims[1], oh, ow])?;
                 let mut args = vec![Arg::Ptr(x.ptr()), Arg::Ptr(y.ptr()), u(y.numel()), u(h), u(w), u(oh), u(ow), u(p.kernel[1]), u(p.kernel[2]), u(p.stride[1]), u(p.stride[2]), u(p.padding[1]), u(p.padding[2])];
                 if is_max {

@@ -676,6 +676,7 @@ fn same(a: &Tensor, b: &Tensor, name: &str, what: &str) {
 
 fn check(c: &Case, got: &[Tensor], what: &str, tol: f64) -> f64 {
     assert_eq!(got.len(), 1, "{}: {what}: one output", c.name);
+    assert_eq!(got[0].dims(), &c.want.d[..], "{}: {what}: output shape", c.name);
     let e = rel_err(&got[0], &c.want);
     assert!(e <= tol, "{}: {what}: error {e:.3e} > {tol:.1e}", c.name);
     e

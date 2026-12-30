@@ -553,7 +553,13 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     let mut chunks: HashMap<[u8; 4], &[u8]> = HashMap::new();
     let mut p = HEADER;
     for _ in 0..n_chunks {
-        p = chunk_start(p);
+        // the alignment padding before each chunk is zero: with the checksums of header, chunks and weights, every
+        // byte of the file is checked
+        let next = chunk_start(p);
+        if b.get(p..next).ok_or_else(|| bad("truncated .vn file"))?.iter().any(|&x| x != 0) {
+            return Err(bad(".vn padding is not zero (corrupted file)"));
+        }
+        p = next;
         let h = b.get(p..p + CHUNK_HDR).ok_or_else(|| bad("truncated .vn chunk header"))?;
         let tag: [u8; 4] = h[..4].try_into().unwrap();
         let name = String::from_utf8_lossy(&tag).into_owned();

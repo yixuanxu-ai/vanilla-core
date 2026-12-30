@@ -53,3 +53,21 @@ fn training_step_over_the_limit() {
     assert!(big.is_err());
     assert_eq!(small, Ok(512 * 512));
 }
+
+/// An allocation over the limit inside one of the thread pool's tasks reaches catch_oom as the same error (the
+/// pool re-raises the task's own panic payload on the calling thread).
+#[test]
+fn out_of_memory_inside_parallel_tasks() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    release_cached();
+    set_memory_limit(stats().resident_bytes + (32 << 20));
+    let r = catch_oom(|| {
+        vanilla_core::runtime::parallel::parallel_for(8, |i| {
+            let n = if i == 5 { 16 << 20 } else { 1 << 10 }; // task 5 alone asks for 64 MiB
+            assert!(Tensor::zeros([n]).numel() == n);
+        })
+    });
+    set_memory_limit(0);
+    let e = r.expect_err("over the limit inside a task");
+    assert!(e.requested >= 64 << 20, "{e}");
+}

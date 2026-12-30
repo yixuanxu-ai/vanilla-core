@@ -20,6 +20,9 @@ struct Job {
     next: AtomicUsize,
     done: AtomicUsize,
     panicked: AtomicBool,
+    /// the first task panic's payload, re-raised on the submitting thread (so typed payloads such as
+    /// `OutOfMemory` reach the caller's catch_unwind unchanged)
+    payload: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 // SAFETY: `f` points to a `Sync` closure that outlives every call made through it
 // (the submitting thread waits until `done == n` before returning).
@@ -37,7 +40,11 @@ impl Job {
             // SAFETY: i < n, so the submitter is still waiting and `f` is alive.
             let f = unsafe { &*self.f };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i)));
-            if r.is_err() {
+            if let Err(e) = r {
+                let mut p = self.payload.lock().unwrap_or_else(|e| e.into_inner());
+                if p.is_none() {
+                    *p = Some(e);
+                }
                 self.panicked.store(true, Ordering::Relaxed);
             }
             self.done.fetch_add(1, Ordering::Release);
@@ -116,6 +123,7 @@ impl ThreadPool {
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
+            payload: Mutex::new(None),
         });
         {
             let mut g = self.shared.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -144,7 +152,10 @@ impl ThreadPool {
             }
         }
         if job.panicked.load(Ordering::Relaxed) {
-            panic!("a task panicked inside vanilla-core's thread pool");
+            match job.payload.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(p) => std::panic::resume_unwind(p),
+                None => panic!("a task panicked inside vanilla-core's thread pool"),
+            }
         }
     }
 }

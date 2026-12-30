@@ -85,20 +85,27 @@ pub fn state_dict(m: &dyn Module) -> Vec<(String, Tensor)> {
     v
 }
 
-/// Load tensors by name. Returns the names in `m` that were not found in `tensors`.
+/// Load tensors by name. Returns what was not loaded: the names in `m` not found in `tensors`, and entries whose
+/// shape differs from the model's (as `"name: shape [..] given, [..] in the model"`; that parameter keeps its value).
 /// Extra entries in `tensors` (e.g. `num_batches_tracked`) are ignored.
 pub fn load_state_dict(m: &dyn Module, tensors: &[(String, Tensor)]) -> Vec<String> {
     let map: std::collections::HashMap<&str, &Tensor> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
     let mut missing = Vec::new();
+    let mismatch = |n: &str, given: &[usize], have: &[usize]| format!("{n}: shape {given:?} given, {have:?} in the model");
     m.visit_params("", &mut |n, p| match map.get(n) {
-        Some(t) => {
-            assert_eq!(t.dims(), &p.dims()[..], "shape mismatch for {n}");
-            p.set_value((*t).clone());
-        }
+        Some(t) if t.dims() == &p.dims()[..] => p.set_value((*t).clone()),
+        Some(t) => missing.push(mismatch(n, t.dims(), &p.dims())),
         None => missing.push(n.to_string()),
     });
     m.visit_buffers("", &mut |n, b| match map.get(n) {
-        Some(t) => *b.lock().unwrap() = (*t).clone(),
+        Some(t) => {
+            let mut b = b.lock().unwrap();
+            if t.dims() == b.dims() {
+                *b = (*t).clone();
+            } else {
+                missing.push(mismatch(n, t.dims(), b.dims()));
+            }
+        }
         None => missing.push(n.to_string()),
     });
     missing
