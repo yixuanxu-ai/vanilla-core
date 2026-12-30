@@ -8,7 +8,7 @@
 
 use super::gpu::{broadcast4, reshape_dims};
 use super::*;
-use crate::kernels::metal::{bytes, conv_direct, conv_igemm, ops, run_n, run_simd, take, Act2, Bin4, ConvP, PBuf, PermP, PoolP};
+use crate::kernels::metal::{bytes, conv_direct, conv_igemm, conv_wino, linear_small, ops, wino_filters, wino_uses, run_n, run_simd, take, Act2, Bin4, ConvP, PBuf, PermP, PoolP};
 use crate::runtime::metal::{Arg, Batch, Buf, Gpu};
 use std::sync::Arc;
 
@@ -76,8 +76,9 @@ fn code_of_unary(un: Unary) -> (u32, f32, f32) {
 }
 
 enum Prep {
-    /// a 2-d conv: weights `[cout, cin/groups * kh * kw]`, bias, both activations; `dense` = groups 1 (the GEMM)
-    Conv { w: Buf, b: Buf, dense: bool, acts: Act2 },
+    /// a 2-d conv: weights `[cout, cin/groups * kh * kw]`, bias, both activations; `dense` = groups 1 (the GEMM);
+    /// `wino`: the Winograd-transformed filters of a 3x3 stride-1 conv (used where [`wino_uses`] says so)
+    Conv { w: Buf, b: Buf, dense: bool, wino: Option<Buf>, acts: Act2 },
     Affine { scale: Buf, shift: Buf },
     ConcatAffine { scale: Buf, shift: Buf },
     Linear { w: Buf, b: Buf, acts: Act2 },
@@ -141,7 +142,15 @@ impl Model {
                     } else {
                         let (c1, a1, b1) = code_of_act(fc.act);
                         let (c2, a2, b2) = fuse(i, &mut skip, &mut out_of);
-                        Prep::Conv { w: e(g.upload(fc.weight.data()))?, b: e(g.upload(fc.bias.data()))?, dense: p.groups == 1, acts: Act2 { c1, a1, b1, c2, a2, b2 } }
+                        {
+                            let wd = fc.weight.dims();
+                            let wino = if wd[2] == 3 && wd[3] == 3 && p.stride[1..] == [1, 1] && p.dilation[1..] == [1, 1] && p.groups == 1 && p.padding[1] == p.padding[2] && p.padding[1] <= 1 && wd[1] >= 16 && wd[0] >= 16 {
+                                Some(e(g.upload(&wino_filters(fc.weight.data(), wd[0], wd[1])))?)
+                            } else {
+                                None
+                            };
+                            Prep::Conv { w: e(g.upload(fc.weight.data()))?, b: e(g.upload(fc.bias.data()))?, dense: p.groups == 1, wino, acts: Act2 { c1, a1, b1, c2, a2, b2 } }
+                        }
                     }
                 }
                 Kern::Affine { scale, shift, .. } => Prep::Affine { scale: e(g.upload(scale))?, shift: e(g.upload(shift))? },
@@ -341,7 +350,7 @@ impl MetalModel<'_> {
             return self.on_cpu(i, vals, enc);
         }
         Ok(match (&st.kern, &self.prep[i]) {
-            (Kern::Conv { fc, pad, residual }, Prep::Conv { w, b, dense, acts }) => {
+            (Kern::Conv { fc, pad, residual }, Prep::Conv { w, b, dense, wino, acts }) => {
                 let x0 = self.input(i, 0, vals)?;
                 if x0.dims.len() != 4 {
                     return self.on_cpu(i, vals, enc);
@@ -383,7 +392,9 @@ impl MetalModel<'_> {
                     has_res: res.is_some() as u32,
                     a: *acts,
                 };
-                if *dense {
+                if let Some(u) = wino.as_ref().filter(|_| wino_uses(&cp)) {
+                    e(conv_wino(enc.b(), x.b(), u, b, res.map(|r| r.b()), y.b(), &cp))?;
+                } else if *dense {
                     e(conv_igemm(enc.b(), x.b(), w, b, res.map(|r| r.b()), y.b(), &cp))?;
                 } else {
                     e(conv_direct(enc.b(), x.b(), w, b, res.map(|r| r.b()), y.b(), &cp))?;
@@ -402,7 +413,11 @@ impl MetalModel<'_> {
                 *od.last_mut().unwrap() = out_f;
                 let y = alloc(od)?;
                 let cp = ConvP { n: rows as u32, c: in_f as u32, h: 1, w: 1, cout: out_f as u32, oh: 1, ow: 1, kh: 1, kw: 1, sy: 1, sx: 1, dy: 1, dx: 1, groups: 1, k: in_f as u32, npix: rows as u32, a: *acts, ..Default::default() };
-                e(conv_igemm(enc.b(), x.b(), w, b, None, y.b(), &cp))?;
+                if rows <= 8 {
+                    e(linear_small(enc.b(), x.b(), w, b, y.b(), &cp))?;
+                } else {
+                    e(conv_igemm(enc.b(), x.b(), w, b, None, y.b(), &cp))?;
+                }
                 y
             }
             (Kern::Affine { relu, .. }, Prep::Affine { scale, shift }) => {
@@ -661,6 +676,11 @@ mod tests {
             (32, 32, 15, 15, 3, 1, 1, 1, 32, false),
             (24, 24, 16, 16, 5, 2, 2, 1, 24, true),
             (32, 64, 9, 9, 3, 1, 1, 1, 8, false),
+            // Winograd (see wino_uses): fewer than 128 channels with 256-1024 tiles, odd sizes, padding 0 and 1
+            (32, 48, 33, 31, 3, 1, 1, 1, 1, false),
+            (40, 24, 30, 30, 3, 1, 0, 1, 1, true),
+            // 128+ channels (batch 3 only: 50k tiles x channels)
+            (128, 64, 30, 30, 3, 1, 1, 1, 1, true),
         ];
         let acts = [Act::None, Act::Relu, Act::Relu6, Act::LeakyRelu(0.1)];
         for (ci, &(cin, cout, h, w, k, s, p, d, gr, res)) in cases.iter().enumerate() {
@@ -685,6 +705,24 @@ mod tests {
                 }
                 check(&g, &xs, 2e-5, &format!("conv {cin}->{cout} {h}x{w} k{k} s{s} p{p} d{d} g{gr} res {res} b{batch}"));
             }
+        }
+    }
+
+    /// Linear layers: the small-batch kernel (rows <= 8; in features a multiple of 4 and not) and the GEMM past it.
+    #[test]
+    fn linears_match_cpu() {
+        let mut r = Rng::new(5);
+        for &(rows, inf, outf, act) in &[(1, 2048, 37, Act::Relu), (3, 1030, 100, Act::None), (8, 4096, 64, Act::Relu6), (9, 300, 70, Act::None), (2, 7, 5, Act::LeakyRelu(0.1))] {
+            let w = Tensor::from_vec(Tensor::randn([outf, inf], &mut r).data().iter().map(|v| v / (inf as f32).sqrt()).collect(), [outf, inf]);
+            let b = Tensor::randn([outf], &mut r);
+            let g = Graph {
+                inputs: vec![("x".into(), vec![-1, inf as i64])],
+                outputs: vec!["y".into()],
+                nodes: vec![nd("fc", Op::Linear { act }, &["x", "w", "b"], "y")],
+                weights: vec![("w".into(), w), ("b".into(), b)],
+                ..Default::default()
+            };
+            check(&g, &[Tensor::randn([rows, inf], &mut r)], 2e-5, &format!("linear {rows}x{inf}->{outf} {act:?}"));
         }
     }
 
@@ -718,7 +756,7 @@ mod tests {
                 weights: vec![("w".into(), wt.clone()), ("b".into(), b.clone()), ("wf".into(), wf.clone()), ("bf".into(), bf.clone()), ("se".into(), se.clone())],
                 ..Default::default()
             };
-            check(&g, &[x.clone()], 2e-5, &format!("layers with {un:?}"));
+            check(&g, std::slice::from_ref(&x), 2e-5, &format!("layers with {un:?}"));
         }
     }
 }

@@ -23,6 +23,10 @@ pub struct Ops {
     pub permute6: Pipeline,
     pub softmax_rows: Pipeline,
     pub conv_igemm: Pipeline,
+    pub wino_in: Pipeline,
+    pub wino_out: Pipeline,
+    pub gemm_b: Pipeline,
+    pub linear_small: Pipeline,
     pub conv_direct: Pipeline,
 }
 
@@ -48,6 +52,10 @@ pub fn ops() -> Result<&'static Ops> {
                 permute6: p("permute6")?,
                 softmax_rows: p("softmax_rows")?,
                 conv_igemm: p("conv_igemm")?,
+                wino_in: p("wino_in")?,
+                wino_out: p("wino_out")?,
+                gemm_b: p("gemm_b")?,
+                linear_small: p("linear_small")?,
                 conv_direct: p("conv_direct")?,
                 _lib: lib,
             })
@@ -204,6 +212,95 @@ pub fn conv_igemm(b: &mut Batch, x: &Buf, w: &Buf, bias: &Buf, res: Option<&Buf>
     Ok(())
 }
 
+/// `struct Wino` of the shaders.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct WinoP {
+    pub n: u32,
+    pub c: u32,
+    pub h: u32,
+    pub w: u32,
+    pub oh: u32,
+    pub ow: u32,
+    pub th: u32,
+    pub tw: u32,
+    pub t: u32,
+    pub pad: u32,
+    pub cout: u32,
+}
+
+/// `struct Gemm` of the shaders.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GemmP {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+}
+
+/// Does the Winograd F(2x2, 3x3) path take this conv? 3x3, stride 1, no dilation, one group, the same padding (0 or
+/// 1) on both axes, and channels enough for its GEMMs.
+pub fn wino_fits(p: &ConvP) -> bool {
+    p.kh == 3 && p.kw == 3 && p.sy == 1 && p.sx == 1 && p.dy == 1 && p.dx == 1 && p.groups == 1 && p.py == p.px && p.py <= 1 && p.c >= 16 && p.cout >= 16
+}
+
+/// Is Winograd faster than the GEMM here? Measured on an Apple M2 (ResNet-18 layers, batch 1 and 8): with 128+ input
+/// channels it wins from 50k tiles x channels (1.4-1.7x; below, 0.7-1x); with fewer channels its 16 short GEMMs (K =
+/// cin) lose to the transforms' memory traffic past ~1k tiles (64ch 56x56: 1.67x at batch 1, 0.87x at batch 8). A fixed
+/// rule, not timing at run time, so a model's results do not depend on the machine's load.
+pub fn wino_uses(p: &ConvP) -> bool {
+    let t = p.n as usize * (p.oh as usize).div_ceil(2) * (p.ow as usize).div_ceil(2);
+    wino_fits(p) && if p.c >= 128 { t * p.c as usize >= 50_000 } else { (256..=1024).contains(&t) }
+}
+
+/// U[e] = (G g G^T)[e] of every filter, `[16][cout][cin]`, computed in float64 and rounded once.
+pub fn wino_filters(w: &[f32], cout: usize, cin: usize) -> Vec<f32> {
+    let g = [[1.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.0, 0.0, 1.0f64]];
+    let mut u = vec![0f32; 16 * cout * cin];
+    for o in 0..cout {
+        for ci in 0..cin {
+            let f = &w[(o * cin + ci) * 9..(o * cin + ci) * 9 + 9];
+            for a in 0..4 {
+                for b in 0..4 {
+                    let mut s = 0f64;
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            s += g[a][i] * f[i * 3 + j] as f64 * g[b][j];
+                        }
+                    }
+                    u[((a * 4 + b) * cout + o) * cin + ci] = s as f32;
+                }
+            }
+        }
+    }
+    u
+}
+
+/// The 3x3 stride-1 conv by Winograd F(2x2, 3x3): `u` from [`wino_filters`].
+pub fn conv_wino(b: &mut Batch, x: &Buf, u: &Buf, bias: &Buf, res: Option<&Buf>, y: &Buf, p: &ConvP) -> Result<()> {
+    let o = ops()?;
+    let r = res.unwrap_or(y);
+    let (th, tw) = ((p.oh as usize).div_ceil(2), (p.ow as usize).div_ceil(2));
+    let t = p.n as usize * th * tw;
+    let q = WinoP { n: p.n, c: p.c, h: p.h, w: p.w, oh: p.oh, ow: p.ow, th: th as u32, tw: tw as u32, t: t as u32, pad: p.py, cout: p.cout };
+    // scratch from the pool: handed back when this returns, reused by later dispatches of the same serial encoder
+    let v = take(16 * p.c as usize * t)?;
+    let m = take(16 * p.cout as usize * t)?;
+    run_n(b, &o.wino_in, p.c as usize * t, &[Arg::Buf(x, 0), Arg::Buf(v.buf(), 0), Arg::Bytes(bytes(&q))]);
+    let g = GemmP { m: p.cout, n: t as u32, k: p.c };
+    b.dispatch(&o.gemm_b, [t.div_ceil(64), (p.cout as usize).div_ceil(32), 16], [128, 1, 1], &[Arg::Buf(u, 0), Arg::Buf(v.buf(), 0), Arg::Buf(m.buf(), 0), Arg::Bytes(bytes(&g))]);
+    run_n(b, &o.wino_out, p.cout as usize * t, &[Arg::Buf(m.buf(), 0), Arg::Buf(bias, 0), Arg::Buf(r, 0), Arg::Buf(y, 0), Arg::Bytes(bytes(&q)), Arg::Bytes(bytes(p))]);
+    Ok(())
+}
+
+/// A linear layer of up to 8 rows (`p.n` rows, `p.c` in, `p.cout` out; no residual): one SIMD group per output.
+pub fn linear_small(b: &mut Batch, x: &Buf, w: &Buf, bias: &Buf, y: &Buf, p: &ConvP) -> Result<()> {
+    let o = ops()?;
+    assert!(p.n <= 8 && p.has_res == 0);
+    b.dispatch(&o.linear_small, [(p.cout as usize).div_ceil(8), 1, 1], [256, 1, 1], &[Arg::Buf(x, 0), Arg::Buf(w, 0), Arg::Buf(bias, 0), Arg::Buf(y, 0), Arg::Bytes(bytes(p))]);
+    Ok(())
+}
+
 /// The direct conv (grouped, depthwise): one output per thread.
 pub fn conv_direct(b: &mut Batch, x: &Buf, w: &Buf, bias: &Buf, res: Option<&Buf>, y: &Buf, p: &ConvP) -> Result<()> {
     let o = ops()?;
@@ -211,6 +308,72 @@ pub fn conv_direct(b: &mut Batch, x: &Buf, w: &Buf, bias: &Buf, res: Option<&Buf
     let n = (p.n * p.cout * p.oh * p.ow) as usize;
     run_n(b, &o.conv_direct, n, &[Arg::Buf(x, 0), Arg::Buf(w, 0), Arg::Buf(bias, 0), Arg::Buf(r, 0), Arg::Buf(y, 0), Arg::Bytes(bytes(p))]);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Winograd F(2x2, 3x3) against float64, by the CPU Winograd test's rule: max error over the output scale within
+    /// 1.5x the CPU plain conv path's (floor 1e-6). Sizes odd and even, padding 0 and 1, cin 16-256. The RMS errors of
+    /// Winograd and of the GPU GEMM (two-level sum, the more accurate) are printed for the record.
+    #[test]
+    fn wino_matches_float64() {
+        if !Gpu::available() {
+            eprintln!("no Metal device: skipped");
+            return;
+        }
+        let g = Gpu::get().unwrap();
+        let mut rng = crate::tensor::rng::Rng::new(7);
+        for &(n, c, cout, h, w, pad) in &[(1, 16, 16, 9, 7, 1), (2, 64, 48, 17, 20, 0), (3, 130, 70, 13, 13, 1), (1, 256, 64, 8, 8, 1)] {
+            let (oh, ow) = (h + 2 * pad - 2, w + 2 * pad - 2);
+            let xh: Vec<f32> = crate::tensor::Tensor::randn([n * c * h * w], &mut rng).data().to_vec();
+            let wh: Vec<f32> = crate::tensor::Tensor::randn([cout * c * 9], &mut rng).data().iter().map(|v| v / (c as f32 * 9.0).sqrt()).collect();
+            let bh: Vec<f32> = crate::tensor::Tensor::randn([cout], &mut rng).data().to_vec();
+            let mut want = vec![0f64; n * cout * oh * ow];
+            for im in 0..n {
+                for o in 0..cout {
+                    for yy in 0..oh {
+                        for xx in 0..ow {
+                            let mut a = bh[o] as f64;
+                            for ci in 0..c {
+                                for ky in 0..3 {
+                                    for kx in 0..3 {
+                                        let (iy, ix) = (yy as isize + ky as isize - pad as isize, xx as isize + kx as isize - pad as isize);
+                                        if iy >= 0 && ix >= 0 && (iy as usize) < h && (ix as usize) < w {
+                                            a += xh[((im * c + ci) * h + iy as usize) * w + ix as usize] as f64 * wh[((o * c + ci) * 3 + ky) * 3 + kx] as f64;
+                                        }
+                                    }
+                                }
+                            }
+                            want[((im * cout + o) * oh + yy) * ow + xx] = a;
+                        }
+                    }
+                }
+            }
+            let rms = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
+            let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-30);
+            let emax = |got: &[f32]| got.iter().zip(&want).map(|(&g, &f)| (g as f64 - f).abs()).fold(0.0, f64::max) / scale;
+            let plain = crate::kernels::conv::conv_forward(&crate::tensor::Tensor::from_vec(xh.clone(), [n, c, h, w]), &crate::tensor::Tensor::from_vec(wh.clone(), [cout, c, 3, 3]), Some(&crate::tensor::Tensor::from_vec(bh.clone(), [cout])), &crate::kernels::conv::ConvParams::uniform(2, 1, pad, 1, 1));
+            let ep = emax(plain.data());
+            let err = |got: &[f32]| (got.iter().zip(&want).map(|(&a, &f)| (a as f64 - f).powi(2)).sum::<f64>() / want.len() as f64).sqrt() / rms;
+            let x = g.upload(&xh).unwrap();
+            let wt = g.upload(&wh).unwrap();
+            let bias = g.upload(&bh).unwrap();
+            let u = g.upload(&wino_filters(&wh, cout, c)).unwrap();
+            let p = ConvP { n: n as u32, c: c as u32, h: h as u32, w: w as u32, cout: cout as u32, oh: oh as u32, ow: ow as u32, kh: 3, kw: 3, sy: 1, sx: 1, py: pad as u32, px: pad as u32, dy: 1, dx: 1, groups: 1, k: (c * 9) as u32, npix: (n * oh * ow) as u32, ..Default::default() };
+            assert!(wino_fits(&p));
+            let yw = g.alloc(want.len()).unwrap();
+            let yd = g.alloc(want.len()).unwrap();
+            let mut b = g.batch();
+            conv_wino(&mut b, &x, &u, &bias, None, &yw, &p).unwrap();
+            conv_igemm(&mut b, &x, &wt, &bias, None, &yd, &p).unwrap();
+            b.run().unwrap();
+            let (ew, ed, em) = (err(yw.as_slice()), err(yd.as_slice()), emax(yw.as_slice()));
+            eprintln!("n{n} {c}->{cout} {h}x{w} p{pad}: winograd max {em:.2e} (cpu plain {ep:.2e}); rms winograd {ew:.2e}, gpu gemm {ed:.2e}");
+            assert!(em <= ep.max(1e-6) * 1.5, "n{n} {c}->{cout} {h}x{w} p{pad}: winograd {em:.2e} vs cpu plain {ep:.2e}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,9 +385,15 @@ mod probe {
     #[test]
     #[ignore]
     fn metal_probe() {
+        for (pc, phw, pn) in [(64, 56, 1), (64, 56, 8), (128, 28, 1), (128, 28, 8), (256, 14, 1), (256, 14, 8), (512, 7, 1), (512, 7, 8)] {
+            eprintln!("layer c{pc} {phw}x{phw} b{pn}");
+            probe_layer(pc, phw, pn);
+        }
+    }
+
+    fn probe_layer(c: usize, hw: usize, n: usize) {
         let g = Gpu::get().unwrap();
-        let n: usize = std::env::var("PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        let (c, h, w, cout) = (256usize, 14usize, 14usize, 256usize);
+        let (h, w, cout) = (hw, hw, c);
         let mut rng = crate::tensor::rng::Rng::new(1);
         let xh: Vec<f32> = crate::tensor::Tensor::randn([n * c * h * w], &mut rng).data().iter().map(|v| v.abs()).collect();
         let wh: Vec<f32> = crate::tensor::Tensor::randn([cout * c * 9], &mut rng).data().iter().map(|v| v / (c as f32 * 9.0).sqrt()).collect();
@@ -260,6 +429,15 @@ mod probe {
         let p = ConvP { n: n as u32, c: c as u32, h: h as u32, w: w as u32, cout: cout as u32, oh: h as u32, ow: w as u32, kh: 3, kw: 3, sy: 1, sx: 1, py: 1, px: 1, dy: 1, dx: 1, groups: 1, k: (c * 9) as u32, npix: (n * h * w) as u32, ..Default::default() };
         let variants: Vec<(&str, Vec<(&str, &str)>)> = vec![("conv_igemm", vec![])];
         let two: Vec<(&str, Vec<(&str, &str)>)> = vec![];
+        let ub = g.upload(&wino_filters(&wh, cout, c)).unwrap();
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            y.write(&vec![f32::NAN; n * cout * h * w]);
+            let mut bt = g.batch();
+            conv_wino(&mut bt, &x, &ub, &b, None, &y, &p).unwrap();
+            best = best.min(bt.run_timed().unwrap());
+        }
+        eprintln!("{:12}: {best:.3} ms ({:.0} GFLOP/s direct-equivalent), rms err {:.3e}", "winograd", 2.0 * (cout * c * 9 * h * w * n) as f64 / best / 1e6, err(&y.as_slice()[..cout * h * w]));
         for (name, edits) in variants.into_iter().chain(two) {
             let mut src = SRC.to_string();
             for (a, bb) in &edits {
@@ -267,12 +445,12 @@ mod probe {
                 src = src.replace(a, bb);
             }
             let lib = g.library(&src).unwrap();
-            let two = true;
-            let pl = lib.pipeline("conv_igemm").unwrap();
+            let pl = lib.pipeline(name).unwrap();
             let mut best = f64::MAX;
             for _ in 0..20 {
+                y.write(&vec![f32::NAN; n * cout * h * w]);
                 let mut bt = g.batch();
-                bt.dispatch(&pl, [(p.npix as usize).div_ceil(64), (p.cout as usize).div_ceil(if two { 32 } else { 64 }), 1], [128, 1, 1], &[Arg::Buf(&x, 0), Arg::Buf(&wt, 0), Arg::Buf(&b, 0), Arg::Buf(&y, 0), Arg::Buf(&y, 0), Arg::Bytes(bytes(&p))]);
+                bt.dispatch(&pl, [(p.npix as usize).div_ceil(64), (p.cout as usize).div_ceil(32), 1], [128, 1, 1], &[Arg::Buf(&x, 0), Arg::Buf(&wt, 0), Arg::Buf(&b, 0), Arg::Buf(&y, 0), Arg::Buf(&y, 0), Arg::Bytes(bytes(&p))]);
                 best = best.min(bt.run_timed().unwrap());
             }
             let gf = 2.0 * (cout * c * 9 * h * w * n) as f64 / best / 1e6;

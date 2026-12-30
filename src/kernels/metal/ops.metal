@@ -353,6 +353,190 @@ kernel void conv_igemm(device const float* x [[buffer(0)]], device const float* 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Winograd F(2x2, 3x3), as the CPU's 3x3 stride-1 convs: V = B^T d B of every 4 x 4 input tile (adds only), 16 GEMMs
+// M[e] = U[e] V[e] over the input channels (U = G g G^T, the filters, transformed on the host in float64), then
+// Y = A^T M A per 2 x 2 output tile with the epilogue. 2.25x fewer products than the direct conv.
+// ---------------------------------------------------------------------------------------------------------------------
+struct Wino { uint n, c, h, w, oh, ow, th, tw, t, pad, cout; };
+
+// V [16][c][t]: one thread per (channel, tile), consecutive threads on consecutive tiles
+kernel void wino_in(device const float* x [[buffer(0)]], device float* v [[buffer(1)]], constant Wino& q [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= q.c * q.t) return;
+    uint ci = i / q.t, tl = i % q.t;
+    uint img = tl / (q.th * q.tw), r = tl % (q.th * q.tw);
+    int y0 = int(r / q.tw) * 2 - int(q.pad), x0 = int(r % q.tw) * 2 - int(q.pad);
+    device const float* xp = x + (img * q.c + ci) * q.h * q.w;
+    float d[4][4];
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++) {
+            int iy = y0 + a, ix = x0 + b;
+            d[a][b] = (iy >= 0 && ix >= 0 && iy < int(q.h) && ix < int(q.w)) ? xp[iy * q.w + ix] : 0.0f;
+        }
+    float u[4][4];
+    for (int b = 0; b < 4; b++) {
+        u[0][b] = d[0][b] - d[2][b];
+        u[1][b] = d[1][b] + d[2][b];
+        u[2][b] = d[2][b] - d[1][b];
+        u[3][b] = d[1][b] - d[3][b];
+    }
+    uint plane = q.c * q.t;
+    for (int a = 0; a < 4; a++) {
+        v[(a * 4 + 0) * plane + i] = u[a][0] - u[a][2];
+        v[(a * 4 + 1) * plane + i] = u[a][1] + u[a][2];
+        v[(a * 4 + 2) * plane + i] = u[a][2] - u[a][1];
+        v[(a * 4 + 3) * plane + i] = u[a][1] - u[a][3];
+    }
+}
+
+// M [16][cout][t] -> y, the 2 x 2 outputs of one (output channel, tile) per thread
+kernel void wino_out(device const float* m [[buffer(0)]], device const float* bias [[buffer(1)]], device const float* res [[buffer(2)]], device float* y [[buffer(3)]],
+                     constant Wino& q [[buffer(4)]], constant Conv& p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (i >= q.cout * q.t) return;
+    uint o = i / q.t, tl = i % q.t;
+    uint img = tl / (q.th * q.tw), r = tl % (q.th * q.tw);
+    uint oy0 = (r / q.tw) * 2, ox0 = (r % q.tw) * 2;
+    uint plane = q.cout * q.t;
+    float mm[4][4];
+    for (int e = 0; e < 16; e++) mm[e / 4][e % 4] = m[e * plane + i];
+    float s[2][4];
+    for (int b = 0; b < 4; b++) {
+        s[0][b] = mm[0][b] + mm[1][b] + mm[2][b];
+        s[1][b] = mm[1][b] - mm[2][b] - mm[3][b];
+    }
+    for (int a = 0; a < 2; a++) {
+        float r0 = s[a][0] + s[a][1] + s[a][2], r1 = s[a][1] - s[a][2] - s[a][3];
+        uint oy = oy0 + a;
+        if (oy >= q.oh) continue;
+        uint base = ((img * q.cout + o) * q.oh + oy) * q.ow;
+        if (ox0 < q.ow) y[base + ox0] = epilogue(r0, o, base + ox0, bias, res, p);
+        if (ox0 + 1 < q.ow) y[base + ox0 + 1] = epilogue(r1, o, base + ox0 + 1, bias, res, p);
+    }
+}
+
+// Batched GEMM C[z] = A[z] B[z] (A [M][K], B [K][N], C [M][N] row-major): the conv GEMM's tile and two-level sum with
+// contiguous B loads; a tile with a non-finite result is recomputed element by element.
+struct Gemm { uint m, n, k; };
+
+static float dot_two_level(device const float* a, device const float* b, uint n, uint k) {
+    float tot = 0.0f, part = 0.0f;
+    for (uint q = 0; q < k; q++) {
+        part = fma(a[q], b[q * n], part);
+        if ((q + 1) % 64 == 0) { tot += part; part = 0.0f; }
+    }
+    return tot + part;
+}
+
+kernel void gemm_b(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]], device float* C [[buffer(2)]], constant Gemm& g [[buffer(3)]],
+                   uint3 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[TM * CS];
+    threadgroup float* As = sh;
+    threadgroup float* Bs = sh + TM * AS;
+    threadgroup uint bad;
+    A += tg.z * g.m * g.k;
+    B += tg.z * g.k * g.n;
+    C += tg.z * g.m * g.n;
+    uint m0 = tg.y * TM, n0 = tg.x * TN;
+    uint bn = t % TN, bk0 = (t / TN) * 8;
+    uint j = n0 + bn;
+    bool jv = j < g.n;
+    uint am = t / 4, ak0 = (t % 4) * 4;
+    uint arow = m0 + am;
+    bool av = arow < g.m, a4 = (g.k % 4) == 0;
+    device const float* wrow = A + (av ? arow : 0) * g.k;
+    uint sm = (sg / 2) * 16, sn = (sg % 2) * 32;
+    float ra[4], rb[8];
+    auto fetch = [&](uint k0) {
+        uint k = k0 + ak0;
+        if (av && a4 && k + 4 <= g.k) {
+            float4 v = *(device const float4*)(wrow + k);
+            ra[0] = v.x; ra[1] = v.y; ra[2] = v.z; ra[3] = v.w;
+        } else {
+            for (uint q = 0; q < 4; q++) ra[q] = (av && k + q < g.k) ? wrow[k + q] : 0.0f;
+        }
+        uint kb = k0 + bk0;
+        for (uint q = 0; q < 8; q++) rb[q] = (jv && kb + q < g.k) ? B[(kb + q) * g.n + j] : 0.0f;
+    };
+    simdgroup_float8x8 part[2][4], tot[2][4];
+    simdgroup_float8x8 ident = simdgroup_float8x8(1.0f);
+    _Pragma("unroll") for (int a = 0; a < 2; a++)
+        _Pragma("unroll") for (int b = 0; b < 4; b++) { part[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); tot[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
+    fetch(0);
+    for (uint k0 = 0; k0 < g.k; k0 += BK) {
+        for (uint q = 0; q < 4; q++) As[am * AS + ak0 + q] = ra[q];
+        for (uint q = 0; q < 8; q++) Bs[(bk0 + q) * BS + bn] = rb[q];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + BK < g.k) fetch(k0 + BK);
+        _Pragma("unroll") for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 am8[2], bm8[4];
+            _Pragma("unroll") for (int a = 0; a < 2; a++) simdgroup_load(am8[a], As + (sm + a * 8) * AS + kk, AS);
+            _Pragma("unroll") for (int b = 0; b < 4; b++) simdgroup_load(bm8[b], Bs + kk * BS + sn + b * 8, BS);
+            _Pragma("unroll") for (int a = 0; a < 2; a++)
+                _Pragma("unroll") for (int b = 0; b < 4; b++) simdgroup_multiply_accumulate(part[a][b], am8[a], bm8[b], part[a][b]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((k0 + BK) % 64 == 0 || k0 + BK >= g.k) {
+            _Pragma("unroll") for (int a = 0; a < 2; a++)
+                _Pragma("unroll") for (int b = 0; b < 4; b++) { simdgroup_multiply_accumulate(tot[a][b], part[a][b], ident, tot[a][b]); part[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); }
+        }
+    }
+    if (t == 0) bad = 0;
+    _Pragma("unroll") for (int a = 0; a < 2; a++)
+        _Pragma("unroll") for (int b = 0; b < 4; b++) simdgroup_store(tot[a][b], sh + (sm + a * 8) * CS + sn + b * 8, CS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = t; e < TM * TN; e += 128)
+        if (!isfinite(sh[(e / TN) * CS + e % TN])) bad = 1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool redo = bad != 0;
+    for (uint e = t; e < TM * TN; e += 128) {
+        uint o = m0 + e / TN, jj = n0 + e % TN;
+        if (o >= g.m || jj >= g.n) continue;
+        C[o * g.n + jj] = redo ? dot_two_level(A + o * g.k, B + jj, g.n, g.k) : sh[(e / TN) * CS + e % TN];
+    }
+}
+
+// Linear layers with few rows (batch <= 8: the classifier heads): memory-bound, so one SIMD group per output reads
+// its weight row once with float4 loads (consecutive lanes on consecutive 16 bytes) for all rows at once. Each lane's
+// sums fold every 64 of its terms; the lanes are added by simd_sum (a tree). 8 outputs per 256-thread threadgroup.
+// The conv GEMM's 64-pixel tile ran these at 20 GB/s (one valid pixel of 64).
+kernel void linear_small(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device const float* bias [[buffer(2)]], device float* y [[buffer(3)]],
+                         constant Conv& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // p.n rows (<= 8), p.c = in features (K), p.cout = out features
+    uint o = tg * 8 + sg;
+    if (o >= p.cout) return;
+    uint rows = p.n, k = p.c;
+    device const float* wr = w + o * k;
+    float tot[8], part[8];
+    for (uint r = 0; r < 8; r++) { tot[r] = 0.0f; part[r] = 0.0f; }
+    uint cnt = 0;
+    if (k % 4 == 0) {
+        for (uint q = lane * 4; q < k; q += 128) {
+            float4 wv = *(device const float4*)(wr + q);
+            for (uint r = 0; r < rows; r++) {
+                float4 xv = *(device const float4*)(x + r * k + q);
+                part[r] = fma(xv.x, wv.x, part[r]);
+                part[r] = fma(xv.y, wv.y, part[r]);
+                part[r] = fma(xv.z, wv.z, part[r]);
+                part[r] = fma(xv.w, wv.w, part[r]);
+            }
+            if (++cnt == 16) { for (uint r = 0; r < 8; r++) { tot[r] += part[r]; part[r] = 0.0f; } cnt = 0; }
+        }
+    } else {
+        for (uint q = lane; q < k; q += 32) {
+            float wv = wr[q];
+            for (uint r = 0; r < rows; r++) part[r] = fma(x[r * k + q], wv, part[r]);
+            if (++cnt == 64) { for (uint r = 0; r < 8; r++) { tot[r] += part[r]; part[r] = 0.0f; } cnt = 0; }
+        }
+    }
+    for (uint r = 0; r < rows; r++) {
+        float s = simd_sum(tot[r] + part[r]);
+        if (lane == 0) {
+            float v = s + bias[o];
+            y[r * p.cout + o] = act(act(v, p.a.c1, p.a.a1, p.a.b1), p.a.c2, p.a.a2, p.a.b2);
+        }
+    }
+}
+
 // Direct conv, one output per thread (grouped and depthwise): the group's channels and taps in order, two-level every
 // 64 terms.
 kernel void conv_direct(device const float* x [[buffer(0)]], device const float* wt [[buffer(1)]], device const float* bias [[buffer(2)]], device const float* res [[buffer(3)]],
