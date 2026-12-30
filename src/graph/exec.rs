@@ -28,6 +28,10 @@ pub type Result<T> = std::result::Result<T, String>;
 
 mod gpu;
 pub use gpu::GpuModel;
+#[cfg(target_os = "macos")]
+mod metal;
+#[cfg(target_os = "macos")]
+pub use metal::MetalModel;
 
 #[derive(Clone)]
 enum Src {

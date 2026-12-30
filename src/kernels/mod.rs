@@ -5,6 +5,8 @@ pub mod blocked;
 pub mod conv;
 pub mod cuda;
 pub mod cuda_train;
+#[cfg(target_os = "macos")]
+pub mod metal;
 pub mod elementwise;
 pub mod gemm;
 pub mod linalg;

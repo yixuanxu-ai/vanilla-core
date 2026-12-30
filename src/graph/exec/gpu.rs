@@ -734,7 +734,7 @@ fn dw_tile_bytes(p: &ConvParams, kh: usize, kw: usize) -> usize {
 
 /// `od` (4 dims), and element strides of `a` and `b` in it (0 where broadcast), after merging dims; `None` if more than 4
 /// dims remain.
-fn broadcast4(a: &[usize], b: &[usize]) -> Option<([usize; 4], [usize; 4], [usize; 4])> {
+pub(super) fn broadcast4(a: &[usize], b: &[usize]) -> Option<([usize; 4], [usize; 4], [usize; 4])> {
     let r = a.len().max(b.len());
     let pad = |d: &[usize]| [vec![1; r - d.len()], d.to_vec()].concat();
     let (a, b) = (pad(a), pad(b));
@@ -775,7 +775,7 @@ fn broadcast4(a: &[usize], b: &[usize]) -> Option<([usize; 4], [usize; 4], [usiz
 }
 
 /// ONNX Reshape on dims (`0` copies a dim, `-1` is inferred).
-fn reshape_dims(dims: &[usize], shape: &[i64]) -> Result<Vec<usize>> {
+pub(super) fn reshape_dims(dims: &[usize], shape: &[i64]) -> Result<Vec<usize>> {
     let numel: usize = dims.iter().product();
     let mut d = Vec::with_capacity(shape.len());
     let mut infer = None;

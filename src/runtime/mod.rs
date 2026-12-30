@@ -2,5 +2,7 @@
 //! CUDA driver (loaded at run time).
 
 pub mod cuda;
+#[cfg(target_os = "macos")]
+pub mod metal;
 pub mod parallel;
 pub mod simd;
