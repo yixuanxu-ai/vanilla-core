@@ -307,7 +307,7 @@ impl BatchNorm {
     pub fn is_training(&self) -> bool {
         self.training.load(Ordering::Relaxed)
     }
-    pub(crate) fn forward_act(&self, x: &Var, relu: bool) -> Var {
+    pub fn forward_act(&self, x: &Var, relu: bool) -> Var {
         use crate::autograd::{phase, Phase};
         let mut rm = self.running_mean.lock().unwrap();
         let mut rv = self.running_var.lock().unwrap();

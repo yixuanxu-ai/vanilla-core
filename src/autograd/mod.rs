@@ -37,11 +37,40 @@ struct Node {
     grad: Mutex<Option<Tensor>>,
     requires_grad: bool,
     grad_fn: Mutex<Option<GradFn>>,
+    /// handles held outside the graph (by users and ops); graph edges (a node's inputs) are not counted
+    handles: std::sync::atomic::AtomicUsize,
+    /// made by an op (not a leaf): its value may go once no handle outside the graph is left
+    op_result: bool,
 }
 
 /// A differentiable tensor handle (cheap to clone).
-#[derive(Clone)]
-pub struct Var(Arc<Node>);
+///
+/// The second field tells a user handle from a graph edge (a node's reference to its inputs). When the last user
+/// handle of an op's result is dropped, the result's value is released: backward never reads values through edges
+/// (each op's backward keeps the tensors it needs itself), so an intermediate that no backward needs (a batch norm's
+/// output feeding an add, a sum feeding a ReLU that saves its own output) is freed during the forward pass instead
+/// of living until backward. Leaves (parameters, inputs, constants) keep their values.
+pub struct Var(Arc<Node>, bool);
+
+impl Clone for Var {
+    fn clone(&self) -> Var {
+        if self.1 {
+            self.0.handles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Var(self.0.clone(), self.1)
+    }
+}
+
+impl Drop for Var {
+    fn drop(&mut self) {
+        if self.1 && self.0.handles.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 && self.0.op_result {
+            // no user can read it any more: drop this node's reference to the storage (tensors captured by
+            // backward functions are separate references and stay)
+            let mut v = self.0.value.write().unwrap_or_else(|e| e.into_inner());
+            *v = Tensor::empty([0]);
+        }
+    }
+}
 
 thread_local! {
     static GRAD_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -129,7 +158,8 @@ pub fn no_grad<T>(f: impl FnOnce() -> T) -> T {
 
 impl Var {
     fn make(t: Tensor, requires_grad: bool, grad_fn: Option<GradFn>) -> Var {
-        Var(Arc::new(Node { value: RwLock::new(t), grad: Mutex::new(None), requires_grad, grad_fn: Mutex::new(grad_fn) }))
+        let op_result = grad_fn.is_some();
+        Var(Arc::new(Node { value: RwLock::new(t), grad: Mutex::new(None), requires_grad, grad_fn: Mutex::new(grad_fn), handles: std::sync::atomic::AtomicUsize::new(1), op_result }), true)
     }
 
     /// A leaf that does not require gradients (inputs, targets...).
@@ -150,6 +180,8 @@ impl Var {
     pub fn from_op(value: Tensor, inputs: Vec<Var>, f: impl Backward + 'static) -> Var {
         let rg = is_grad_enabled() && inputs.iter().any(|v| v.requires_grad());
         if rg {
+            // the node keeps its inputs as graph edges, which do not keep their values alive
+            let inputs = inputs.into_iter().map(Var::into_edge).collect();
             Var::make(value, true, Some(GradFn { inputs, f: Box::new(f) }))
         } else {
             Var::constant(value)
@@ -215,6 +247,13 @@ impl Var {
 
     pub fn item(&self) -> f32 {
         self.value().item()
+    }
+
+    /// This handle as a graph edge (not counted as a user of the value).
+    fn into_edge(self) -> Var {
+        let edge = Var(self.0.clone(), false);
+        drop(self);
+        edge
     }
 
     fn key(&self) -> usize {
@@ -337,7 +376,8 @@ impl Var {
                 }
                 let k = inp.key();
                 if let Some(og) = og {
-                    debug_assert_eq!(og.dims(), &inp.dims()[..], "gradient shape mismatch in backward");
+                    // (an intermediate whose value was released has no shape to compare)
+                    debug_assert!(inp.0.op_result && inp.0.handles.load(std::sync::atomic::Ordering::Relaxed) == 0 || og.dims() == &inp.dims()[..], "gradient shape mismatch in backward");
                     let ng = match grads.remove(&k) {
                         Some(old) => crate::kernels::elementwise::add_into(old, &og),
                         None => og,

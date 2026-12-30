@@ -6,7 +6,7 @@
 //! - MODEL `mlp`: 784 -> SIZE -> SIZE -> SIZE -> 10, ReLU; `wrn`: the CIFAR ResNet-20 with widths times SIZE, 32x32
 //! - OPT `sgd` (momentum 0.9), `adam`, `adamw` (weight decay 0.01), `adafactor` (factored as [dim 0, rest]), `lion`
 //! - `--fused`: each parameter updated inside backward (gradients freed at once); `--ckpt`: residual blocks
-//!   recomputed in backward (wrn); `--no-cache`: freed tensor buffers go back to the system at once
+//!   recomputed in backward (wrn); `--phases`: memory kept by forward and peak of backward; `--no-cache`: freed tensor buffers go back to the system at once
 //!
 //! Prints one JSON line: params, peak RSS in MB, median ms per step, final loss.
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -149,8 +149,15 @@ fn main() {
     for _ in 0..steps {
         PEAK.store(LIVE.load(Relaxed), Relaxed);
         let t = Instant::now();
+        let before_fwd = LIVE.load(Relaxed);
         let loss = F::cross_entropy(&m.forward(&Var::constant(x.clone())), &labels, 0.0);
         last = loss.item();
+        let saved = LIVE.load(Relaxed) - before_fwd;
+        let fwd_peak = PEAK.load(Relaxed) - before_fwd;
+        PEAK.store(LIVE.load(Relaxed), Relaxed);
+        if flag("--phases") {
+            eprintln!("phases: forward keeps {:.1} MiB for backward (forward peak +{:.1} MiB)", saved as f64 / 1048576.0, fwd_peak as f64 / 1048576.0);
+        }
         if fused {
             backward_and_step(&loss, o.as_mut());
         } else {
@@ -159,6 +166,9 @@ fn main() {
             o.step();
         }
         times.push(t.elapsed().as_secs_f64() * 1e3);
+        if flag("--phases") {
+            eprintln!("phases: backward + step peak {:.1} MiB above the start of the step", (PEAK.load(Relaxed) - before_fwd) as f64 / 1048576.0);
+        }
         step_peaks.push(PEAK.load(Relaxed));
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
