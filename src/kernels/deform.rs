@@ -85,7 +85,8 @@ impl Geo {
     }
     /// output pixels per chunk
     fn chunk(&self) -> usize {
-        (CHUNK_FLOATS / (self.c * self.nk()).max(1)).clamp(16, self.ohw().max(1))
+        // at least 16 pixels a chunk, at most the whole output (which may be smaller than 16)
+        (CHUNK_FLOATS / (self.c * self.nk()).max(1)).max(16).min(self.ohw().max(1))
     }
 }
 

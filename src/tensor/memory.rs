@@ -68,12 +68,31 @@ impl AlignedBuf {
         Layout::from_size_align(cap.max(1) * 4, ALIGN).expect("tensor too large")
     }
 
-    /// Allocate a zeroed buffer of exactly `cap` elements straight from the OS allocator.
+    /// Allocate a zeroed buffer of exactly `cap` elements straight from the OS allocator. Over the memory limit
+    /// ([`set_memory_limit`]), or when the system refuses, the idle cache is released and the allocation retried
+    /// once; if it still does not fit, this panics with an [`OutOfMemory`] payload ([`catch_oom`] turns that into
+    /// an error) instead of aborting the process.
     fn alloc_fresh(cap: usize) -> AlignedBuf {
-        let layout = Self::layout(cap);
+        let bytes = cap.max(1) * 4;
+        let layout = Layout::from_size_align(bytes, ALIGN).unwrap_or_else(|_| oom(bytes));
+        let over = |b: usize| {
+            let lim = MEM_LIMIT.load(Ordering::Relaxed);
+            lim != 0 && STATS.live_bytes.load(Ordering::Relaxed) + b > lim
+        };
+        if over(bytes) {
+            release_cached();
+            if over(bytes) {
+                oom(bytes);
+            }
+        }
         // SAFETY: layout has non-zero size.
-        let raw = unsafe { alloc_zeroed(layout) } as *mut f32;
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        let mut raw = unsafe { alloc_zeroed(layout) } as *mut f32;
+        if raw.is_null() {
+            release_cached();
+            // SAFETY: as above.
+            raw = unsafe { alloc_zeroed(layout) } as *mut f32;
+        }
+        let ptr = NonNull::new(raw).unwrap_or_else(|| oom(bytes));
         STATS.os_allocs.fetch_add(1, Ordering::Relaxed);
         STATS.live_bytes.fetch_add(cap * 4, Ordering::Relaxed);
         AlignedBuf { ptr, len: cap, cap, managed: false }
@@ -317,6 +336,60 @@ pub fn stats() -> MemoryStats {
         os_allocs: STATS.os_allocs.load(Ordering::Relaxed),
         pool_hits: STATS.pool_hits.load(Ordering::Relaxed),
         resident_bytes: STATS.live_bytes.load(Ordering::Relaxed),
+    }
+}
+
+/// What did not fit: carried as the panic payload of an allocation over the limit (see [`catch_oom`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutOfMemory {
+    /// bytes asked for
+    pub requested: usize,
+    /// bytes the engine held at the time (live tensors and idle cache)
+    pub resident: usize,
+    /// the limit in force (0: none; the system refused)
+    pub limit: usize,
+}
+
+impl std::fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mb = |b: usize| b as f64 / 1048576.0;
+        if self.limit != 0 {
+            write!(f, "out of memory: {:.1} MiB more would pass the {:.1} MiB limit ({:.1} MiB in use)", mb(self.requested), mb(self.limit), mb(self.resident))
+        } else {
+            write!(f, "out of memory: the system refused {:.1} MiB ({:.1} MiB in use)", mb(self.requested), mb(self.resident))
+        }
+    }
+}
+
+impl std::error::Error for OutOfMemory {}
+
+static MEM_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+fn oom(requested: usize) -> ! {
+    std::panic::panic_any(OutOfMemory { requested, resident: STATS.live_bytes.load(Ordering::Relaxed), limit: MEM_LIMIT.load(Ordering::Relaxed) })
+}
+
+/// Cap the bytes the engine may hold (tensor buffers and idle cache; 0 removes the cap). Past it an allocation
+/// first releases the idle cache, then fails with [`OutOfMemory`] (catchable with [`catch_oom`]) rather than the
+/// process being killed by the system. Buffers already held are not affected.
+pub fn set_memory_limit(bytes: usize) {
+    MEM_LIMIT.store(bytes, Ordering::Relaxed);
+}
+
+pub fn memory_limit() -> usize {
+    MEM_LIMIT.load(Ordering::Relaxed)
+}
+
+/// Run `f`; an allocation in it that does not fit comes back as `Err(OutOfMemory)` (whatever it held is freed
+/// as the panic unwinds). Other panics pass through unchanged.
+pub fn catch_oom<T>(f: impl FnOnce() -> T) -> Result<T, OutOfMemory> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Ok(v),
+        Err(e) => match e.downcast::<OutOfMemory>() {
+            Ok(o) => Err(*o),
+            Err(e) => std::panic::resume_unwind(e),
+        },
     }
 }
 

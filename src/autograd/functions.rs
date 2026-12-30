@@ -193,8 +193,11 @@ pub fn batch_norm(x: &Var, gamma: Option<&Var>, beta: Option<&Var>, running_mean
         let y = kernels::norm::batch_norm_eval(&xv, gv.as_ref(), bv.as_ref(), running_mean, running_var, eps, relu);
         let (scale, _) = kernels::norm::bn_fold(gv.as_ref(), bv.as_ref(), running_mean, running_var, eps, xv.dim(1));
         let yr = relu.then(|| y.clone());
+        // statistics as used now (the running ones may change before backward)
+        let (rm, rv) = (running_mean.clone(), running_var.clone());
         return Var::from_op(y, inputs, FnBackward("batch_norm_eval", move |g: &Tensor, n: &[bool]| {
-            // eval-mode BN is an affine map: dx = g * scale (masked by relu)
+            // eval-mode BN is an affine map: dx = g * scale (masked by relu); with xhat = (x - mean) / sqrt(var + eps),
+            // y = gamma * xhat + beta: dgamma = sum g * xhat, dbeta = sum g, per channel (frozen-statistics fine-tuning)
             let gm = match &yr {
                 Some(y) => kernels::activation::activation_backward(Activation::Relu, y, g),
                 None => g.clone(),
@@ -203,8 +206,24 @@ pub fn batch_norm(x: &Var, gamma: Option<&Var>, beta: Option<&Var>, running_mean
             let dx = n[0].then(|| kernels::norm::channel_affine(&gm, &scale, &zero, false));
             let mut v = vec![dx];
             if n.len() > 1 {
-                v.push(None);
-                v.push(None);
+                let c = xv.dim(1);
+                let inner = xv.numel() / (xv.dim(0) * c);
+                let (xd, gd) = (xv.data(), gm.data());
+                let sums: Vec<(f64, f64)> = crate::runtime::parallel::parallel_map(c, |ch| {
+                    let inv = 1.0 / (rv.data()[ch] as f64 + eps as f64).sqrt();
+                    let mean = rm.data()[ch] as f64;
+                    let (mut dg, mut db) = (0f64, 0f64);
+                    for b in 0..xv.dim(0) {
+                        let o = (b * c + ch) * inner;
+                        for (xi, gi) in xd[o..o + inner].iter().zip(&gd[o..o + inner]) {
+                            dg += *gi as f64 * (*xi as f64 - mean) * inv;
+                            db += *gi as f64;
+                        }
+                    }
+                    (dg, db)
+                });
+                v.push(n[1].then(|| Tensor::from_vec(sums.iter().map(|s| s.0 as f32).collect(), [c])));
+                v.push(n[2].then(|| Tensor::from_vec(sums.iter().map(|s| s.1 as f32).collect(), [c])));
             }
             v
         }));

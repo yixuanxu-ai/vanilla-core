@@ -815,7 +815,26 @@ fn exec(st: &Step, vals: &mut [Option<Feat>]) -> Result<Feat> {
             match (&*x, pad) {
                 (Feat::Blocked(b), None) if blocked::pool_supported(p) => Feat::Blocked(blocked::max_pool(b, p)),
                 (_, None) => Feat::Plain(pool::max_pool_forward(&x.to_plain(), p, false).0),
-                (_, Some((b, e))) => Feat::Plain(pool::max_pool_forward(&pad_spatial(&x.to_plain(), b, e, f32::NEG_INFINITY), p, false).0),
+                (_, Some((b, e))) => {
+                    let xp = x.to_plain();
+                    let mut y = pool::max_pool_forward(&pad_spatial(&xp, b, e, f32::NEG_INFINITY), p, false).0;
+                    if p.ceil_mode {
+                        // ONNX/PyTorch drop a last window that starts in the end padding; on the padded input it
+                        // would start inside and come out -inf
+                        let nd = b.len();
+                        for i in 0..nd {
+                            let (n, k, st) = (xp.dims()[2 + i], p.kernel[3 - nd + i], p.stride[3 - nd + i]);
+                            let mut o = (n + b[i] + e[i] - k).div_ceil(st) + 1;
+                            if (o - 1) * st >= n + b[i] {
+                                o -= 1;
+                            }
+                            if o < y.dims()[2 + i] {
+                                y = slice_axis(&y, 2 + i, 0, o);
+                            }
+                        }
+                    }
+                    Feat::Plain(y)
+                }
             }
         }
         Kern::AvgPool(p) => Feat::Plain(pool::avg_pool_forward(&plain(vals, &ins[0]), p)),
