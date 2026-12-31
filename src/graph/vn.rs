@@ -677,8 +677,104 @@ fn chunk_start(end: usize) -> usize {
 }
 
 /// Decode `.vn` bytes, verifying every checksum and validating the program.
+/// Where a `.vn` file is read from: bytes in memory, or a file read at offsets (several threads at once), so that
+/// weights go from the file straight into their tensors.
+trait Source: Sync {
+    fn len(&self) -> u64;
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
+    /// `len` bytes at `off`, read in full.
+    fn bytes(&self, off: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut v = vec![0u8; len];
+        self.read_at(off, &mut v)?;
+        Ok(v)
+    }
+}
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl Source for SliceSource<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let s = usize::try_from(off).ok().and_then(|o| self.0.get(o..o.checked_add(buf.len())?)).ok_or_else(|| bad("truncated .vn file"))?;
+        buf.copy_from_slice(s);
+        Ok(())
+    }
+}
+
+struct FileSource {
+    f: std::fs::File,
+    len: u64,
+}
+
+impl Source for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        if off.checked_add(buf.len() as u64).is_none_or(|e| e > self.len) {
+            return Err(bad("truncated .vn file"));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(&self.f, buf, off)
+        }
+        #[cfg(windows)]
+        {
+            let (mut done, mut at) = (0usize, off);
+            while done < buf.len() {
+                match std::os::windows::fs::FileExt::seek_read(&self.f, &mut buf[done..], at)? {
+                    0 => return Err(bad("truncated .vn file")),
+                    n => {
+                        done += n;
+                        at += n as u64;
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Read, Seek};
+            let mut f = &self.f;
+            f.seek(io::SeekFrom::Start(off))?;
+            f.read_exact(buf)
+        }
+    }
+}
+
+/// Pieces of large reads and checks: big enough to amortize a read, small enough to spread one weight over cores.
+const PIECE: usize = 4 << 20;
+
+/// CRC-32 of `len` bytes at `off`, read and checked in pieces in parallel (for chunks this engine does not keep).
+fn crc_of(src: &dyn Source, off: u64, len: usize) -> io::Result<u32> {
+    let n = len.div_ceil(PIECE);
+    let crcs: Vec<std::sync::Mutex<Option<io::Result<u32>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::runtime::parallel::parallel_for(n, |k| {
+        let (a, b) = (k * PIECE, ((k + 1) * PIECE).min(len));
+        let r = src.bytes(off + a as u64, b - a).map(|v| crc32(&v));
+        *crcs[k].lock().unwrap_or_else(|x| x.into_inner()) = Some(r);
+    });
+    let mut c = 0u32;
+    for (k, r) in crcs.into_iter().enumerate() {
+        let piece = r.into_inner().unwrap_or_else(|x| x.into_inner()).expect("checked")?;
+        c = if k == 0 { piece } else { crc32_combine(c, piece, (((k + 1) * PIECE).min(len) - k * PIECE) as u64) };
+    }
+    Ok(c)
+}
+
 pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
-    if b.len() < HEADER || &b[..8] != MAGIC {
+    parse(&SliceSource(b))
+}
+
+fn parse(src: &dyn Source) -> io::Result<Graph> {
+    let file_len = src.len();
+    if file_len < HEADER as u64 {
+        return Err(bad("not a .vn model file"));
+    }
+    let b = src.bytes(0, HEADER)?;
+    if &b[..8] != MAGIC {
         return Err(bad("not a .vn model file"));
     }
     let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
@@ -690,52 +786,72 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
         return Err(bad(format!(".vn format {major}.x is not supported (this engine reads {MAJOR}.x)")));
     }
     let total = u64::from_le_bytes(b[16..24].try_into().unwrap());
-    if b.len() as u64 != total {
-        return Err(bad(format!(".vn file is {} bytes, its header says {total} (truncated or padded?)", b.len())));
+    if file_len != total {
+        return Err(bad(format!(".vn file is {file_len} bytes, its header says {total} (truncated or padded?)")));
     }
     let n_chunks = u32_at(12) as usize;
-    if n_chunks > b.len() / CHUNK_HDR {
+    if n_chunks as u64 > file_len / CHUNK_HDR as u64 {
         return Err(bad("bad .vn chunk count"));
     }
-    let mut chunks: HashMap<[u8; 4], &[u8]> = HashMap::new();
-    let mut p = HEADER;
-    let mut data_crc = None;
+    let mut chunks: HashMap<[u8; 4], Vec<u8>> = HashMap::new();
+    let mut p = HEADER as u64;
+    // DATA: (offset in the file, length, checksum); read below, weight by weight
+    let mut data_at: Option<(u64, usize, u32)> = None;
     for _ in 0..n_chunks {
         // the alignment padding before each chunk is zero: with the checksums of header, chunks and weights, every
         // byte of the file is checked
-        let next = chunk_start(p);
-        if b.get(p..next).ok_or_else(|| bad("truncated .vn file"))?.iter().any(|&x| x != 0) {
+        let next = chunk_start(p as usize) as u64;
+        if next + CHUNK_HDR as u64 > file_len {
+            return Err(bad("truncated .vn chunk header"));
+        }
+        let h = src.bytes(p, (next - p) as usize + CHUNK_HDR)?;
+        let (pad, h) = h.split_at((next - p) as usize);
+        if pad.iter().any(|&x| x != 0) {
             return Err(bad(".vn padding is not zero (corrupted file)"));
         }
         p = next;
-        let h = b.get(p..p + CHUNK_HDR).ok_or_else(|| bad("truncated .vn chunk header"))?;
         let tag: [u8; 4] = h[..4].try_into().unwrap();
         let name = String::from_utf8_lossy(&tag).into_owned();
-        let len = usize::try_from(u64::from_le_bytes(h[8..16].try_into().unwrap())).map_err(|_| bad("chunk too large"))?;
+        if h[4..8] != [0; 4] || h[20..24] != [0; 4] {
+            // reserved, written as zero (in format 1 every byte of a file is checked)
+            return Err(bad(format!(".vn chunk {name}: reserved header bytes are not zero (corrupted file)")));
+        }
+        let len64 = u64::from_le_bytes(h[8..16].try_into().unwrap());
         let crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
-        let start = p + CHUNK_HDR;
-        let payload = b.get(start..start.checked_add(len).ok_or_else(|| bad("overflow"))?).ok_or_else(|| bad(format!(".vn chunk {name} is truncated")))?;
+        let start = p + CHUNK_HDR as u64;
+        if start.checked_add(len64).is_none_or(|e| e > file_len) {
+            return Err(bad(format!(".vn chunk {name} is truncated")));
+        }
+        let len = usize::try_from(len64).map_err(|_| bad("chunk too large"))?;
+        let required = tag[0].is_ascii_uppercase();
+        if required && !REQUIRED.contains(&&tag) {
+            return Err(bad(format!(".vn chunk {name} is required but unknown to this engine")));
+        }
         if &tag == b"DATA" {
             // checked below with the weights: in parallel through their own checksums when they and zero gaps
             // cover every byte, else as a whole
-            data_crc = Some(crc);
-        } else if crc32(payload) != crc {
-            return Err(bad(format!(".vn chunk {name} checksum mismatch")));
-        }
-        if tag[0].is_ascii_uppercase() {
-            if !REQUIRED.contains(&&tag) {
-                return Err(bad(format!(".vn chunk {name} is required but unknown to this engine")));
+            if data_at.replace((start, len, crc)).is_some() {
+                return Err(bad(".vn chunk DATA appears twice"));
+            }
+            chunks.insert(tag, Vec::new());
+        } else if required {
+            let payload = src.bytes(start, len)?;
+            if crc32(&payload) != crc {
+                return Err(bad(format!(".vn chunk {name} checksum mismatch")));
             }
             if chunks.insert(tag, payload).is_some() {
                 return Err(bad(format!(".vn chunk {name} appears twice")));
             }
+        } else if crc_of(src, start, len)? != crc {
+            // an optional chunk (another program's): checked, not kept
+            return Err(bad(format!(".vn chunk {name} checksum mismatch")));
         }
-        p = start + len;
+        p = start + len64;
     }
-    if p != b.len() {
+    if p != file_len {
         return Err(bad(".vn file has trailing bytes"));
     }
-    let chunk = |t: &[u8; 4]| chunks.get(t).copied().ok_or_else(|| bad(format!(".vn chunk {} is missing", String::from_utf8_lossy(t))));
+    let chunk = |t: &[u8; 4]| chunks.get(t).map(|v| &v[..]).ok_or_else(|| bad(format!(".vn chunk {} is missing", String::from_utf8_lossy(t))));
     let mut g = Graph::default();
 
     let mut r = Rd { b: chunk(b"META")?, p: 0 };
@@ -747,7 +863,8 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     let vals: Vec<String> = (0..r.count("value", 2)?).map(|_| r.str()).collect::<io::Result<_>>()?;
     r.done("VALS")?;
 
-    let data = chunk(b"DATA")?;
+    chunk(b"DATA")?;
+    let (data_off, data_len, data_crc) = data_at.expect("DATA present");
     let mut r = Rd { b: chunk(b"WTAB")?, p: 0 };
     // the table first (cheap, in order), then checksums and decoding of every weight in parallel
     struct Entry {
@@ -782,7 +899,7 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
         if off % ALIGN != 0 {
             return Err(bad(format!("weight {name}: misaligned")));
         }
-        if off.checked_add(len).is_none_or(|e| e > data.len()) {
+        if off.checked_add(len).is_none_or(|e| e > data_len) {
             return Err(bad(format!("weight {name} is truncated")));
         }
         entries.push(Entry { name, qt, dims, off, len, crc });
@@ -790,27 +907,38 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     r.done("WTAB")?;
     // every byte of DATA is either in a weight (checked by its own checksum) or a zero gap; otherwise check the
     // chunk's checksum as a whole
+    // DATA's own checksum, built from the weights' (checked below) and the zero gaps' when they cover it
+    let mut spans: Vec<(usize, usize, u32)> = entries.iter().map(|e| (e.off, e.len, e.crc)).collect();
+    spans.sort_unstable();
     let covered = {
-        let mut spans: Vec<(usize, usize)> = entries.iter().map(|e| (e.off, e.off + e.len)).collect();
-        spans.sort_unstable();
-        let mut at = 0;
-        let mut ok = true;
-        for &(s0, e0) in &spans {
-            if s0 < at || data[at..s0].iter().any(|&x| x != 0) {
+        let (mut at, mut ok) = (0, true);
+        for &(s0, len, _) in spans.iter().chain([&(data_len, 0, 0)]) {
+            // the gaps are alignment padding (under 64 bytes each); a larger one means the chunk is checked whole
+            if s0 < at || s0 - at >= 4096 || src.bytes(data_off + at as u64, s0 - at)?.iter().any(|&x| x != 0) {
                 ok = false;
                 break;
             }
-            at = e0;
+            at = s0 + len;
         }
-        ok && data[at..].iter().all(|&x| x == 0)
+        ok
     };
-    if !covered && data_crc.is_some_and(|c| crc32(data) != c) {
+    if covered {
+        let (mut c, mut at) = (0u32, 0usize);
+        for &(s0, len, crc) in spans.iter().chain([&(data_len, 0, 0)]) {
+            c = crc32_combine(c, crc32(&vec![0u8; s0 - at]), (s0 - at) as u64);
+            c = crc32_combine(c, crc, len as u64);
+            at = s0 + len;
+        }
+        if c != data_crc {
+            return Err(bad(".vn chunk DATA checksum mismatch"));
+        }
+    }
+    if !covered && crc_of(src, data_off, data_len)? != data_crc {
         return Err(bad(".vn chunk DATA checksum mismatch"));
     }
-    // pieces of at most 4 MiB over all weights, so one large weight still uses every core; each piece is checked
-    // (CRC), decoded into its weight's buffer and scanned for NaN in one pass over its bytes. The pieces' CRCs are
+    // pieces of at most 4 MiB over all weights, so one large weight still uses every core; each piece is read from
+    // the source straight into its weight's buffer, checked (CRC) and scanned for NaN there. The pieces' CRCs are
     // then combined per weight. Quantized weights are one piece each.
-    const PIECE: usize = 4 << 20;
     let mut pieces: Vec<(usize, usize, usize)> = Vec::new(); // (weight, byte start, byte end) within the weight
     let mut tensors: Vec<Option<Tensor>> = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {
@@ -829,29 +957,42 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     crate::runtime::parallel::parallel_for(pieces.len(), |p| {
         let (i, a, b) = pieces[p];
         let e = &entries[i];
-        let raw = &data[e.off + a..e.off + b];
-        let crc = crc32(raw);
+        let at = data_off + (e.off + a) as u64;
         let out: Out = if let Some(qt) = e.qt {
-            if crc != e.crc {
-                Err(format!("weight {}: checksum mismatch", e.name))
-            } else {
-                QTensor::from_bytes(qt, e.dims.clone(), raw.to_vec())
-                    .map(|q| {
-                        let t = q.dequantize();
-                        (crc, t.data().iter().any(|v| v.is_nan()), Some((t, std::sync::Arc::new(q))))
-                    })
-                    .map_err(|er| format!("weight {}: {er}", e.name))
+            match src.bytes(at, b - a) {
+                Err(er) => Err(format!("weight {}: {er}", e.name)),
+                Ok(raw) => {
+                    let crc = crc32(&raw);
+                    if crc != e.crc {
+                        Err(format!("weight {}: checksum mismatch", e.name))
+                    } else {
+                        QTensor::from_bytes(qt, e.dims.clone(), raw)
+                            .map(|q| {
+                                let t = q.dequantize();
+                                (crc, t.data().iter().any(|v| v.is_nan()), Some((t, std::sync::Arc::new(q))))
+                            })
+                            .map_err(|er| format!("weight {}: {er}", e.name))
+                    }
+                }
             }
         } else {
             // SAFETY: piece `p` owns values a/4..b/4 of weight i's buffer (allocated above with e.len / 4 values);
-            // no other piece writes them, and the buffer outlives the parallel loop
+            // no other piece touches them, and the buffer outlives the parallel loop. Any bytes are valid f32.
             let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[i].get().add(a / 4), (b - a) / 4) };
-            let mut nan = false;
-            for (v, c) in dst.iter_mut().zip(raw.chunks_exact(4)) {
-                *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                nan |= v.is_nan();
+            let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, b - a) };
+            match src.read_at(at, bytes) {
+                Err(er) => Err(format!("weight {}: {er}", e.name)),
+                Ok(()) => {
+                    let crc = crc32(bytes);
+                    let mut nan = false;
+                    for v in dst.iter_mut() {
+                        // stored little-endian (a no-op on little-endian machines)
+                        *v = f32::from_bits(u32::from_le(v.to_bits()));
+                        nan |= v.is_nan();
+                    }
+                    Ok((crc, nan, None))
+                }
             }
-            Ok((crc, nan, None))
         };
         *results[p].lock().unwrap_or_else(|x| x.into_inner()) = Some(out);
     });
@@ -937,8 +1078,12 @@ pub fn save(path: impl AsRef<Path>, g: &Graph) -> io::Result<()> {
     std::fs::write(path, to_bytes(g)?)
 }
 
+/// Read a `.vn` file. Weights go from the file straight into their tensors (read at their offsets, in parallel):
+/// no copy of the whole file is held, and every byte is still checked.
 pub fn load(path: impl AsRef<Path>) -> io::Result<Graph> {
-    from_bytes(&std::fs::read(path)?)
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    parse(&FileSource { f, len })
 }
 
 #[cfg(test)]
@@ -946,7 +1091,7 @@ mod tests {
     use super::*;
     use crate::tensor::rng::Rng;
 
-    fn sample() -> Graph {
+    pub(super) fn sample() -> Graph {
         let mut r = Rng::new(1);
         let mut w = Tensor::randn([4, 3, 3, 3], &mut r);
         w.data_mut()[0] = f32::MIN_POSITIVE / 3.0; // subnormal survives
@@ -1104,21 +1249,98 @@ mod tests {
     #[test]
     fn every_single_byte_flip_is_detected() {
         let b = to_bytes(&sample()).unwrap();
+        // every byte of a file is covered by a checksum or must be zero, so no flip passes
         for at in 0..b.len() {
             let mut c = b.clone();
             c[at] ^= 0x01;
-            // flips inside alignment filler are harmless and may be accepted; anything
-            // accepted must decode to the same graph
-            if let Ok(g) = from_bytes(&c) {
-                let h = from_bytes(&b).unwrap();
-                assert_eq!(g.nodes, h.nodes, "flip at {at} changed the program");
-                assert!(g.weights.iter().zip(&h.weights).all(|(x, y)| x.1.data().iter().zip(y.1.data()).all(|(a, b)| a.to_bits() == b.to_bits())), "flip at {at} changed a weight");
-            }
+            assert!(from_bytes(&c).is_err(), "flip at {at} of {} was accepted", b.len());
         }
         for cut in [1, 3, 100, b.len() / 2] {
             assert!(from_bytes(&b[..b.len() - cut]).is_err());
         }
         assert!(from_bytes(b"VANILLA\x1a").is_err());
         assert!(from_bytes(&[0u8; 64]).is_err());
+    }
+
+    /// `b` with one more chunk at its end (as other programs add theirs: lower-case tags are optional).
+    fn with_chunk(b: &[u8], tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = b.to_vec();
+        out.resize(chunk_start(out.len()), 0);
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crc32(payload).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(payload);
+        let n = u32::from_le_bytes(out[12..16].try_into().unwrap()) + 1;
+        out[12..16].copy_from_slice(&n.to_le_bytes());
+        let len = out.len() as u64;
+        out[16..24].copy_from_slice(&len.to_le_bytes());
+        let c = crc32(&out[..28]);
+        out[28..32].copy_from_slice(&c.to_le_bytes());
+        out
+    }
+
+    fn same(g: &Graph, h: &Graph) -> bool {
+        g.nodes == h.nodes && g.weights.len() == h.weights.len() && g.weights.iter().zip(&h.weights).all(|(x, y)| x.0 == y.0 && x.1.dims() == y.1.dims() && x.1.data().iter().zip(y.1.data()).all(|(a, b)| a.to_bits() == b.to_bits()))
+    }
+
+    /// Reading from a file (weights read at their offsets, in parallel) checks exactly what reading bytes does.
+    #[test]
+    fn file_reader_checks_every_byte() {
+        let payload: Vec<u8> = (0..9000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let b = with_chunk(&to_bytes(&sample()).unwrap(), b"xtra", &payload);
+        let path = std::env::temp_dir().join(format!("vanilla-vn-test-{}.vn", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let (g, h) = (load(&path).unwrap(), from_bytes(&b).unwrap());
+        assert!(same(&g, &h));
+        assert!(same(&g, &from_bytes(&to_bytes(&sample()).unwrap()).unwrap()), "an optional chunk changes nothing");
+        // an unknown required (upper-case) chunk is refused
+        assert!(from_bytes(&with_chunk(&to_bytes(&sample()).unwrap(), b"XTRA", &payload)).is_err());
+        // the optional chunk's tag: a flip makes it another optional chunk, which the engine skips as it skips
+        // this one (its owner finds its own chunk missing); a required chunk's tag is caught as a missing chunk
+        let tag_at = chunk_start(to_bytes(&sample()).unwrap().len());
+        for at in (0..b.len()).filter(|&i| !(tag_at..tag_at + 4).contains(&i)) {
+            let mut c = b.clone();
+            c[at] ^= 0x10;
+            std::fs::write(&path, &c).unwrap();
+            assert!(load(&path).is_err(), "flip at {at} of {} was accepted from the file", b.len());
+        }
+        std::fs::write(&path, &b[..b.len() - 5]).unwrap();
+        assert!(load(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A weight larger than a read piece (4 MiB) is split across threads; its pieces' checksums combine.
+    #[test]
+    fn large_weights_are_read_in_pieces() {
+        let mut r = Rng::new(9);
+        let node = Node { name: "g".into(), op: Op::Gemm { alpha: 1.0, beta: 1.0, trans_a: false, trans_b: true }, inputs: vec!["x".into(), "w".into(), "b".into()], outputs: vec!["y".into()] };
+        let g = Graph {
+            inputs: vec![("x".into(), vec![-1, 1000])],
+            outputs: vec!["y".into()],
+            nodes: vec![node],
+            weights: vec![("w".into(), Tensor::randn([1100, 1000], &mut r)), ("b".into(), Tensor::randn([1100], &mut r))],
+            meta: vec![],
+            quant: vec![],
+        };
+        let b = to_bytes(&g).unwrap();
+        assert!(1100 * 1000 * 4 > PIECE, "the weight spans two pieces");
+        let path = std::env::temp_dir().join(format!("vanilla-vn-big-{}.vn", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let (x, y) = (from_bytes(&b).unwrap(), load(&path).unwrap());
+        assert!(same(&x, &y));
+        let w = &x.weights.iter().find(|(n, _)| n == "w").unwrap().1;
+        assert!(w.data().iter().zip(g.weights[0].1.data()).all(|(a, b)| a.to_bits() == b.to_bits()));
+        // a flip in the second piece of the weight, and one in its last bytes
+        for off in [PIECE + 12345, 1100 * 1000 * 4 - 2] {
+            let at = (0..b.len() - 4).find(|&i| b[i..i + 4] == g.weights[0].1.data()[off / 4].to_le_bytes()).unwrap() + off % 4;
+            let mut c = b.clone();
+            c[at] ^= 0x04;
+            assert!(from_bytes(&c).is_err());
+            std::fs::write(&path, &c).unwrap();
+            assert!(load(&path).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

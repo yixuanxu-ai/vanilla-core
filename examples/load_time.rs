@@ -15,11 +15,11 @@ fn main() {
     }
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     for path in a.iter().filter(|p| p.ends_with(".vn")) {
+        let mb = std::fs::metadata(path).unwrap().len() as f64 / 1e6;
+        // vn::load reads the weights from the file straight into their tensors: reading is part of parsing
+        let t_read = 0.0;
         let t = Instant::now();
-        let bytes = std::fs::read(path).unwrap();
-        let t_read = ms(t);
-        let t = Instant::now();
-        let g = vn::from_bytes(&bytes).unwrap();
+        let g = vn::load(path).unwrap();
         let t_parse = ms(t);
         let t = Instant::now();
         let go = vanilla_core::graph::opt::optimize(&g).unwrap();
@@ -45,7 +45,7 @@ fn main() {
         let peak_mb = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0;
         println!(
             "{{\"model\": \"{name}\", \"mb\": {:.1}, \"read_ms\": {t_read:.1}, \"parse_ms\": {t_parse:.1}, \"optimize_ms\": {t_opt:.1}, \"prepare_ms\": {t_prep:.1}, \"first_run_ms\": {t_first:.1}, \"warm_ms\": {:.1}, \"peak_mb\": {peak_mb:.0}}}",
-            bytes.len() as f64 / 1048576.0,
+            mb * 1e6 / 1048576.0,
             warm[2]
         );
     }
