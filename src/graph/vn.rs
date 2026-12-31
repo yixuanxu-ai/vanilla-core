@@ -55,9 +55,25 @@ fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
 }
 
-/// CRC-32 (IEEE 802.3, the zlib/PNG polynomial), slicing by 8: eight table lookups per 8 bytes instead of one
-/// per byte (same result as the bytewise form, several times the speed).
+/// CRC-32 (IEEE 802.3, as zlib's `crc32`) of `data`. Hardware paths: carry-less multiplication on x86-64
+/// (PCLMULQDQ, folding 64 bytes per step) and the CRC32 instructions on ARM; elsewhere slicing by 8. All give the
+/// same value (tested against the bytewise definition at every length and alignment).
 pub fn crc32(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("pclmulqdq") && std::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: the features the function is compiled for were detected above
+        return unsafe { crc32_pclmul(0, data) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        // SAFETY: as above
+        return unsafe { crc32_arm(0, data) };
+    }
+    crc32_table(0, data)
+}
+
+/// Continue a CRC-32 (`crc`: the value for the bytes before `data`; 0 to start), slicing by 8.
+fn crc32_table(crc: u32, data: &[u8]) -> u32 {
     static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
     let t = TABLES.get_or_init(|| {
         let mut t = [[0u32; 256]; 8];
@@ -75,7 +91,7 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
         t
     });
-    let mut c = !0u32;
+    let mut c = !crc;
     let mut chunks = data.chunks_exact(8);
     for b in &mut chunks {
         let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -92,6 +108,119 @@ pub fn crc32(data: &[u8]) -> u32 {
         c = t[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
     !c
+}
+
+/// CRC-32 by folding with carry-less multiplication (Intel, "Fast CRC Computation for Generic Polynomials Using
+/// PCLMULQDQ", reflected form; the constants are x^k mod P for the fold distances, then a Barrett reduction).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+unsafe fn crc32_pclmul(crc: u32, mut data: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    const K1: i64 = 0x1_5444_2bd4;
+    const K2: i64 = 0x1_c6e4_1596;
+    const K3: i64 = 0x1_7519_97d0;
+    const K4: i64 = 0x0_ccaa_009e;
+    const K5: i64 = 0x1_63cd_6124;
+    const P_X: i64 = 0x1_DB71_0641;
+    const U_PRIME: i64 = 0x1_F701_1641;
+    if data.len() < 128 {
+        return crc32_table(crc, data);
+    }
+    #[inline(always)]
+    unsafe fn get(d: &mut &[u8]) -> __m128i {
+        // SAFETY: callers check that 16 bytes remain
+        let r = unsafe { _mm_loadu_si128(d.as_ptr() as *const __m128i) };
+        *d = &d[16..];
+        r
+    }
+    #[inline(always)]
+    unsafe fn fold(a: __m128i, b: __m128i, k: __m128i) -> __m128i {
+        _mm_xor_si128(_mm_xor_si128(b, _mm_clmulepi64_si128(a, k, 0x00)), _mm_clmulepi64_si128(a, k, 0x11))
+    }
+    let mut x3 = get(&mut data);
+    let mut x2 = get(&mut data);
+    let mut x1 = get(&mut data);
+    let mut x0 = get(&mut data);
+    x3 = _mm_xor_si128(x3, _mm_cvtsi32_si128(!crc as i32));
+    let k1k2 = _mm_set_epi64x(K2, K1);
+    while data.len() >= 64 {
+        x3 = fold(x3, get(&mut data), k1k2);
+        x2 = fold(x2, get(&mut data), k1k2);
+        x1 = fold(x1, get(&mut data), k1k2);
+        x0 = fold(x0, get(&mut data), k1k2);
+    }
+    let k3k4 = _mm_set_epi64x(K4, K3);
+    let mut x = fold(x3, x2, k3k4);
+    x = fold(x, x1, k3k4);
+    x = fold(x, x0, k3k4);
+    while data.len() >= 16 {
+        x = fold(x, get(&mut data), k3k4);
+    }
+    // 128 -> 64 bits, then Barrett reduction to 32
+    let lo32 = _mm_set_epi32(0, 0, 0, !0);
+    let x = _mm_xor_si128(_mm_clmulepi64_si128(x, k3k4, 0x10), _mm_srli_si128(x, 8));
+    let x = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x, lo32), _mm_set_epi64x(0, K5), 0x00), _mm_srli_si128(x, 4));
+    let pu = _mm_set_epi64x(U_PRIME, P_X);
+    let t1 = _mm_clmulepi64_si128(_mm_and_si128(x, lo32), pu, 0x10);
+    let t2 = _mm_clmulepi64_si128(_mm_and_si128(t1, lo32), pu, 0x00);
+    let c = _mm_extract_epi32(_mm_xor_si128(x, t2), 1) as u32;
+    crc32_table(!c, data)
+}
+
+/// CRC-32 with the ARMv8 CRC32 instructions (the same polynomial as zlib), 8 bytes per instruction.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_arm(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d};
+    let mut c = !crc;
+    let mut chunks = data.chunks_exact(8);
+    for b in &mut chunks {
+        c = __crc32d(c, u64::from_le_bytes(b.try_into().unwrap()));
+    }
+    for &b in chunks.remainder() {
+        c = __crc32b(c, b);
+    }
+    !c
+}
+
+/// `a * b` modulo the CRC-32 polynomial (bit-reflected, as in zlib's `multmodp`).
+fn multmodp(a: u32, mut b: u32) -> u32 {
+    let (mut m, mut p) = (1u32 << 31, 0u32);
+    loop {
+        if a & m != 0 {
+            p ^= b;
+            if a & (m - 1) == 0 {
+                return p;
+            }
+        }
+        m >>= 1;
+        b = if b & 1 != 0 { (b >> 1) ^ 0xEDB8_8320 } else { b >> 1 };
+    }
+}
+
+/// The CRC-32 of `A ++ B` from `crc32(A)`, `crc32(B)` and `B`'s length (zlib's `crc32_combine`): lets the pieces
+/// of one large weight be checked on different threads.
+pub fn crc32_combine(crc_a: u32, crc_b: u32, len_b: u64) -> u32 {
+    static X2N: std::sync::OnceLock<[u32; 32]> = std::sync::OnceLock::new();
+    let x2n = X2N.get_or_init(|| {
+        // x^(2^k) mod p
+        let mut t = [0u32; 32];
+        t[0] = 1 << 30;
+        for k in 1..32 {
+            t[k] = multmodp(t[k - 1], t[k - 1]);
+        }
+        t
+    });
+    // x^(8 len_b) mod p
+    let (mut n, mut k, mut x) = (len_b, 3usize, 1u32 << 31);
+    while n != 0 {
+        if n & 1 != 0 {
+            x = multmodp(x2n[k & 31], x);
+        }
+        n >>= 1;
+        k += 1;
+    }
+    multmodp(x, crc_a) ^ crc_b
 }
 
 // ---------------------------------------------------------------------------
@@ -678,30 +807,83 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     if !covered && data_crc.is_some_and(|c| crc32(data) != c) {
         return Err(bad(".vn chunk DATA checksum mismatch"));
     }
-    type Decoded = Result<(Tensor, Option<std::sync::Arc<QTensor>>), String>;
-    let slots: Vec<std::sync::Mutex<Option<Decoded>>> = (0..entries.len()).map(|_| std::sync::Mutex::new(None)).collect();
-    crate::runtime::parallel::parallel_for(entries.len(), |i| {
-        let e = &entries[i];
-        let raw = &data[e.off..e.off + e.len];
-        let out: Decoded = if crc32(raw) != e.crc {
-            Err(format!("weight {}: checksum mismatch", e.name))
-        } else if let Some(qt) = e.qt {
-            QTensor::from_bytes(qt, e.dims.clone(), raw.to_vec()).map(|q| (q.dequantize(), Some(std::sync::Arc::new(q)))).map_err(|er| format!("weight {}: {er}", e.name))
+    // pieces of at most 4 MiB over all weights, so one large weight still uses every core; each piece is checked
+    // (CRC), decoded into its weight's buffer and scanned for NaN in one pass over its bytes. The pieces' CRCs are
+    // then combined per weight. Quantized weights are one piece each.
+    const PIECE: usize = 4 << 20;
+    let mut pieces: Vec<(usize, usize, usize)> = Vec::new(); // (weight, byte start, byte end) within the weight
+    let mut tensors: Vec<Option<Tensor>> = Vec::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        if e.qt.is_some() || e.len == 0 {
+            pieces.push((i, 0, e.len));
+            tensors.push(None);
         } else {
-            let mut t = Tensor::empty(e.dims.clone());
-            for (v, c) in t.data_mut().iter_mut().zip(raw.chunks_exact(4)) {
-                *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            }
-            Ok((t, None))
-        };
-        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
-    });
-    for (e, slot) in entries.into_iter().zip(slots) {
-        let (t, q) = slot.into_inner().unwrap_or_else(|p| p.into_inner()).expect("decoded").map_err(bad)?;
-        if let Some(q) = q {
-            g.quant.push((e.name.clone(), q));
+            pieces.extend((0..e.len.div_ceil(PIECE)).map(|k| (i, k * PIECE, ((k + 1) * PIECE).min(e.len))));
+            tensors.push(Some(Tensor::empty(e.dims.clone())));
         }
-        g.weights.push((e.name, t));
+    }
+    let ptrs: Vec<crate::runtime::parallel::SyncPtr<f32>> =
+        tensors.iter_mut().map(|t| crate::runtime::parallel::SyncPtr(t.as_mut().map_or(std::ptr::null_mut(), |t| t.data_mut().as_mut_ptr()))).collect();
+    type Out = Result<(u32, bool, Option<(Tensor, std::sync::Arc<QTensor>)>), String>;
+    let results: Vec<std::sync::Mutex<Option<Out>>> = (0..pieces.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::runtime::parallel::parallel_for(pieces.len(), |p| {
+        let (i, a, b) = pieces[p];
+        let e = &entries[i];
+        let raw = &data[e.off + a..e.off + b];
+        let crc = crc32(raw);
+        let out: Out = if let Some(qt) = e.qt {
+            if crc != e.crc {
+                Err(format!("weight {}: checksum mismatch", e.name))
+            } else {
+                QTensor::from_bytes(qt, e.dims.clone(), raw.to_vec())
+                    .map(|q| {
+                        let t = q.dequantize();
+                        (crc, t.data().iter().any(|v| v.is_nan()), Some((t, std::sync::Arc::new(q))))
+                    })
+                    .map_err(|er| format!("weight {}: {er}", e.name))
+            }
+        } else {
+            // SAFETY: piece `p` owns values a/4..b/4 of weight i's buffer (allocated above with e.len / 4 values);
+            // no other piece writes them, and the buffer outlives the parallel loop
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[i].get().add(a / 4), (b - a) / 4) };
+            let mut nan = false;
+            for (v, c) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                nan |= v.is_nan();
+            }
+            Ok((crc, nan, None))
+        };
+        *results[p].lock().unwrap_or_else(|x| x.into_inner()) = Some(out);
+    });
+    let mut crcs: Vec<Option<u32>> = vec![None; entries.len()];
+    let mut nan = vec![false; entries.len()];
+    let mut quant: Vec<Option<(Tensor, std::sync::Arc<QTensor>)>> = (0..entries.len()).map(|_| None).collect();
+    for (&(i, a, b), r) in pieces.iter().zip(results) {
+        let (crc, has_nan, q) = r.into_inner().unwrap_or_else(|x| x.into_inner()).expect("decoded").map_err(bad)?;
+        crcs[i] = Some(match crcs[i] {
+            None => crc,
+            Some(c) => crc32_combine(c, crc, (b - a) as u64),
+        });
+        nan[i] |= has_nan;
+        if q.is_some() {
+            quant[i] = q;
+        }
+    }
+    for (i, e) in entries.into_iter().enumerate() {
+        if crcs[i].unwrap_or(0) != e.crc {
+            return Err(bad(format!("weight {}: checksum mismatch", e.name)));
+        }
+        if nan[i] {
+            // legal f32, but almost always a broken export (as Graph::validate says)
+            return Err(bad(format!("weight {:?} contains NaN", e.name)));
+        }
+        match quant[i].take() {
+            Some((t, q)) => {
+                g.quant.push((e.name.clone(), q));
+                g.weights.push((e.name, t));
+            }
+            None => g.weights.push((e.name, tensors[i].take().unwrap_or_else(|| Tensor::empty(e.dims.clone())))),
+        }
     }
     let name_of = |x: u32| -> io::Result<String> {
         if x == NONE {
@@ -745,7 +927,8 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     g.inputs = inputs;
     g.outputs = outputs;
     g.nodes = nodes;
-    g.validate().map_err(bad)?;
+    // weight values were checked for NaN while decoding
+    g.validate_structure().map_err(bad)?;
     Ok(g)
 }
 
@@ -792,6 +975,19 @@ mod tests {
 
     /// The sliced CRC equals the bytewise definition at every length and alignment.
     #[test]
+    fn crc_combine_matches_whole() {
+        let d: Vec<u8> = (0..10_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for cut in [0, 1, 7, 8, 63, 64, 1000, 4097, 9999, 10_000] {
+            let (a, b) = d.split_at(cut);
+            assert_eq!(crc32_combine(crc32(a), crc32(b), b.len() as u64), crc32(&d), "cut {cut}");
+        }
+        // three pieces folded left, as the parser does
+        let (a, rest) = d.split_at(3000);
+        let (b, c) = rest.split_at(5000);
+        assert_eq!(crc32_combine(crc32_combine(crc32(a), crc32(b), b.len() as u64), crc32(c), c.len() as u64), crc32(&d));
+    }
+
+    #[test]
     fn crc_matches_bytewise_definition() {
         let bytewise = |d: &[u8]| {
             let mut c = !0u32;
@@ -805,12 +1001,17 @@ mod tests {
         };
         let mut r = crate::tensor::rng::Rng::new(4);
         let data: Vec<u8> = (0..5000).map(|_| (r.uniform() * 256.0) as u8).collect();
-        for start in 0..9 {
-            for len in (0..300).chain([1023, 4096, 4991 - start]) {
+        // every length through the hardware paths' thresholds (128 bytes, then 64-byte folds and 16-byte tails)
+        for start in 0..17 {
+            for len in (0..600).chain([1023, 4096, 4983 - start]) {
                 let d = &data[start..start + len];
                 assert_eq!(crc32(d), bytewise(d), "start {start} len {len}");
+                assert_eq!(crc32_table(0, d), bytewise(d), "table: start {start} len {len}");
             }
         }
+        // continuing a CRC
+        let (a, b) = data.split_at(1234);
+        assert_eq!(crc32_table(crc32(a), b), crc32(&data));
     }
 
     #[test]

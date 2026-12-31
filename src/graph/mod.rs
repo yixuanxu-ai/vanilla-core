@@ -146,15 +146,41 @@ impl Graph {
     /// attribute sanity. Runs on every load and save, so a malformed graph is rejected with
     /// a message instead of failing (or silently misbehaving) mid-inference.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_structure()?;
+        self.check_no_nan(|_| true)
+    }
+
+    /// No weight in `which` holds a NaN (legal f32, but almost always a broken export). Scanned in parallel, in
+    /// pieces of up to 1M values; the first weight in order with a NaN is reported.
+    pub(crate) fn check_no_nan(&self, which: impl Fn(&Tensor) -> bool) -> Result<(), String> {
+        const PIECE: usize = 1 << 20;
+        let mut pieces = Vec::new();
+        for (i, (_, t)) in self.weights.iter().enumerate() {
+            if which(t) {
+                pieces.extend((0..t.numel().div_ceil(PIECE)).map(|k| (i, k * PIECE)));
+            }
+        }
+        let first = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        crate::runtime::parallel::parallel_for(pieces.len(), |p| {
+            let (i, at) = pieces[p];
+            let d = self.weights[i].1.data();
+            if d[at..(at + PIECE).min(d.len())].iter().any(|v| v.is_nan()) {
+                first.fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        match first.into_inner() {
+            usize::MAX => Ok(()),
+            i => Err(format!("weight {:?} contains NaN", self.weights[i].0)),
+        }
+    }
+
+    /// [`Graph::validate`] without looking at weight values: names, references, arities, shapes.
+    pub(crate) fn validate_structure(&self) -> Result<(), String> {
         use std::collections::HashSet;
         let mut known: HashSet<&str> = HashSet::new();
-        for (n, t) in &self.weights {
+        for (n, _) in &self.weights {
             if n.is_empty() || !known.insert(n) {
                 return Err(format!("weight name {n:?} is empty or repeated"));
-            }
-            if t.data().iter().any(|v| v.is_nan()) {
-                // NaN weights are legal f32 but almost always a broken export
-                return Err(format!("weight {n:?} contains NaN"));
             }
         }
         for (n, d) in &self.inputs {

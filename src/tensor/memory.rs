@@ -13,6 +13,8 @@ use std::sync::Mutex;
 
 /// Alignment of every buffer, in bytes (one cache line, one AVX-512 vector).
 pub const ALIGN: usize = 64;
+/// Bytes allocated beyond a buffer: room to align it to [`ALIGN`] and to store its offset.
+const SLACK: usize = ALIGN + 8;
 
 /// Number of sub-classes per power of two. 4 => at most 25% slack.
 const SUBCLASSES: usize = 4;
@@ -64,8 +66,39 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
+    /// The layout asked of the system allocator for `cap` elements: 8-byte aligned with room to align the buffer to
+    /// [`ALIGN`] by hand. (A 64-byte-aligned zeroed allocation cannot use `calloc`, so std allocates and then clears
+    /// it on one thread: 100 ms for a 233 MB model. `calloc` gets large blocks as fresh zero pages from the OS, which
+    /// are touched only when written, by whichever thread writes them.)
     fn layout(cap: usize) -> Layout {
-        Layout::from_size_align(cap.max(1) * 4, ALIGN).expect("tensor too large")
+        cap.checked_mul(4).and_then(|b| b.max(4).checked_add(SLACK)).and_then(|b| Layout::from_size_align(b, 8).ok()).expect("tensor too large")
+    }
+
+    /// The aligned buffer inside an allocation from [`AlignedBuf::layout`]; its offset is stored in the 8 bytes
+    /// before it, for [`AlignedBuf::free_raw`].
+    ///
+    /// # Safety
+    /// `raw` is a live allocation of `layout(cap)`.
+    unsafe fn align_raw(raw: *mut u8) -> *mut f32 {
+        let off = (raw as usize + 8).next_multiple_of(ALIGN) - raw as usize; // 8..=8+ALIGN-1 < SLACK
+        // SAFETY: off + 4 cap <= the allocation (SLACK covers off); the 8 bytes before the buffer are past `raw`
+        unsafe {
+            let p = raw.add(off);
+            (p.sub(8) as *mut usize).write_unaligned(off);
+            p as *mut f32
+        }
+    }
+
+    /// Free a buffer from [`AlignedBuf::alloc_fresh`].
+    ///
+    /// # Safety
+    /// `p` came from `alloc_fresh(cap)` (through [`AlignedBuf::align_raw`]) and is not used afterwards.
+    unsafe fn free_raw(p: *mut f32, cap: usize) {
+        // SAFETY: align_raw stored the offset back to the allocation just before the buffer
+        unsafe {
+            let off = ((p as *mut u8).sub(8) as *const usize).read_unaligned();
+            dealloc((p as *mut u8).sub(off), Self::layout(cap));
+        }
     }
 
     /// Allocate a zeroed buffer of exactly `cap` elements straight from the OS allocator. Over the memory limit
@@ -74,7 +107,7 @@ impl AlignedBuf {
     /// an error) instead of aborting the process.
     fn alloc_fresh(cap: usize) -> AlignedBuf {
         let bytes = cap.max(1) * 4;
-        let layout = Layout::from_size_align(bytes, ALIGN).unwrap_or_else(|_| oom(bytes));
+        let layout = Self::layout(cap);
         let over = |b: usize| {
             let lim = MEM_LIMIT.load(Ordering::Relaxed);
             lim != 0 && STATS.live_bytes.load(Ordering::Relaxed) + b > lim
@@ -86,13 +119,17 @@ impl AlignedBuf {
             }
         }
         // SAFETY: layout has non-zero size.
-        let mut raw = unsafe { alloc_zeroed(layout) } as *mut f32;
+        let mut raw = unsafe { alloc_zeroed(layout) };
         if raw.is_null() {
             release_cached();
             // SAFETY: as above.
-            raw = unsafe { alloc_zeroed(layout) } as *mut f32;
+            raw = unsafe { alloc_zeroed(layout) };
         }
-        let ptr = NonNull::new(raw).unwrap_or_else(|| oom(bytes));
+        if raw.is_null() {
+            oom(bytes);
+        }
+        // SAFETY: a live allocation of `layout(cap)`
+        let ptr = NonNull::new(unsafe { Self::align_raw(raw) }).unwrap_or_else(|| oom(bytes));
         STATS.os_allocs.fetch_add(1, Ordering::Relaxed);
         STATS.live_bytes.fetch_add(cap * 4, Ordering::Relaxed);
         AlignedBuf { ptr, len: cap, cap, managed: false }
@@ -218,10 +255,9 @@ impl Drop for AlignedBuf {
         let me = AlignedBuf { ptr: self.ptr, len: 0, cap, managed: false };
         if let Some(rejected) = POOL.give(me) {
             // Pool full: really free it.
-            let layout = Self::layout(rejected.cap);
             STATS.live_bytes.fetch_sub(rejected.cap * 4, Ordering::Relaxed);
-            // SAFETY: allocated with the same layout in `alloc_fresh`.
-            unsafe { dealloc(rejected.ptr.as_ptr() as *mut u8, layout) };
+            // SAFETY: allocated by `alloc_fresh(rejected.cap)`.
+            unsafe { Self::free_raw(rejected.ptr.as_ptr(), rejected.cap) };
             std::mem::forget(rejected);
         }
     }
@@ -291,8 +327,8 @@ impl Pool {
                     unsafe { g.free_managed(b.ptr.as_ptr() as u64) };
                 }
             } else {
-                let layout = AlignedBuf::layout(b.cap);
-                unsafe { dealloc(b.ptr.as_ptr() as *mut u8, layout) };
+                // SAFETY: allocated by `alloc_fresh(b.cap)`.
+                unsafe { AlignedBuf::free_raw(b.ptr.as_ptr(), b.cap) };
             }
             std::mem::forget(b);
         }

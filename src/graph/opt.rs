@@ -349,6 +349,8 @@ pub fn optimize(g: &Graph) -> Result<Graph> {
         .cloned()
         .collect();
     let out = Graph { inputs, outputs: g.outputs.clone(), nodes, weights, meta: g.meta.clone(), quant };
-    out.validate().map_err(|e| format!("optimizer produced an invalid graph (engine bug): {e}"))?;
+    // weights passed through unchanged share their storage with the input's, already checked for NaN above
+    let seen: HashSet<*const f32> = g.weights.iter().map(|(_, t)| t.as_ptr()).collect();
+    out.validate_structure().and_then(|_| out.check_no_nan(|t| !seen.contains(&t.as_ptr()))).map_err(|e| format!("optimizer produced an invalid graph (engine bug): {e}"))?;
     Ok(out)
 }
