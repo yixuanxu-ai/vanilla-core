@@ -14,6 +14,8 @@ pub mod exec;
 pub mod export;
 pub mod onnx;
 pub mod opt;
+pub mod json;
+pub mod vmdl;
 pub mod vn;
 
 pub use crate::kernels::gemm::Act;

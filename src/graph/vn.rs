@@ -672,14 +672,14 @@ fn encode(g: &Graph) -> io::Result<Vec<u8>> {
 }
 
 /// Where the next chunk header goes so that its payload is 64-byte aligned.
-fn chunk_start(end: usize) -> usize {
+pub(crate) fn chunk_start(end: usize) -> usize {
     (end + CHUNK_HDR).div_ceil(ALIGN) * ALIGN - CHUNK_HDR
 }
 
 /// Decode `.vn` bytes, verifying every checksum and validating the program.
 /// Where a `.vn` file is read from: bytes in memory, or a file read at offsets (several threads at once), so that
 /// weights go from the file straight into their tensors.
-trait Source: Sync {
+pub(crate) trait Source: Sync {
     fn len(&self) -> u64;
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
     /// `len` bytes at `off`, read in full.
@@ -690,7 +690,7 @@ trait Source: Sync {
     }
 }
 
-struct SliceSource<'a>(&'a [u8]);
+pub(crate) struct SliceSource<'a>(pub(crate) &'a [u8]);
 
 impl Source for SliceSource<'_> {
     fn len(&self) -> u64 {
@@ -703,9 +703,17 @@ impl Source for SliceSource<'_> {
     }
 }
 
-struct FileSource {
+pub(crate) struct FileSource {
     f: std::fs::File,
     len: u64,
+}
+
+impl FileSource {
+    pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<FileSource> {
+        let f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        Ok(FileSource { f, len })
+    }
 }
 
 impl Source for FileSource {
@@ -745,10 +753,10 @@ impl Source for FileSource {
 }
 
 /// Pieces of large reads and checks: big enough to amortize a read, small enough to spread one weight over cores.
-const PIECE: usize = 4 << 20;
+pub(crate) const PIECE: usize = 4 << 20;
 
 /// CRC-32 of `len` bytes at `off`, read and checked in pieces in parallel (for chunks this engine does not keep).
-fn crc_of(src: &dyn Source, off: u64, len: usize) -> io::Result<u32> {
+pub(crate) fn crc_of(src: &dyn Source, off: u64, len: usize) -> io::Result<u32> {
     let n = len.div_ceil(PIECE);
     let crcs: Vec<std::sync::Mutex<Option<io::Result<u32>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     crate::runtime::parallel::parallel_for(n, |k| {
@@ -768,7 +776,18 @@ pub fn from_bytes(b: &[u8]) -> io::Result<Graph> {
     parse(&SliceSource(b))
 }
 
-fn parse(src: &dyn Source) -> io::Result<Graph> {
+/// A chunk of a `.vn` file: its tag, where its payload starts, its length and its checksum (not yet compared).
+pub(crate) struct ChunkRef {
+    pub tag: [u8; 4],
+    pub start: u64,
+    pub len: usize,
+    pub crc: u32,
+}
+
+/// The chunks of a `.vn` file, its structure checked: the header and its checksum, the format, the length, every
+/// chunk header (reserved bytes zero) and the zero padding between chunks, nothing after the last. Payloads are
+/// not read: each reader checks those it uses (a chunk it skips is its owner's to check).
+pub(crate) fn walk(src: &dyn Source) -> io::Result<Vec<ChunkRef>> {
     let file_len = src.len();
     if file_len < HEADER as u64 {
         return Err(bad("not a .vn model file"));
@@ -793,13 +812,10 @@ fn parse(src: &dyn Source) -> io::Result<Graph> {
     if n_chunks as u64 > file_len / CHUNK_HDR as u64 {
         return Err(bad("bad .vn chunk count"));
     }
-    let mut chunks: HashMap<[u8; 4], Vec<u8>> = HashMap::new();
+    let mut out = Vec::with_capacity(n_chunks);
     let mut p = HEADER as u64;
-    // DATA: (offset in the file, length, checksum); read below, weight by weight
-    let mut data_at: Option<(u64, usize, u32)> = None;
     for _ in 0..n_chunks {
-        // the alignment padding before each chunk is zero: with the checksums of header, chunks and weights, every
-        // byte of the file is checked
+        // the alignment padding before each chunk is zero
         let next = chunk_start(p as usize) as u64;
         if next + CHUNK_HDR as u64 > file_len {
             return Err(bad("truncated .vn chunk header"));
@@ -813,7 +829,7 @@ fn parse(src: &dyn Source) -> io::Result<Graph> {
         let tag: [u8; 4] = h[..4].try_into().unwrap();
         let name = String::from_utf8_lossy(&tag).into_owned();
         if h[4..8] != [0; 4] || h[20..24] != [0; 4] {
-            // reserved, written as zero (in format 1 every byte of a file is checked)
+            // reserved, written as zero
             return Err(bad(format!(".vn chunk {name}: reserved header bytes are not zero (corrupted file)")));
         }
         let len64 = u64::from_le_bytes(h[8..16].try_into().unwrap());
@@ -823,33 +839,64 @@ fn parse(src: &dyn Source) -> io::Result<Graph> {
             return Err(bad(format!(".vn chunk {name} is truncated")));
         }
         let len = usize::try_from(len64).map_err(|_| bad("chunk too large"))?;
-        let required = tag[0].is_ascii_uppercase();
-        if required && !REQUIRED.contains(&&tag) {
-            return Err(bad(format!(".vn chunk {name} is required but unknown to this engine")));
-        }
-        if &tag == b"DATA" {
-            // checked below with the weights: in parallel through their own checksums when they and zero gaps
-            // cover every byte, else as a whole
-            if data_at.replace((start, len, crc)).is_some() {
-                return Err(bad(".vn chunk DATA appears twice"));
-            }
-            chunks.insert(tag, Vec::new());
-        } else if required {
-            let payload = src.bytes(start, len)?;
-            if crc32(&payload) != crc {
-                return Err(bad(format!(".vn chunk {name} checksum mismatch")));
-            }
-            if chunks.insert(tag, payload).is_some() {
-                return Err(bad(format!(".vn chunk {name} appears twice")));
-            }
-        } else if crc_of(src, start, len)? != crc {
-            // an optional chunk (another program's): checked, not kept
-            return Err(bad(format!(".vn chunk {name} checksum mismatch")));
-        }
+        out.push(ChunkRef { tag, start, len, crc });
         p = start + len64;
     }
     if p != file_len {
         return Err(bad(".vn file has trailing bytes"));
+    }
+    Ok(out)
+}
+
+/// Check a chunk's own checksum against what was checked inside it: `spans` (offset in the chunk, length, CRC) of
+/// the parts already verified, the rest must be zero gaps (alignment padding), read here. If the spans and gaps do
+/// not cover the chunk that way, the whole chunk is read and checked.
+pub(crate) fn check_chunk(src: &dyn Source, start: u64, len: usize, crc: u32, mut spans: Vec<(usize, usize, u32)>, what: &str) -> io::Result<()> {
+    spans.sort_unstable();
+    let (mut c, mut at) = (0u32, 0usize);
+    for &(s0, l, sc) in spans.iter().chain([&(len, 0, 0)]) {
+        // the gaps are alignment padding (under 64 bytes each); a larger one means the chunk is checked whole
+        if s0 < at || s0 - at >= 4096 || src.bytes(start + at as u64, s0 - at)?.iter().any(|&x| x != 0) {
+            return if crc_of(src, start, len)? == crc { Ok(()) } else { Err(bad(format!(".vn chunk {what} checksum mismatch"))) };
+        }
+        c = crc32_combine(c, crc32(&vec![0u8; s0 - at]), (s0 - at) as u64);
+        c = crc32_combine(c, sc, l as u64);
+        at = s0 + l;
+    }
+    if c == crc {
+        Ok(())
+    } else {
+        Err(bad(format!(".vn chunk {what} checksum mismatch")))
+    }
+}
+
+fn parse(src: &dyn Source) -> io::Result<Graph> {
+    let mut chunks: HashMap<[u8; 4], Vec<u8>> = HashMap::new();
+    // DATA: (offset in the file, length, checksum); read below, weight by weight
+    let mut data_at: Option<(u64, usize, u32)> = None;
+    for c in walk(src)? {
+        let name = String::from_utf8_lossy(&c.tag).into_owned();
+        if !c.tag[0].is_ascii_uppercase() {
+            // optional: another program's (vanilla's model), checked by it when it reads it
+            continue;
+        }
+        if !REQUIRED.contains(&&c.tag) {
+            return Err(bad(format!(".vn chunk {name} is required but unknown to this engine")));
+        }
+        if chunks.contains_key(&c.tag) {
+            return Err(bad(format!(".vn chunk {name} appears twice")));
+        }
+        if &c.tag == b"DATA" {
+            // checked below with the weights, through their own checksums
+            data_at = Some((c.start, c.len, c.crc));
+            chunks.insert(c.tag, Vec::new());
+        } else {
+            let payload = src.bytes(c.start, c.len)?;
+            if crc32(&payload) != c.crc {
+                return Err(bad(format!(".vn chunk {name} checksum mismatch")));
+            }
+            chunks.insert(c.tag, payload);
+        }
     }
     let chunk = |t: &[u8; 4]| chunks.get(t).map(|v| &v[..]).ok_or_else(|| bad(format!(".vn chunk {} is missing", String::from_utf8_lossy(t))));
     let mut g = Graph::default();
@@ -907,35 +954,6 @@ fn parse(src: &dyn Source) -> io::Result<Graph> {
     r.done("WTAB")?;
     // every byte of DATA is either in a weight (checked by its own checksum) or a zero gap; otherwise check the
     // chunk's checksum as a whole
-    // DATA's own checksum, built from the weights' (checked below) and the zero gaps' when they cover it
-    let mut spans: Vec<(usize, usize, u32)> = entries.iter().map(|e| (e.off, e.len, e.crc)).collect();
-    spans.sort_unstable();
-    let covered = {
-        let (mut at, mut ok) = (0, true);
-        for &(s0, len, _) in spans.iter().chain([&(data_len, 0, 0)]) {
-            // the gaps are alignment padding (under 64 bytes each); a larger one means the chunk is checked whole
-            if s0 < at || s0 - at >= 4096 || src.bytes(data_off + at as u64, s0 - at)?.iter().any(|&x| x != 0) {
-                ok = false;
-                break;
-            }
-            at = s0 + len;
-        }
-        ok
-    };
-    if covered {
-        let (mut c, mut at) = (0u32, 0usize);
-        for &(s0, len, crc) in spans.iter().chain([&(data_len, 0, 0)]) {
-            c = crc32_combine(c, crc32(&vec![0u8; s0 - at]), (s0 - at) as u64);
-            c = crc32_combine(c, crc, len as u64);
-            at = s0 + len;
-        }
-        if c != data_crc {
-            return Err(bad(".vn chunk DATA checksum mismatch"));
-        }
-    }
-    if !covered && crc_of(src, data_off, data_len)? != data_crc {
-        return Err(bad(".vn chunk DATA checksum mismatch"));
-    }
     // pieces of at most 4 MiB over all weights, so one large weight still uses every core; each piece is read from
     // the source straight into its weight's buffer, checked (CRC) and scanned for NaN there. The pieces' CRCs are
     // then combined per weight. Quantized weights are one piece each.
@@ -1010,6 +1028,8 @@ fn parse(src: &dyn Source) -> io::Result<Graph> {
             quant[i] = q;
         }
     }
+    // DATA's own checksum, from the weights' (compared below) and its zero gaps
+    check_chunk(src, data_off, data_len, data_crc, entries.iter().map(|e| (e.off, e.len, e.crc)).collect(), "DATA")?;
     for (i, e) in entries.into_iter().enumerate() {
         if crcs[i].unwrap_or(0) != e.crc {
             return Err(bad(format!("weight {}: checksum mismatch", e.name)));
@@ -1081,9 +1101,7 @@ pub fn save(path: impl AsRef<Path>, g: &Graph) -> io::Result<()> {
 /// Read a `.vn` file. Weights go from the file straight into their tensors (read at their offsets, in parallel):
 /// no copy of the whole file is held, and every byte is still checked.
 pub fn load(path: impl AsRef<Path>) -> io::Result<Graph> {
-    let f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
-    parse(&FileSource { f, len })
+    parse(&FileSource::open(path)?)
 }
 
 #[cfg(test)]
@@ -1297,14 +1315,21 @@ mod tests {
         assert!(same(&g, &from_bytes(&to_bytes(&sample()).unwrap()).unwrap()), "an optional chunk changes nothing");
         // an unknown required (upper-case) chunk is refused
         assert!(from_bytes(&with_chunk(&to_bytes(&sample()).unwrap(), b"XTRA", &payload)).is_err());
-        // the optional chunk's tag: a flip makes it another optional chunk, which the engine skips as it skips
-        // this one (its owner finds its own chunk missing); a required chunk's tag is caught as a missing chunk
+        // the optional chunk's tag: a flip makes it another optional chunk, which the engine skips as it skips this
+        // one (its owner finds its own chunk missing); a required chunk's tag is caught as a missing chunk
         let tag_at = chunk_start(to_bytes(&sample()).unwrap().len());
-        for at in (0..b.len()).filter(|&i| !(tag_at..tag_at + 4).contains(&i)) {
+        // the optional chunk's payload is its owner's to check (the engine does not read it)
+        let payload_at = tag_at + CHUNK_HDR;
+        for at in 0..b.len() {
             let mut c = b.clone();
             c[at] ^= 0x10;
             std::fs::write(&path, &c).unwrap();
-            assert!(load(&path).is_err(), "flip at {at} of {} was accepted from the file", b.len());
+            // its tag, its checksum field and its payload are the owner's (its length is the file's structure)
+            if (tag_at..tag_at + 4).contains(&at) || (tag_at + 16..tag_at + 20).contains(&at) || at >= payload_at {
+                assert!(same(&load(&path).unwrap(), &h), "flip at {at} in the optional chunk changed the graph");
+            } else {
+                assert!(load(&path).is_err(), "flip at {at} of {} was accepted from the file", b.len());
+            }
         }
         std::fs::write(&path, &b[..b.len() - 5]).unwrap();
         assert!(load(&path).is_err());
